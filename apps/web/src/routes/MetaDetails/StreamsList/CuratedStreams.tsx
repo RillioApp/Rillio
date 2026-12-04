@@ -26,7 +26,31 @@ import { Tooltip } from 'rillio/components/ui/tooltip';
 import { ModalRoute } from 'rillio/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from 'rillio/components/ui/popover';
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from 'rillio/components/ui/command';
-import { curateStreams, recommendStream, flagFor, availableLanguages, formatSize } from './streamQuality';
+import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
+import { curateStreams, recommendStream, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
+import { StreamInfoButton } from './StreamInfo';
+import { useRememberedColours, useProbingEnabled, useColourProbes, type Colours, type ColourRecord } from './useStreamColours';
+
+const { colourKey, colourLabel } = require('rillio/common/colourKind') as {
+    colourKey: (stream: any) => string | null,
+    colourLabel: (colour: any) => string | null,
+};
+const { heldColours } = require('./colourProbing') as {
+    heldColours: (drawn: Colours, live: Colours, pointerOver: boolean) => Colours,
+};
+
+// What a tile's info window reports back to the picker: what it read, and
+// whether it is open (tiles hold still while it is).
+type InfoHooks = { onRead: (key: string, record: ColourRecord) => void, onOpenChange: (open: boolean) => void };
+const InfoHooksContext = React.createContext<InfoHooks | undefined>(undefined);
+
+const RowStreamInfo = ({ stream, className }: { stream: any, className?: string }) => {
+    const hooks = React.useContext(InfoHooksContext);
+    return <StreamInfoButton stream={stream} className={className} onRead={hooks?.onRead} onOpenChange={hooks?.onOpenChange} />;
+};
+
+// The row actions' reveal: on hover, and on keyboard focus inside the row.
+const REVEAL = 'opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100';
 
 // Small "download to cache" affordance shared by tiles and rows: only torrent
 // streams (infoHash) can be cached, and the click must not trigger the enclosing
@@ -63,7 +87,8 @@ const PRESETS = [
 
 const badgeFor = (quality: any) => {
     const r = quality.resolution >= 2160 ? '4K' : quality.resolution === 1080 ? '1080p' : quality.resolution ? `${quality.resolution}p` : 'SD';
-    return quality.hdr ? `${r} HDR` : r;
+    const colour = quality.hdr ? colourLabel(quality.colour) : null;
+    return colour ? `${r} ${colour}` : r;
 };
 
 const providerOf = (stream: any) => {
@@ -234,7 +259,8 @@ const Tile = ({ label, entry, candidates, highlighted }: { label: string; entry:
                             :
                             null
                     }
-                    <DownloadToCache stream={stream} className="opacity-0 transition group-hover:opacity-100" />
+                    <RowStreamInfo stream={stream} className={REVEAL} />
+                    <DownloadToCache stream={stream} className={REVEAL} />
                 </span>
             </div>
             <div className="truncate text-xs text-fg-muted">{providerOf(stream) || 'Stream'}</div>
@@ -265,7 +291,10 @@ const StreamCard = ({ entry }: { entry: any }) => {
             <div className="flex items-center gap-1.5">
                 <span className="text-sm font-semibold text-fg">{badgeFor(quality)}</span>
                 <Play className="size-3.5 shrink-0 text-fg-subtle opacity-0 transition group-hover:opacity-100" />
-                <DownloadToCache stream={stream} className="ml-auto opacity-0 transition group-hover:opacity-100" />
+                <span className="ml-auto flex shrink-0 items-center">
+                    <RowStreamInfo stream={stream} className={REVEAL} />
+                    <DownloadToCache stream={stream} className={REVEAL} />
+                </span>
             </div>
             <div className="truncate text-xs text-fg-muted">{providerOf(stream) || stream.addonName || 'Stream'}</div>
             <div className="flex items-center gap-2 text-[11px] tabular-nums text-fg-subtle">
@@ -396,9 +425,37 @@ const CuratedStreams = ({ streams, leading }: { streams: any[]; leading?: React.
         return { inStreams, rest };
     }, [streams]);
 
-    const curated = React.useMemo(() => curateStreams(streams, lang), [streams, lang]);
+    // The colour store's records for these streams (measured, probed, read
+    // in an info window). Answers that arrive while the pointer is over the
+    // streams, or while an info window is open, wait until it leaves (see
+    // colourProbing.heldColours): a tile never moves under a click.
+    const serverUrl = profile.settings.streamingServerUrl;
+    const tauri = useTauriApi();
+    const { colours: live, remember } = useRememberedColours(streams, serverUrl);
+    const [pointerOver, setPointerOver] = React.useState(false);
+    const [infoOpen, setInfoOpen] = React.useState(false);
+    const [drawn, setDrawn] = React.useState<Colours>(live);
+    const holding = pointerOver || infoOpen;
+    React.useEffect(() => { if (!holding) setDrawn(live); }, [holding, live]);
+    const shown = heldColours(drawn, live, holding);
+    const colourOf = React.useCallback((stream: any) => {
+        const key = colourKey(stream);
+        return key === null ? undefined : shown[key];
+    }, [shown]);
+    const infoHooks = React.useMemo<InfoHooks>(() => ({ onRead: remember, onOpenChange: setInfoOpen }), [remember]);
+
+    const curated = React.useMemo(() => curateStreams(streams, lang, colourOf), [streams, lang, colourOf]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, lang), [curated, preset, screen, lang]);
     const { picks, rest } = curated;
+
+    // The automatic probes (the viewer's "Check HDR before playing"): the
+    // unknown streams whose answer can change a pick, one at a time.
+    const probing = useProbingEnabled(serverUrl, tauri);
+    const candidates = React.useMemo(() => probeCandidates(curated, rec, PROBES_PER_TITLE), [curated, rec]);
+    // The title (and episode) is the route: the stream list itself grows as
+    // addons answer, and must not restart the title's budget each time.
+    const title = window.location.hash;
+    useColourProbes({ tauri, enabled: probing, title, candidates, onAnswer: remember });
 
     // When Speed recommends a stream outside the tier picks, surface it as its own
     // "Fastest" tile so the recommendation is always visible in the carousel.
@@ -417,60 +474,66 @@ const CuratedStreams = ({ streams, leading }: { streams: any[]; leading?: React.
     if (!picks.length && !rest.length) return null;
 
     return (
-        <div className="flex flex-col gap-2.5 p-1">
-            {/* Controls, one centered row: preset switch | Watch | language. */}
-            <div className="flex items-center justify-center gap-2.5">
-                <ToggleGroup
-                    type="single"
-                    value={preset}
-                    onValueChange={(value) => { if (value) setPreset(value); }}
-                    className="gap-0.5 rounded-full bg-white/5 p-0.5"
-                >
-                    {PRESETS.map((p) => (
-                        <ToggleGroupItem key={p.key} value={p.key} size="sm" className="h-auto px-2.5 py-1 text-xs font-medium">
-                            {p.label}
-                        </ToggleGroupItem>
-                    ))}
-                </ToggleGroup>
-                {rec ? (
-                    <Button
-                        href={playHref(rec.entry.stream)}
-                        onClick={rec.entry.stream.onClick}
-                        className="h-9 active:scale-[0.98]"
+        <InfoHooksContext.Provider value={infoHooks}>
+            <div
+                className="flex flex-col gap-2.5 p-1"
+                onPointerEnter={() => setPointerOver(true)}
+                onPointerLeave={() => setPointerOver(false)}
+            >
+                {/* Controls, one centered row: preset switch | Watch | language. */}
+                <div className="flex items-center justify-center gap-2.5">
+                    <ToggleGroup
+                        type="single"
+                        value={preset}
+                        onValueChange={(value) => { if (value) setPreset(value); }}
+                        className="gap-0.5 rounded-full bg-white/5 p-0.5"
                     >
-                        <Play className="size-4" />
-                        Watch · {rec.label}
-                    </Button>
-                ) : null}
-                <LanguagePicker value={lang} options={langOptions} onSelect={setLang} />
-            </div>
+                        {PRESETS.map((p) => (
+                            <ToggleGroupItem key={p.key} value={p.key} size="sm" className="h-auto px-2.5 py-1 text-xs font-medium">
+                                {p.label}
+                            </ToggleGroupItem>
+                        ))}
+                    </ToggleGroup>
+                    {rec ? (
+                        <Button
+                            href={playHref(rec.entry.stream)}
+                            onClick={rec.entry.stream.onClick}
+                            className="h-9 active:scale-[0.98]"
+                        >
+                            <Play className="size-4" />
+                            Watch · {rec.label}
+                        </Button>
+                    ) : null}
+                    <LanguagePicker value={lang} options={langOptions} onSelect={setLang} />
+                </div>
 
-            {/* The picks: a horizontal carousel of invisible tiles, centered.
+                {/* The picks: a horizontal carousel of invisible tiles, centered.
                 `leading` holds copies already on this device (CachedStreams):
                 they belong in this row because they are sources you can play,
                 just ones that need no downloading - separated by a wider gap
                 rather than by living in their own band. */}
-            <div className="mx-auto flex w-fit max-w-full gap-1 overflow-x-auto pb-1 [scrollbar-width:thin]">
-                {leading}
-                {tiles.map((p) => (
-                    <Tile key={p.tierKey} label={p.label} entry={p.entry} candidates={p.candidates} highlighted={p.highlighted} />
-                ))}
-            </div>
+                <div className="mx-auto flex w-fit max-w-full gap-1 overflow-x-auto pb-1 [scrollbar-width:thin]">
+                    {leading}
+                    {tiles.map((p) => (
+                        <Tile key={p.tierKey} label={p.label} entry={p.entry} candidates={p.candidates} highlighted={p.highlighted} />
+                    ))}
+                </div>
 
-            {allEntries.length > 1 ? (
-                <React.Fragment>
-                    <Button
-                        variant="ghost"
-                        onClick={() => setAllOpen(true)}
-                        className="h-auto self-center gap-1.5 bg-white/5 px-3 py-1 text-xs font-medium text-fg-muted hover:bg-white/10 hover:text-fg"
-                    >
-                        <LayoutGrid className="size-3" />
-                        All {allEntries.length} streams
-                    </Button>
-                    <AllStreamsModal open={allOpen} onClose={() => setAllOpen(false)} entries={allEntries} />
-                </React.Fragment>
-            ) : null}
-        </div>
+                {allEntries.length > 1 ? (
+                    <React.Fragment>
+                        <Button
+                            variant="ghost"
+                            onClick={() => setAllOpen(true)}
+                            className="h-auto self-center gap-1.5 bg-white/5 px-3 py-1 text-xs font-medium text-fg-muted hover:bg-white/10 hover:text-fg"
+                        >
+                            <LayoutGrid className="size-3" />
+                            All {allEntries.length} streams
+                        </Button>
+                        <AllStreamsModal open={allOpen} onClose={() => setAllOpen(false)} entries={allEntries} />
+                    </React.Fragment>
+                ) : null}
+            </div>
+        </InfoHooksContext.Provider>
     );
 };
 

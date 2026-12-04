@@ -53,6 +53,29 @@ const parseResolution = (text) => {
     return null;
 };
 
+// The standard frame sizes the tiers name, by their width (the side scope
+// crops leave alone: a 1920x800 film is 1080p).
+const STANDARD_FRAMES = [
+    { resolution: 2160, width: 3840, height: 2160 },
+    { resolution: 1440, width: 2560, height: 1440 },
+    { resolution: 1080, width: 1920, height: 1080 },
+    { resolution: 720, width: 1280, height: 720 },
+    { resolution: 480, width: 854, height: 480 },
+];
+
+// The resolution class of a file mpv read (the store's facts.video): the
+// standard frame nearest its width (its height when no width was read).
+// null when the facts hold no usable size.
+const fileResolution = (video) => {
+    const usable = (n) => typeof n === 'number' && Number.isFinite(n) && n > 0;
+    if (!video || typeof video !== 'object') return null;
+    const side = usable(video.width) ? 'width' : usable(video.height) ? 'height' : null;
+    if (side === null) return null;
+    const nearest = STANDARD_FRAMES.reduce((best, frame) =>
+        (Math.abs(frame[side] - video[side]) < Math.abs(best[side] - video[side]) ? frame : best));
+    return nearest.resolution;
+};
+
 // Country (from a flag emoji) -> ISO 639-2 language code. Torrentio marks audio
 // languages with country flags; this maps the common ones. Unmapped flags are
 // still shown, they just don't participate in language matching.
@@ -85,13 +108,16 @@ const parseLanguages = (text) => {
 // Returns { resolution, hdr, colour, size, seeders, flags, langs } for one
 // stream. `colour` is THE colour answer (common/colourKind: measured, probed,
 // named or none) and `hdr` its yes / no / null-for-unknown. `remembered` is the
-// colour store's record for this stream's file, when there is one.
+// colour store's record for this stream's file, when there is one; the
+// resolution, like the colour, is the file's when mpv read it, the name's
+// otherwise.
 const parseStream = (stream, remembered) => {
     const text = `${stream.name || ''} ${stream.description || ''}`;
     const { flags, langs } = parseLanguages(text);
     const colour = resolveColour({ remembered, text: streamText(stream) });
+    const facts = remembered && typeof remembered === 'object' ? remembered.facts : null;
     return {
-        resolution: parseResolution(text),
+        resolution: fileResolution(facts && facts.video) ?? parseResolution(text),
         hdr: colour.hdr,
         colour,
         size: parseSize(text),
@@ -337,6 +363,7 @@ const availableLanguages = (streams) => {
 
 module.exports = {
     parseStream,
+    fileResolution,
     curateStreams,
     recommendStream,
     probeCandidates,
