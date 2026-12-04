@@ -24,8 +24,10 @@ pub enum PeerSource {
 pub enum ProbeEvent {
     /// A peer address came out of a discovery source (duplicates included).
     Discovered { info_hash: Id20, addr: SocketAddr, source: PeerSource },
-    /// The peer adder got a live-peer permit for this address.
-    PermitAcquired { info_hash: Id20, addr: SocketAddr, waited: Duration, available_after: usize },
+    /// The peer adder may dial this address: it got a dial permit after
+    /// waiting `waited`. `available_after` is dial permits left,
+    /// `live_available` live-peer permits free at that moment.
+    PermitAcquired { info_hash: Id20, addr: SocketAddr, waited: Duration, available_after: usize, live_available: usize },
     /// A dial waited for one of the global dial slots and then issued connect().
     DialSyscall { addr: SocketAddr, slot_wait: Duration, syscall: Duration, slots_available_after: usize },
     /// TCP connect returned for an outgoing peer.

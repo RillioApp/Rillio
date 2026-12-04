@@ -6,6 +6,45 @@ The published crate, copied from the crates.io package as it is, with the
 changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
 
+### Change 6: a dial in flight does not hold a live-peer slot
+
+`src/torrent_state/live/mod.rs`. Ours, not an upstream port.
+
+8.1.1 took one of a torrent's 128 live-peer permits (`peer_semaphore`)
+before dialing and kept it until the attempt ended. Measured 2026-12-04
+(swarm probe, `.claude/journal-read/stream-speed`): 13-15% of dialed
+peers ever finish the handshake, and a dead one holds its permit for
+10 s (the connect timeout, or a filter that accepts every SYN and then
+says nothing until the handshake times out). On a 600-peer swarm the
+permits sat at 0 with hundreds of peers queued while live peers were
+far below 128.
+
+Now there are two stages, each with its own bound:
+
+- dial: `dial_semaphore`, `MAX_DIALS_IN_FLIGHT` (= `MAX_LIVE_PEERS`,
+  128) attempts per torrent, held from the dial to the handshake. The
+  adder waits for a free live slot first (acquire and drop), so it does
+  not dial while the torrent is full.
+- live: `peer_semaphore`, `MAX_LIVE_PEERS` (128, 8.1.1's own number),
+  taken with `try_acquire` in `on_handshake` for an outgoing peer. If
+  the slots filled while it was dialing, the connection is refused
+  ("the live-peer limit is reached") and ends like any failed handshake
+  (librqbit's usual retry backoff). The dial permit is released at the handshake.
+
+Both permits live on the `PeerHandler` and are released when it drops.
+connect() itself still runs off the async workers, bounded by Change 2's
+dial slots. Incoming peers take neither (unchanged).
+
+Measured (3 reps each, interleaved, 3 MiB/s cap, tail read on), from
+the torrent going live: on ubuntu-26.04 (about 600 peers seen) the live
+peers peak at 128 instead of 78-104, and 40 live peers arrive in 8.1 s
+instead of 11.0 s (80 in 13.7 s instead of 31.4 s; one rep of each
+never reached 80). Time to first byte (about 1 s after live) and to
+the first 10 MiB do not change: the cap and the first unchoked peers
+bound them. On a 22-peer swarm (tos) nothing changes. Test:
+`tests/dial_permits.rs` (holds every dial, gates on the dial permits
+handed out: each finds all 128 live slots free, the 128th leaves 0).
+
 ### Change 5: data files are sparse on Windows (upstream bd62a3213ddc, ced42663a422)
 
 `src/storage/filesystem/sparse.rs` (new): `FSCTL_SET_SPARSE` through

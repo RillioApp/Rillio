@@ -57,7 +57,7 @@ fn event_json(e: &ProbeEvent) -> serde_json::Value {
         ProbeEvent::Discovered { info_hash, addr, source } => {
             json!({"t":t,"ev":"disc","ih":info_hash.as_string(),"addr":addr.to_string(),"src":source_name(*source)})
         }
-        ProbeEvent::PermitAcquired { info_hash, addr, waited, available_after } => json!({"t":t,"ev":"permit","ih":info_hash.as_string(),"addr":addr.to_string(),"wait_ms":waited.as_millis() as u64,"avail":available_after}),
+        ProbeEvent::PermitAcquired { info_hash, addr, waited, available_after, live_available } => json!({"t":t,"ev":"permit","ih":info_hash.as_string(),"addr":addr.to_string(),"wait_ms":waited.as_millis() as u64,"avail":available_after,"live_avail":live_available}),
         ProbeEvent::DialSyscall { addr, slot_wait, syscall, slots_available_after } => json!({"t":t,"ev":"syscall","addr":addr.to_string(),"slot_wait_ms":slot_wait.as_millis() as u64,"syscall_us":syscall.as_micros() as u64,"slots_avail":slots_available_after}),
         ProbeEvent::TcpConnected { info_hash, addr, elapsed } => json!({"t":t,"ev":"tcp","ih":info_hash.as_string(),"addr":addr.to_string(),"ms":elapsed.as_millis() as u64}),
         ProbeEvent::Handshaked { info_hash, addr, incoming } => json!({"t":t,"ev":"hs","ih":info_hash.as_string(),"addr":addr.to_string(),"incoming":incoming}),
