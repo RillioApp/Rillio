@@ -40,7 +40,7 @@ async fn lookup(c: &reqwest::Client, base: &str, keys: Value) -> (u16, Value) {
 }
 
 fn measured_dv() -> ColourRecord {
-    ColourRecord { kind: ColourKind::DolbyVision, dv_profile: Some(8), source: Evidence::Measured, at: 1 }
+    ColourRecord { kind: ColourKind::DolbyVision, dv_profile: Some(8), source: Evidence::Measured, at: 1, facts: None }
 }
 
 #[tokio::test]

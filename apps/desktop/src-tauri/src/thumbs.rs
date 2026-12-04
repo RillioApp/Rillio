@@ -414,90 +414,15 @@ impl std::fmt::Display for Conversion {
     }
 }
 
-// The names below are mpv's (`video-params`), and every one mpv can report is
-// listed on exactly one side: a name missing from both is refused by
-// [`conversion_for`] rather than guessed at, so a name a later mpv adds fails
-// loud instead of slipping through as SDR.
-
-/// The colour matrix mpv reports for frames that carry a Dolby Vision RPU.
-const DOLBY_VISION_MATRIX: &str = "dolbyvision";
-/// The Dolby Vision profile with no backward-compatible base layer (IPTPQc2,
-/// signal compatibility id 0). Profiles 7 and 8.x carry a real HDR10 / HLG
-/// base layer that is a correct picture even when the RPU is missing; profile
-/// 5 frames without their RPU are no picture at all.
-const DV_PROFILE_WITHOUT_BASE_LAYER: u8 = 5;
-/// Colour systems the software path decodes: plain YCbCr and RGB.
-const SOFTWARE_MATRICES: &[&str] =
-    &["bt.601", "bt.709", "smpte-240m", "bt.2020-ncl", "ycgco", "ycgco-re", "ycgco-ro", "rgb"];
-/// Colour systems only libplacebo decodes.
-const LIBPLACEBO_MATRICES: &[&str] =
-    &[DOLBY_VISION_MATRIX, "bt.2020-cl", "bt.2100-pq", "bt.2100-hlg", "xyz"];
-/// SDR transfer curves: the software path shows them as they are.
-const SDR_TRANSFERS: &[&str] = &[
-    "bt.1886", "srgb", "linear", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4", "gamma2.6",
-    "gamma2.8", "prophoto", "st428",
-];
-/// HDR transfer curves: only libplacebo tone maps them to SDR.
-const HDR_TRANSFERS: &[&str] = &["pq", "hlg", "v-log", "s-log1", "s-log2", "scrgb"];
-/// The BT.709 family of primaries, close enough that the software path has
-/// always shown them without gamut mapping.
-const NARROW_PRIMARIES: &[&str] = &["bt.709", "bt.601-525", "bt.601-625", "bt.470m", "ebu3213"];
-/// Primaries wider than BT.709.
-const WIDE_PRIMARIES: &[&str] = &[
-    "bt.2020", "apple", "adobe", "prophoto", "cie1931", "dci-p3", "display-p3", "v-gamut",
-    "s-gamut", "film-c", "aces-ap0", "aces-ap1",
-];
-
-/// The colour description mpv reports for the open video stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VideoParams {
-    colormatrix: String,
-    primaries: String,
-    /// mpv's name for the transfer function.
-    gamma: String,
-    dolby_vision_profile: Option<u8>,
-}
-
-impl VideoParams {
-    /// `video_params` is mpv's JSON for the `video-params` property (the
-    /// decoded frames after mpv's own guessing, before the shadow's scale);
-    /// `dolby_vision_profile` is `current-tracks/video/dolby-vision-profile`,
-    /// which mpv only has for a Dolby Vision track.
-    ///
-    /// `Ok(None)` until the colour is reported: mpv fills `video-params` in two
-    /// steps, the size from the container first (`{"w":3840,"h":1920}`), the
-    /// full description with the first decoded frame.
-    fn parse(
-        video_params: &str,
-        dolby_vision_profile: Option<&str>,
-    ) -> Result<Option<Self>, String> {
-        let json: serde_json::Value = serde_json::from_str(video_params)
-            .map_err(|e| format!("thumbs: video-params is not JSON ({e}): {video_params}"))?;
-        if json.get("colormatrix").is_none() {
-            return Ok(None);
-        }
-        let field = |name: &str| {
-            json.get(name)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("thumbs: video-params has no {name}: {video_params}"))
-        };
-        let dolby_vision_profile = dolby_vision_profile
-            .map(|profile| {
-                profile
-                    .trim()
-                    .parse::<u8>()
-                    .map_err(|e| format!("thumbs: dolby-vision-profile {profile:?}: {e}"))
-            })
-            .transpose()?;
-        Ok(Some(Self {
-            colormatrix: field("colormatrix")?,
-            primaries: field("primaries")?,
-            gamma: field("gamma")?,
-            dolby_vision_profile,
-        }))
-    }
-}
+// mpv's colour names, their sides and the parse of `video-params` live in
+// [`crate::colour`], shared with the player's measured colour kind: one
+// reading of mpv's report, two questions asked of it.
+use crate::colour::{
+    VideoParams, DOLBY_VISION_MATRIX, DV_PROFILE_WITHOUT_BASE_LAYER, HDR_TRANSFERS,
+    LIBPLACEBO_MATRICES, WIDE_PRIMARIES,
+};
+#[cfg(test)]
+use crate::colour::{NARROW_PRIMARIES, SDR_TRANSFERS, SOFTWARE_MATRICES};
 
 /// THE decision: what a stream with these parameters needs to become a
 /// correct SDR BT.709 thumbnail, or why no conversion is known for it.
@@ -508,18 +433,11 @@ impl VideoParams {
 /// where a stream qualifies twice, and then the stronger need names it: an RPU
 /// outranks the PQ base layer it rides on, an HDR curve outranks its gamut.
 fn conversion_for(params: &VideoParams) -> Result<Conversion, String> {
-    let VideoParams { colormatrix, primaries, gamma, dolby_vision_profile } = params;
-    for (what, value, sides) in [
-        ("colour matrix", colormatrix, [SOFTWARE_MATRICES, LIBPLACEBO_MATRICES]),
-        ("transfer", gamma, [SDR_TRANSFERS, HDR_TRANSFERS]),
-        ("primaries", primaries, [NARROW_PRIMARIES, WIDE_PRIMARIES]),
-    ] {
-        if !sides.iter().any(|side| side.contains(&value.as_str())) {
-            return Err(format!(
-                "thumbs: mpv reports {what} {value:?}, for which no conversion to SDR is known"
-            ));
-        }
-    }
+    // Light levels (HDR10+ included) choose no route; see the doc above.
+    let VideoParams { colormatrix, primaries, gamma, dolby_vision_profile, hdr10plus: _ } = params;
+    params
+        .check_known()
+        .map_err(|e| format!("thumbs: {e}, so no conversion to SDR is known"))?;
     if colormatrix != DOLBY_VISION_MATRIX
         && *dolby_vision_profile == Some(DV_PROFILE_WITHOUT_BASE_LAYER)
     {

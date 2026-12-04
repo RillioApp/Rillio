@@ -491,6 +491,15 @@ fn write_probes(cache_dir: &Path, probes: &HashSet<String>) {
     }
 }
 
+/// Who asked for a probe ([`Engine::probe_add`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeAsk {
+    /// The picker, on its own: only while the viewer turned probing on.
+    Automatic,
+    /// The viewer, from a stream's info window: a click, like Play.
+    Viewer,
+}
+
 /// How a colour probe's add went ([`Engine::probe_add`]).
 pub enum ProbeStart {
     /// Added for the probe, with only `file` selected.
@@ -2544,6 +2553,14 @@ impl Engine {
         &self.colour
     }
 
+    /// The file `/<ih>/-1` streams (no `f=` hints): the stream route's own
+    /// guess, so a kind measured on that url is recorded under the file it
+    /// was. `None` while the torrent is absent or its metadata unknown.
+    pub fn main_file(&self, info_hash: &str) -> Option<usize> {
+        let files = Self::files(&self.get(info_hash)?);
+        usize::try_from(crate::torrent::guess_file_idx(&files)).ok()
+    }
+
     /// Whether the viewer turned colour probing on (the persisted setting,
     /// read per call so a change applies at once). Probing joins swarms of
     /// streams the viewer did not choose to play, so the engine refuses a
@@ -2583,10 +2600,18 @@ impl Engine {
     /// probe lock, and every user add or play clears the mark only after its
     /// torrent exists ([`Engine::adopt`]), so a probe can never claim (and
     /// later remove) a download the user started meanwhile.
-    pub async fn probe_add(&self, info_hash: &str, file: FileRef<'_>) -> anyhow::Result<ProbeStart> {
-        if !self.claim_for_probe(info_hash)? {
+    ///
+    /// `file` is the file's index, or `None` for the stream that names none
+    /// (resolved the way the stream route resolves `/<ih>/-1`).
+    pub async fn probe_add(&self, info_hash: &str, file: Option<usize>, asked: ProbeAsk) -> anyhow::Result<ProbeStart> {
+        if !self.claim_for_probe(info_hash, asked)? {
             return Ok(ProbeStart::AlreadyInCache);
         }
+        let main_file = |files: &[types::File]| usize::try_from(crate::torrent::guess_file_idx(files)).ok();
+        let file = match file {
+            Some(i) => FileRef::Index(i),
+            None => FileRef::Resolve(&main_file),
+        };
         let magnet = format!("magnet:?xt=urn:btih:{info_hash}");
         let decide = |files: &[types::File]| file.resolve(files).map(|i| vec![i]);
         let pick = match &file {
@@ -2602,11 +2627,12 @@ impl Engine {
         Ok(ProbeStart::Added { handle, file })
     }
 
-    /// The first step of [`Engine::probe_add`]: refuse while probing is off,
-    /// answer `false` for a torrent already in the cache (left untouched),
-    /// otherwise mark `info_hash` as a probe. One step under the probe lock.
-    fn claim_for_probe(&self, info_hash: &str) -> anyhow::Result<bool> {
-        if !self.probing_enabled() {
+    /// The first step of [`Engine::probe_add`]: refuse an automatic probe
+    /// while probing is off, answer `false` for a torrent already in the
+    /// cache (left untouched), otherwise mark `info_hash` as a probe. One
+    /// step under the probe lock.
+    fn claim_for_probe(&self, info_hash: &str, asked: ProbeAsk) -> anyhow::Result<bool> {
+        if asked == ProbeAsk::Automatic && !self.probing_enabled() {
             anyhow::bail!("colour probing is off");
         }
         let mut probes = self.probes.lock().map_err(|_| anyhow::anyhow!("probe lock poisoned"))?;
@@ -2616,6 +2642,29 @@ impl Engine {
         probes.insert(info_hash.to_owned());
         write_probes(&self.cache_root, &probes);
         Ok(true)
+    }
+
+    /// The bytes of file `idx` of a torrent already in the engine, for the
+    /// prober's headless player. Unlike every playback open this neither
+    /// adopts the torrent nor touches its selection, recency or watched state:
+    /// a read, not a play. Never adds: an absent torrent is refused.
+    pub fn head_stream(
+        &self,
+        info_hash: &str,
+        idx: usize,
+    ) -> anyhow::Result<(impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Send + Unpin, u64)> {
+        let handle = self.get(info_hash).with_context(|| format!("{info_hash}: not in the engine"))?;
+        let len = Self::files(&handle)
+            .get(idx)
+            .with_context(|| format!("{info_hash}: no file {idx}"))?
+            .length;
+        Ok((handle.stream(idx)?, len))
+    }
+
+    /// What the swarm delivered to this torrent so far, in bytes (the cost
+    /// of a probe). `None` while it is absent or not live.
+    pub fn fetched_bytes(&self, info_hash: &str) -> Option<u64> {
+        self.get(info_hash)?.stats().live.map(|live| live.snapshot.fetched_bytes)
     }
 
     /// End a probe: remove its torrent, with its bytes, through the ordinary
@@ -3177,7 +3226,7 @@ mod tests {
     // Metadata resolution is bounded
     // -----------------------------------------------------------------------
 
-    use super::{read_probes, read_torrent_settings, write_torrent_settings, Engine, FileRef, Pick};
+    use super::{read_probes, read_torrent_settings, write_torrent_settings, Engine, FileRef, Pick, ProbeAsk};
 
     /// An engine that can never reach anything outside this machine: no DHT,
     /// no listener, no persistence, and a short resolve bound so a test does
@@ -3268,7 +3317,7 @@ mod tests {
     /// unadopted add. Returns the infohash.
     async fn add_as_probe(engine: &Engine, bytes: Vec<u8>) -> String {
         let ih = librqbit::torrent_from_bytes::<librqbit::ByteBuf>(&bytes).unwrap().info_hash.as_string();
-        assert!(engine.claim_for_probe(&ih).unwrap(), "{ih} was not in the cache, so it is the probe's to add");
+        assert!(engine.claim_for_probe(&ih, ProbeAsk::Automatic).unwrap(), "{ih} was not in the cache, so it is the probe's to add");
         engine.add_source(librqbit::AddTorrent::from_bytes(bytes), Pick::Files(vec![0])).await.unwrap();
         ih
     }
@@ -3282,10 +3331,14 @@ mod tests {
         let engine = offline_engine("probe-off", std::time::Duration::from_secs(2)).await;
         assert!(!crate::types::PROBE_COLOUR_DEFAULT);
         assert!(!engine.probing_enabled());
-        let err = engine.claim_for_probe(IH).unwrap_err();
+        let err = engine.claim_for_probe(IH, ProbeAsk::Automatic).unwrap_err();
         assert!(format!("{err:#}").contains("off"), "{err:#}");
         assert!(!engine.is_probe(IH));
         assert!(persisted_probes(&engine).is_empty());
+        // The viewer's own ask (the info window) is a click, like Play: the
+        // automatic-probe setting does not gate it.
+        assert!(engine.claim_for_probe(IH, ProbeAsk::Viewer).unwrap());
+        assert!(engine.is_probe(IH));
     }
 
     #[tokio::test]
@@ -3294,7 +3347,9 @@ mod tests {
         set_probing(&engine, true);
         let handle = engine.add_blob(probe_torrent("kept.bin"), Pick::Files(vec![0])).await.unwrap();
         let ih = Engine::info_hash_hex(&handle);
-        assert!(!engine.claim_for_probe(&ih).unwrap(), "a cached torrent must read as AlreadyInCache");
+        for asked in [ProbeAsk::Automatic, ProbeAsk::Viewer] {
+            assert!(!engine.claim_for_probe(&ih, asked).unwrap(), "a cached torrent must read as AlreadyInCache");
+        }
         assert!(!engine.is_probe(&ih));
         assert!(!engine.probe_release(&ih).await.unwrap(), "release removed a torrent the probe never added");
         assert!(engine.get(&ih).is_some(), "the cached torrent is gone");

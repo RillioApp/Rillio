@@ -45,10 +45,12 @@ const FORMAT_VERSION: u32 = 1;
 /// How many files the store remembers; past it the oldest record goes.
 ///
 /// Derived from what one record costs and what it is for. A record is about
-/// 90 bytes of JSON and the whole file is rewritten per record, so 4096
-/// records is a ~370 KB rewrite, well under a disk's noise at the rate
-/// records arrive (once per file played, at most `PROBES_PER_TITLE` = 4 per
-/// title browsed with probing on). A record pays off when its stream shows up
+/// 90 bytes of JSON for the kind, up to ~1.5 KB with a file's facts (a
+/// dozen audio and subtitle tracks), and the whole file is rewritten per
+/// record, so 4096 records is at worst a ~6 MB rewrite (tens of ms), at the
+/// rate records arrive: once per file played, once per info window read, at
+/// most `PROBES_PER_TITLE` = 4 per title browsed with probing on. A record
+/// pays off when its stream shows up
 /// in a list again; 4096 covers more than a year of a heavy viewer's plays
 /// (about 10 files a day) or a thousand probed titles, and what falls off the
 /// end is the least recently learnt, which is the least likely to be listed.
@@ -80,7 +82,7 @@ pub enum Evidence {
 }
 
 /// One remembered answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColourRecord {
     pub kind: ColourKind,
@@ -91,6 +93,72 @@ pub struct ColourRecord {
     pub source: Evidence,
     /// When it was learnt, unix epoch milliseconds. Orders eviction.
     pub at: u64,
+    /// Everything else mpv read from the file when it was opened (the
+    /// stream info window). Absent in records learnt without it (older
+    /// records, a play whose track list was not yet reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<FileFacts>,
+}
+
+/// What mpv read from a file once it was open: the stream info window's
+/// data, kept with the colour kind so it opens at once the next time. The
+/// shell fills it from mpv's own properties (`track-list`, `video-params`,
+/// `duration`, `file-format`, ...); nothing here parses a container.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileFacts {
+    /// mpv's `file-format` (e.g. `mkv`, `mp4`), when it said.
+    #[serde(default)]
+    pub container: Option<String>,
+    /// Seconds; absent for a stream mpv could not time.
+    #[serde(default)]
+    pub duration: Option<f64>,
+    /// The demuxer's average bitrate over the file, bits per second.
+    #[serde(default)]
+    pub bitrate: Option<f64>,
+    /// The video track mpv decodes; absent for a file with no video.
+    #[serde(default)]
+    pub video: Option<VideoFacts>,
+    #[serde(default)]
+    pub audio: Vec<TrackFacts>,
+    #[serde(default)]
+    pub subtitles: Vec<TrackFacts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoFacts {
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    /// Bits per component, from the decoded pixel format.
+    #[serde(default)]
+    pub bit_depth: Option<u8>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+}
+
+/// One audio or subtitle track as mpv lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackFacts {
+    /// The track's language tag as the file gives it (`eng`, `fre`, ...).
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Audio only.
+    #[serde(default)]
+    pub channels: Option<u32>,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub forced: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -167,12 +235,9 @@ impl ColourStore {
             if !is_key(k) {
                 return Err(format!("colour store: {k:?} is not a torrent file key"));
             }
-            let keep = matches!(
-                entries.get(k),
-                Some(old) if old.source == Evidence::Measured && record.source == Evidence::Probed
-            );
-            if !keep && entries.get(k) != Some(&record) {
-                entries.insert(k.clone(), record.clone());
+            let merged = merge(entries.get(k), &record);
+            if entries.get(k) != Some(&merged) {
+                entries.insert(k.clone(), merged);
                 changed = true;
             }
         }
@@ -189,6 +254,21 @@ impl ColourStore {
         }
         write(&self.path, entries)
     }
+}
+
+/// What a key holds after `new` arrives over `old`. The kind: a probe never
+/// replaces a measurement, anything else replaces what was there. The facts:
+/// the newest read that has them (a record without facts keeps the old ones).
+fn merge(old: Option<&ColourRecord>, new: &ColourRecord) -> ColourRecord {
+    let Some(old) = old else { return new.clone() };
+    let keep_kind = old.source == Evidence::Measured && new.source == Evidence::Probed;
+    let mut merged = if keep_kind { old.clone() } else { new.clone() };
+    merged.facts = new.facts.clone().or_else(|| old.facts.clone());
+    if keep_kind && new.facts.is_some() {
+        // The facts are this read's; the kind stays the measurement's.
+        merged.at = merged.at.max(new.at);
+    }
+    merged
 }
 
 fn read(path: &Path) -> Result<HashMap<String, ColourRecord>, String> {
@@ -237,7 +317,7 @@ mod tests {
     }
 
     fn rec(kind: ColourKind, source: Evidence, at: u64) -> ColourRecord {
-        ColourRecord { kind, dv_profile: None, source, at }
+        ColourRecord { kind, dv_profile: None, source, at, facts: None }
     }
 
     #[test]
@@ -258,7 +338,7 @@ mod tests {
         let store = ColourStore::open(&d);
         let k = key(IH, 0).unwrap();
         assert_eq!(store.get(&k).unwrap(), None);
-        let r = ColourRecord { kind: ColourKind::DolbyVision, dv_profile: Some(8), source: Evidence::Measured, at: 5 };
+        let r = ColourRecord { kind: ColourKind::DolbyVision, dv_profile: Some(8), source: Evidence::Measured, at: 5, facts: None };
         store.record(&[k.clone(), key(IH, -1).unwrap()], r.clone()).unwrap();
         let again = ColourStore::open(&d);
         assert_eq!(again.get(&k).unwrap(), Some(r.clone()));
@@ -274,6 +354,39 @@ mod tests {
         store.record(&[k.clone()], rec(ColourKind::Sdr, Evidence::Measured, 2)).unwrap();
         store.record(&[k.clone()], rec(ColourKind::Hlg, Evidence::Probed, 3)).unwrap();
         assert_eq!(store.get(&k).unwrap(), Some(rec(ColourKind::Sdr, Evidence::Measured, 2)));
+    }
+
+    #[test]
+    fn facts_ride_with_the_newest_read_and_a_read_without_them_keeps_the_old() {
+        let d = dir("facts");
+        let store = ColourStore::open(&d);
+        let k = key(IH, 0).unwrap();
+        let facts = |container: &str| FileFacts {
+            container: Some(container.into()),
+            duration: Some(60.0),
+            bitrate: None,
+            video: None,
+            audio: vec![],
+            subtitles: vec![],
+        };
+        // A measurement without facts, then an info read (a probe) with them:
+        // the kind stays measured, the facts are the read's.
+        store.record(&[k.clone()], rec(ColourKind::Hdr10, Evidence::Measured, 1)).unwrap();
+        let read = ColourRecord { facts: Some(facts("mkv")), ..rec(ColourKind::Sdr, Evidence::Probed, 2) };
+        store.record(&[k.clone()], read).unwrap();
+        let got = store.get(&k).unwrap().unwrap();
+        assert_eq!((got.kind, got.source, got.at), (ColourKind::Hdr10, Evidence::Measured, 2));
+        assert_eq!(got.facts, Some(facts("mkv")));
+        // A later play measured without its track list keeps those facts.
+        store.record(&[k.clone()], rec(ColourKind::Hdr10, Evidence::Measured, 3)).unwrap();
+        assert_eq!(store.get(&k).unwrap().unwrap().facts, Some(facts("mkv")));
+        // A record written before facts existed reads as one without them.
+        std::fs::write(
+            d.join(COLOUR_FILE),
+            format!(r#"{{"version":1,"entries":{{"{k}":{{"kind":"sdr","source":"probed","at":1}}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(ColourStore::open(&d).get(&k).unwrap().unwrap().facts, None);
     }
 
     #[test]

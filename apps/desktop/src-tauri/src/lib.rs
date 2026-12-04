@@ -5,6 +5,9 @@
 //! web client reaches it at http://127.0.0.1:11470 exactly as before.
 
 mod autosync;
+mod colour;
+mod file_facts;
+mod probe;
 mod error_chain;
 pub mod mpv;
 pub mod platform;
@@ -592,6 +595,10 @@ pub fn run() {
             shell::player_snapshot,
             shell::player_blur_rect,
             thumbs::player_thumb,
+            probe::colour_probe,
+            probe::colour_probe_cancel,
+            probe::stream_info,
+            probe::stream_info_close,
             thumbs::player_thumb_stop,
             thumbs::player_scene_cuts,
             autosync::subtitles_autosync,

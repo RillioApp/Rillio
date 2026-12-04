@@ -496,6 +496,43 @@ impl SourceFactory for EngineSources {
     }
 }
 
+/// Serves `rillio://` to the colour prober's headless mpv
+/// ([`crate::probe`]): torrents already in the engine, through
+/// [`Engine::head_stream`], which never adds or adopts the torrent, changes
+/// its selection or marks it active (all of which a playback open does).
+pub struct ProbeSources {
+    engine: Engine,
+    runtime: tokio::runtime::Handle,
+}
+
+impl ProbeSources {
+    pub fn new(engine: Engine, runtime: tokio::runtime::Handle) -> Self {
+        Self { engine, runtime }
+    }
+}
+
+impl SourceFactory for ProbeSources {
+    fn open(&self, info_hash: &str, file_idx: u32) -> Result<Box<dyn ByteSource>, String> {
+        assert_off_runtime("probe open")?;
+        let idx = file_idx as usize;
+        // librqbit's FileStream registers itself with the torrent's live
+        // state: create it inside the runtime.
+        let _enter = self.runtime.enter();
+        let (stream, len) = self
+            .engine
+            .head_stream(info_hash, idx)
+            .map_err(|e| format!("rillio:// probe open {info_hash}/{idx} failed: {e:#}"))?;
+        Ok(Box::new(TorrentSource {
+            runtime: self.runtime.clone(),
+            stream,
+            len,
+            pos: 0,
+            cancel: Arc::new(CancelFlag::new()),
+            label: format!("probe {info_hash}/{idx}"),
+        }))
+    }
+}
+
 /// A librqbit `FileStream` driven synchronously from an mpv thread.
 ///
 /// Generic over the stream type so this module never has to name librqbit
