@@ -37,7 +37,7 @@ async fn first_connect_request(tracker: &tokio::net::UdpSocket, what: &str) {
 async fn the_stream_route_and_create_both_announce_to_the_magnets_own_trackers() {
     use tower::ServiceExt;
 
-    let dir = std::env::temp_dir().join("rillio-magnet-trackers");
+    let dir = std::env::temp_dir().join(format!("rillio-magnet-trackers-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let engine = Engine::new(dir.clone()).await.unwrap();
@@ -84,4 +84,7 @@ async fn the_stream_route_and_create_both_announce_to_the_magnets_own_trackers()
     stream_call.abort();
     create_call.abort();
     engine.session().stop().await;
+    drop(app);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
 }

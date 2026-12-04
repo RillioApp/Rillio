@@ -178,10 +178,15 @@ async fn dial_off_the_workers(addr: SocketAddr) -> std::io::Result<tokio::net::T
 /// socket filter that holds the non-blocking `connect()` call.
 #[doc(hidden)]
 pub mod test_hooks {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
     static HOLD_CONNECT_MS: AtomicU64 = AtomicU64::new(0);
+    /// Fast path: is the gate below closed? Read on every dial.
+    static GATE_CLOSED: AtomicBool = AtomicBool::new(false);
+    static GATE: Mutex<bool> = Mutex::new(false);
+    static GATE_OPENED: Condvar = Condvar::new();
 
     /// From now on every outgoing dial sleeps this long, synchronously, on the
     /// thread that issues the `connect()` call, before issuing it. Zero (the
@@ -190,10 +195,32 @@ pub mod test_hooks {
         HOLD_CONNECT_MS.store(hold.as_millis() as u64, Ordering::SeqCst);
     }
 
+    /// From now on every outgoing dial waits, on the thread that issues the
+    /// `connect()` call, until [`release_outgoing_connects`]: a hold a test
+    /// controls instead of one that ends on a clock.
+    pub fn hold_outgoing_connects_until_released() {
+        *GATE.lock().unwrap() = true;
+        GATE_CLOSED.store(true, Ordering::SeqCst);
+    }
+
+    /// Let every held dial (and every later one) through.
+    pub fn release_outgoing_connects() {
+        let mut closed = GATE.lock().unwrap();
+        *closed = false;
+        GATE_CLOSED.store(false, Ordering::SeqCst);
+        GATE_OPENED.notify_all();
+    }
+
     pub(crate) fn hold_like_a_filtered_connect() {
         let ms = HOLD_CONNECT_MS.load(Ordering::Relaxed);
         if ms > 0 {
             std::thread::sleep(Duration::from_millis(ms));
+        }
+        if GATE_CLOSED.load(Ordering::Relaxed) {
+            let mut closed = GATE.lock().unwrap();
+            while *closed {
+                closed = GATE_OPENED.wait(closed).unwrap();
+            }
         }
     }
 }

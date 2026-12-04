@@ -39,11 +39,28 @@ fn make_torrent(name: &str, data: &[u8]) -> Vec<u8> {
     t
 }
 
-fn fresh_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rillio-initial-check-{tag}"));
+/// A directory of this process's own (the pid keeps parallel runs apart),
+/// removed when the test ends.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fresh_dir(tag: &str) -> Scratch {
+    let dir = std::env::temp_dir().join(format!("rillio-initial-check-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 /// Adds the torrent over `dir` (where its file may already be) and returns

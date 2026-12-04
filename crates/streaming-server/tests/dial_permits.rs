@@ -15,7 +15,6 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::mpsc;
-use std::time::Duration;
 
 use librqbit::rillio_probe::{self, ProbeEvent};
 use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
@@ -53,10 +52,11 @@ async fn dials_in_flight_leave_every_live_slot_free() {
             let _ = tx.lock().unwrap().send((available_after, live_available));
         }
     });
-    // No dial completes while the test looks (each is held before connect()).
-    librqbit::rillio_test_hooks::hold_outgoing_connects(Duration::from_secs(10));
+    // No dial completes while the test looks: each is held before connect()
+    // until the test releases them.
+    librqbit::rillio_test_hooks::hold_outgoing_connects_until_released();
 
-    let dir = std::env::temp_dir().join("rillio-dial-permits");
+    let dir = std::env::temp_dir().join(format!("rillio-dial-permits-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let session = Session::new_with_opts(
@@ -100,6 +100,7 @@ async fn dials_in_flight_leave_every_live_slot_free() {
     }
     assert_eq!(last_dial_avail, 0, "the dial stage is bounded at {DIALS} attempts in flight");
 
-    librqbit::rillio_test_hooks::hold_outgoing_connects(Duration::ZERO);
+    librqbit::rillio_test_hooks::release_outgoing_connects();
     session.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
