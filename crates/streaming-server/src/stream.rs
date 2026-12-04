@@ -61,6 +61,9 @@ struct Flags {
     download: bool,
     subtitles: Option<String>,
     f: Vec<String>,
+    /// The stream's own trackers (`tr=`, as the core puts an addon stream's
+    /// tracker sources on the url), for a fresh add.
+    trackers: Vec<String>,
 }
 
 fn parse_flags(query: &Option<String>) -> Flags {
@@ -72,6 +75,7 @@ fn parse_flags(query: &Option<String>) -> Flags {
             "download" => flags.download = true,
             "subtitles" => flags.subtitles = Some(v.into_owned()),
             "f" => flags.f.push(v.into_owned()),
+            "tr" => flags.trackers.push(v.into_owned()),
             _ => {}
         }
     }
@@ -103,7 +107,7 @@ async fn handle_stream(
         Ok(n) if flags.f.is_empty() => FileRef::Index(n),
         _ => FileRef::Resolve(&resolve),
     };
-    let (handle, i) = match engine.get_or_create_for_file(&info_hash, file_ref).await {
+    let (handle, i) = match engine.get_or_create_for_file(&info_hash, file_ref, &flags.trackers).await {
         Ok(found) => found,
         Err(e) => {
             // Invalid index/filename, unresolved metadata or a refused

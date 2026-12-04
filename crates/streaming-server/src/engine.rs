@@ -37,13 +37,13 @@ pub type Handle = Arc<ManagedTorrent>;
 /// otherwise wait on forever.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// Default public trackers injected into every torrent, mirroring the blob
-/// (server.js:71921 / getDefaults). Without these, DHT is the only peer source
-/// and less-popular content gets zero peers; the addon's own trackers are added
-/// on top. librqbit supports UDP trackers.
+/// Default public trackers announced to for every torrent, after the
+/// torrent's own (an addon stream's or magnet's trackers). Without them DHT is
+/// the only peer source for an infohash-only stream and less-popular content
+/// gets zero peers. Mirrors the blob (server.js:71921 / getDefaults).
 ///
 /// These MUST reach a magnet through its `&tr=` params, not through
-/// `AddTorrentOptions::trackers` - see [`magnet_with_default_trackers`].
+/// `AddTorrentOptions::trackers` - see [`magnet_with_trackers`].
 const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.demonoid.ch:6969/announce",
@@ -111,7 +111,11 @@ fn rate_limit_from_env(var: &str) -> Option<std::num::NonZeroU32> {
         .and_then(std::num::NonZeroU32::new)
 }
 
-/// Append [`DEFAULT_TRACKERS`] to a magnet link as `&tr=` params.
+/// The one rule for the trackers a fresh add announces to, whichever way the
+/// torrent arrives (the stream route's `?tr=`, a `/create` `tracker:` source,
+/// a recovery record): the source's own trackers first, in their order, then
+/// [`DEFAULT_TRACKERS`], each url once. Returned as the magnet the add
+/// resolves, with every tracker a `&tr=` param.
 ///
 /// librqbit 8.1.1 honours `AddTorrentOptions::trackers` ONLY on the `.torrent`
 /// bytes path (session.rs extends the announce-list with them). The MAGNET path
@@ -123,14 +127,15 @@ fn rate_limit_from_env(var: &str) -> Option<std::num::NonZeroU32> {
 /// DEFAULT_TRACKERS doc warns about). Putting them in the URI is the only channel
 /// librqbit reads. Values are percent-encoded; `Magnet::parse` reads them back
 /// through `url::Url::query_pairs`, which decodes.
-fn magnet_with_default_trackers(magnet: &str) -> String {
-    // Every magnet we build or accept already carries `?xt=`, so `&tr=` appends
-    // cleanly. Duplicates (an addon magnet that already lists one of ours) are
-    // harmless: librqbit dedups trackers into a set before announcing.
-    let mut out = String::from(magnet);
-    for tracker in DEFAULT_TRACKERS {
-        out.push_str("&tr=");
-        out.extend(form_urlencoded::byte_serialize(tracker.as_bytes()));
+fn magnet_with_trackers(info_hash: &str, own: &[String]) -> String {
+    let mut out = format!("magnet:?xt=urn:btih:{info_hash}");
+    let mut seen = std::collections::HashSet::new();
+    let own = own.iter().map(|t| t.trim()).filter(|t| !t.is_empty());
+    for tracker in own.chain(DEFAULT_TRACKERS.iter().copied()) {
+        if seen.insert(tracker) {
+            out.push_str("&tr=");
+            out.extend(form_urlencoded::byte_serialize(tracker.as_bytes()));
+        }
     }
     out
 }
@@ -1523,12 +1528,7 @@ impl Engine {
         let bytes = match held {
             Ok(bytes) => bytes,
             Err(_) => {
-                let mut magnet = format!("magnet:?xt=urn:btih:{ih}");
-                for tracker in &record.trackers {
-                    magnet.push_str("&tr=");
-                    magnet.extend(form_urlencoded::byte_serialize(tracker.as_bytes()));
-                }
-                let magnet = magnet_with_default_trackers(&magnet);
+                let magnet = magnet_with_trackers(ih, &record.trackers);
                 self.resolve_metadata(AddTorrent::from_url(magnet)).await?.torrent_bytes.to_vec()
             }
         };
@@ -2365,27 +2365,25 @@ impl Engine {
         Ok(())
     }
 
-    /// Get-or-create a torrent from a magnet URL (`POST /:ih/create`, and the
-    /// auto-create behind [`Engine::get_or_create_for_file`]), downloading only
-    /// `pick` if it is new. An already-managed torrent is returned as it is,
-    /// selection untouched and WITHOUT re-adding (see
-    /// [`Engine::get_or_create_for_file`] for why a re-add is harmful), which
-    /// also skips a pointless metadata round trip to the swarm. Waits, bounded,
-    /// for the hash check so files are available for index resolution.
-    pub async fn add_magnet(&self, magnet: &str, pick: Pick<'_>) -> anyhow::Result<Handle> {
-        let info_hash = librqbit::Magnet::parse(magnet)
-            .context("not a valid magnet url")?
-            .as_id20()
-            .context("magnet has no BTv1 infohash")?
-            .as_string();
-        let handle = match self.get(&info_hash) {
+    /// Get-or-create a torrent from its infohash and the source's own trackers
+    /// (`POST /:ih/create`, and the auto-create behind
+    /// [`Engine::get_or_create_for_file`]), downloading only `pick` if it is
+    /// new. The trackers announced to are decided by [`magnet_with_trackers`].
+    /// An already-managed torrent is returned as it is, selection and trackers
+    /// untouched and WITHOUT re-adding (see [`Engine::get_or_create_for_file`]
+    /// for why a re-add is harmful), which also skips a pointless metadata
+    /// round trip to the swarm. Waits, bounded, for the hash check so files
+    /// are available for index resolution.
+    pub async fn add_magnet(
+        &self,
+        info_hash: &str,
+        own_trackers: &[String],
+        pick: Pick<'_>,
+    ) -> anyhow::Result<Handle> {
+        let handle = match self.get(info_hash) {
             Some(handle) => handle,
             None => {
-                // The defaults ride in the URI, the only channel librqbit reads
-                // for a magnet; an addon magnet's own trackers are preserved and
-                // ours are added on top, which is what the DEFAULT_TRACKERS doc
-                // always claimed happened.
-                let magnet = magnet_with_default_trackers(magnet);
+                let magnet = magnet_with_trackers(info_hash, own_trackers);
                 self.add_source(AddTorrent::from_url(magnet), pick).await?
             }
         };
@@ -2411,10 +2409,15 @@ impl Engine {
     /// again on a live torrent resets it to the `initializing` state
     /// (`overwrite: true` re-runs storage init), which makes the concurrent
     /// stream reads fail with "invalid state: initializing" and playback abort.
+    ///
+    /// `own_trackers` are the source's own (the stream url's `tr=` params),
+    /// used only by a fresh add, the same way `/create` uses its `tracker:`
+    /// sources (see [`magnet_with_trackers`]).
     pub async fn get_or_create_for_file(
         &self,
         info_hash: &str,
         file: FileRef<'_>,
+        own_trackers: &[String],
     ) -> anyhow::Result<(Handle, usize)> {
         let handle = match self.get(info_hash) {
             Some(handle) => {
@@ -2424,13 +2427,12 @@ impl Engine {
                 handle
             }
             None => {
-                let magnet = format!("magnet:?xt=urn:btih:{info_hash}");
                 let decide = |files: &[types::File]| file.resolve(files).map(|i| vec![i]);
                 let pick = match &file {
                     FileRef::Index(i) => Pick::Files(vec![*i]),
                     FileRef::Resolve(_) => Pick::Decide(&decide),
                 };
-                self.add_magnet(&magnet, pick).await?
+                self.add_magnet(info_hash, own_trackers, pick).await?
             }
         };
         let files = Self::files(&handle);
@@ -2743,7 +2745,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{
-        magnet_with_default_trackers, mark_prefetch_in, read_listen_pref, write_listen_pref,
+        magnet_with_trackers, mark_prefetch_in, read_listen_pref, write_listen_pref,
         DEFAULT_TRACKERS, TORRENT_PREFS_FILE,
     };
 
@@ -2752,17 +2754,8 @@ mod tests {
     // dropped and left every infohash-only add on DHT alone.
     #[test]
     fn librqbit_parses_our_default_trackers_out_of_a_bare_magnet() {
-        let bare = format!("magnet:?xt=urn:btih:{}", "a".repeat(40));
-        assert!(
-            librqbit::Magnet::parse(&bare)
-                .unwrap()
-                .trackers
-                .is_empty(),
-            "precondition: a bare magnet carries no trackers"
-        );
-
         let parsed =
-            librqbit::Magnet::parse(&magnet_with_default_trackers(&bare)).unwrap();
+            librqbit::Magnet::parse(&magnet_with_trackers(&"a".repeat(40), &[])).unwrap();
         assert_eq!(
             parsed.trackers,
             DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
@@ -2771,15 +2764,19 @@ mod tests {
     }
 
     #[test]
-    fn an_addon_magnets_own_trackers_survive_and_ours_are_added_on_top() {
-        let magnet = format!(
-            "magnet:?xt=urn:btih:{}&tr=udp%3A%2F%2Faddon.example%3A1337%2Fannounce",
-            "b".repeat(40)
-        );
+    fn a_sources_own_trackers_come_first_and_each_url_is_announced_once() {
+        let own = vec![
+            "udp://addon.example:1337/announce".to_owned(),
+            // One of ours, listed by the addon too.
+            DEFAULT_TRACKERS[1].to_owned(),
+            " udp://addon.example:1337/announce ".to_owned(),
+            String::new(),
+        ];
         let parsed =
-            librqbit::Magnet::parse(&magnet_with_default_trackers(&magnet)).unwrap();
-        assert_eq!(parsed.trackers[0], "udp://addon.example:1337/announce");
-        assert_eq!(parsed.trackers.len(), 1 + DEFAULT_TRACKERS.len());
+            librqbit::Magnet::parse(&magnet_with_trackers(&"b".repeat(40), &own)).unwrap();
+        let mut expected = vec!["udp://addon.example:1337/announce".to_owned(), DEFAULT_TRACKERS[1].to_owned()];
+        expected.extend(DEFAULT_TRACKERS.iter().filter(|t| **t != DEFAULT_TRACKERS[1]).map(|t| t.to_string()));
+        assert_eq!(parsed.trackers, expected);
     }
 
     #[test]
