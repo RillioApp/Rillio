@@ -123,6 +123,11 @@ pub struct FileFacts {
     pub audio: Vec<TrackFacts>,
     #[serde(default)]
     pub subtitles: Vec<TrackFacts>,
+    /// mpv's own values for the stats properties (the player's stats panel
+    /// reads the same ones while playing), by mpv's names, as mpv gave them:
+    /// the web's one row model formats both. Empty for an older record.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub stats: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -368,6 +373,7 @@ mod tests {
             video: None,
             audio: vec![],
             subtitles: vec![],
+            stats: serde_json::Map::new(),
         };
         // A measurement without facts, then an info read (a probe) with them:
         // the kind stays measured, the facts are the read's.

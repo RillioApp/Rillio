@@ -2871,6 +2871,22 @@ impl Engine {
 
     /// The torrent's files as the wire `File` shape. Empty if metadata is not
     /// yet resolved (magnet still fetching).
+    /// The torrent's payload files with their indices in [`Engine::files`]:
+    /// BEP 47 padding files (alignment filler, never written, listed by some
+    /// creators such as archive.org between every pair of files) left out.
+    pub fn payload_files(handle: &Handle) -> Vec<(usize, types::File)> {
+        handle
+            .with_metadata(|m| {
+                m.file_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, fi)| !fi.attrs.padding)
+                    .map(|(i, fi)| (i, wire_file(&fi.relative_filename, fi.len, fi.offset_in_torrent)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn files(handle: &Handle) -> Vec<types::File> {
         handle
             .with_metadata(|m| {
