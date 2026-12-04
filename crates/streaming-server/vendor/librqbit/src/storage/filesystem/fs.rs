@@ -58,6 +58,33 @@ pub fn rillio_pread_exact(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> any
     }
 }
 
+/// RILLIO (vendor/README-RILLIO.md, Change 4; upstream 9.1.0's Windows
+/// `pwrite_all`): write all of `buf` at `offset` through a positional write
+/// that may write less than asked (`seek_write` may). The published 8.1.1
+/// loop subtracted the count but wrote the SAME buffer at the SAME offset
+/// again, so a short write repeated the buffer's head over itself and left
+/// its tail unwritten. Advance both; 0 bytes written is an error, as
+/// `write_all_at` makes it on unix. Hidden-public so
+/// `crates/streaming-server/tests` can drive it with a writer that writes
+/// short on purpose.
+#[doc(hidden)]
+#[allow(unused)]
+pub fn rillio_pwrite_all_with(
+    mut offset: u64,
+    mut buf: &[u8],
+    mut write_at: impl FnMut(&[u8], u64) -> std::io::Result<usize>,
+) -> anyhow::Result<()> {
+    while !buf.is_empty() {
+        let n = write_at(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "wrote 0 bytes").into());
+        }
+        offset += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
 
@@ -145,13 +172,9 @@ impl TorrentStorage for FilesystemStorage {
             // RILLIO (Change 5): sparse before the first write, also for a
             // file an older version sized without the flag.
             of.mark_sparse_once();
-            let mut remaining = buf.len();
             let g = of.file.read();
             let f = g.as_ref().context("file is None")?;
-            while remaining > 0 {
-                remaining -= f.seek_write(buf, offset)?;
-            }
-            Ok(())
+            rillio_pwrite_all_with(offset, buf, |b, o| f.seek_write(b, o))
         }
         #[cfg(not(any(target_family = "unix", target_family = "windows")))]
         {

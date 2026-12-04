@@ -45,19 +45,29 @@ impl OpenedFile {
     /// converted on its first write here: measured, that keeps its data and
     /// still skips the zero-fill. A filesystem without sparse files (FAT32,
     /// exFAT) refuses; that file then behaves exactly as before, logged once.
+    ///
+    /// The marking happens under the file's WRITE lock and the flag is set
+    /// only after it: every size or write takes the lock too, so none can run
+    /// between another thread claiming the flag and the file being sparse
+    /// (setting the flag first let a second writer skip ahead of the mark).
     #[cfg(windows)]
     pub fn mark_sparse_once(&self) {
         use std::sync::atomic::Ordering;
-        if self.tried_marking_sparse.swap(true, Ordering::AcqRel) {
+        if self.tried_marking_sparse.load(Ordering::Acquire) {
             return;
         }
-        let g = self.file.read();
-        let Some(f) = g.as_ref() else { return };
-        if let Err(e) = super::sparse::mark_file_sparse(f) {
-            tracing::warn!(
-                "could not mark a data file sparse ({e}); a write far into it will \
-                 zero-fill the file up to that point first"
-            );
+        let g = self.file.write();
+        if self.tried_marking_sparse.load(Ordering::Acquire) {
+            return;
         }
+        if let Some(f) = g.as_ref() {
+            if let Err(e) = super::sparse::mark_file_sparse(f) {
+                tracing::warn!(
+                    "could not mark a data file sparse ({e}); a write far into it will \
+                     zero-fill the file up to that point first"
+                );
+            }
+        }
+        self.tried_marking_sparse.store(true, Ordering::Release);
     }
 }

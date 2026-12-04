@@ -153,7 +153,9 @@ as sparse" (bd62a3213ddc, 2025-06-10). It includes ced42663a422's lesson:
 upstream first called the mark INSIDE a `debug!` argument, so with debug
 logging off the file was never marked. Here the call is a statement of
 its own, and a refusal (FAT32/exFAT have no sparse files) is logged once
-at warn.
+at warn. The mark is made under the file's write lock and the "tried" flag
+set only after it, as upstream does; claiming the flag first let a second
+writer go ahead before the file was sparse.
 
 Why: `set_len` on a non-sparse file only moves the end of file. The first
 write far into the file makes NTFS zero-fill everything below it,
@@ -202,6 +204,15 @@ short or empty file "read" successfully, with the buffer left as it was:
   on disk (both pinned by the test above);
 - fastresume validation, which drops a bitfield only on a read ERROR, could
   not notice a data file that had been deleted and recreated empty.
+
+The write side had the mirror bug, fixed upstream in 9.1.0 and ported the
+same way: `pwrite_all` on Windows looped `remaining -= seek_write(buf,
+offset)` without advancing either, so a short write wrote the buffer's head
+again at the same offset and the tail never. It now goes through
+`rillio_pwrite_all_with` (hidden, re-exported from `storage::filesystem`),
+which advances both and treats 0 bytes written as `WriteZero`; pinned by
+`crates/streaming-server/tests/initial_check.rs` with a writer that writes
+short on purpose.
 
 ### Change 3: measurement hooks (compiled out of the app)
 

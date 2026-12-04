@@ -129,6 +129,38 @@ fn the_storage_read_fails_on_a_short_or_empty_file() {
     assert_eq!(&inside, b"234567");
 }
 
+/// The write side (upstream 9.1.0): a positional write that writes less than
+/// asked must be continued from where it stopped. The writer here writes at
+/// most 3 bytes a call into an in-memory "file"; the loop must end with every
+/// byte at its own offset.
+#[test]
+fn a_short_write_continues_where_it_stopped() {
+    let data: Vec<u8> = (0u8..20).collect();
+    let mut file = vec![0xEEu8; 32];
+    let mut calls = Vec::new();
+    librqbit::storage::filesystem::rillio_pwrite_all_with(5, &data, |buf, offset| {
+        calls.push((offset, buf.len()));
+        let n = buf.len().min(3);
+        file[offset as usize..offset as usize + n].copy_from_slice(&buf[..n]);
+        Ok(n)
+    })
+    .unwrap();
+    assert_eq!(&file[5..25], &data[..], "every byte at its own offset");
+    assert_eq!(&file[..5], &[0xEE; 5], "nothing written before the offset");
+    assert_eq!(&file[25..], &[0xEE; 7], "nothing written past the end");
+    assert_eq!(calls.first(), Some(&(5, 20)));
+    assert_eq!(calls.last(), Some(&(23, 2)), "the last call writes the tail at the end");
+    assert_eq!(calls.len(), 7);
+}
+
+/// A writer that makes no progress is an error, not an endless loop.
+#[test]
+fn a_write_of_zero_bytes_is_an_error() {
+    let err = librqbit::storage::filesystem::rillio_pwrite_all_with(0, b"abc", |_, _| Ok(0)).unwrap_err();
+    let io = err.downcast_ref::<std::io::Error>().expect("an io error");
+    assert_eq!(io.kind(), std::io::ErrorKind::WriteZero);
+}
+
 /// A fresh torrent whose content is all zeros: nothing is on disk, so the
 /// check must find nothing. Before the fix the check "read" every piece of
 /// the empty file as the zeroed read buffer and declared the torrent complete.
