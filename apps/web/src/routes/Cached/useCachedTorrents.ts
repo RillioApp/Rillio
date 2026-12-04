@@ -34,6 +34,11 @@ export type CacheEntry = {
     // The single selected file's index when the entry is one playable file,
     // absent for multi-file selections. Powers the row's play button.
     fileIdx?: number,
+    // What the colour store remembers about the playable file (measured while
+    // it played, or probed): `{ kind, dvProfile?, source, at }`. Absent when
+    // nothing is remembered, for a pack, and from a server that predates the
+    // store. Read only through common/colourKind's resolver.
+    colour?: { kind: string, dvProfile?: number, source: string, at?: number },
     // When the torrent entered the cache, unix epoch ms (server-stamped on add,
     // backfilled from file times for caches that predate the stamp). Optional
     // because an older server build simply doesn't send it; the date sort

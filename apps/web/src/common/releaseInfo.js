@@ -1,7 +1,8 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
 // What a release name says about the COPY: resolution, source, streaming
-// service, HDR kind, codec and release group. The Cache window's release line
+// service, codec and release group (the colour format is common/colourKind's
+// to say, from the best evidence there is). The Cache window's release line
 // is built from it, which is what tells two downloads of the same episode
 // apart ("2160p · ATVP WEB-DL · DV / HDR · FLUX" vs "1080p · WEB · H.264 ·
 // SuccessfulCrab"). And cleanName: a person-readable name for a torrent no
@@ -12,6 +13,7 @@
 // jest suite can require it directly.
 
 const { parseReleaseName, parseEpisode, stripPrefixes } = require('./releaseParse');
+const { colourLabel } = require('./colourKind');
 
 // Read on a spaced copy of the name ("H.265" -> "H 265", "WEB-DL" stays), so
 // word boundaries work on dot-separated scene names.
@@ -48,21 +50,6 @@ const CODECS = [
     [/\b(?:xvid|divx)\b/i, 'XviD'],
 ];
 
-const hdrKinds = (text) => {
-    const kinds = [];
-    if (/\b(?:dv|dovi|dolby ?vision)\b/i.test(text)) kinds.push('DV');
-    if (/\bhdr10(?:\+|plus)/i.test(text)) kinds.push('HDR10+');
-    else if (/\bhdr10\b/i.test(text)) kinds.push('HDR10');
-    else if (/\bhdr\b/i.test(text)) kinds.push('HDR');
-    return kinds;
-};
-
-const hdrLabelOf = (kinds) => {
-    if (kinds.length === 0) return null;
-    if (kinds.length === 1) return kinds[0] === 'DV' ? 'Dolby Vision' : kinds[0];
-    return kinds.join(' / ');
-};
-
 // Words that end a scene name but are packaging, never a group.
 const NOT_A_GROUP = /^(?:dl|rip|web|hdtv|x26[45]|h26[45]|hevc|avc|aac|ac3|dts|atmos|remux|bluray|\d+p|\d+bit|subs?|multi|dual|eng?)$/i;
 // Bracketed tails that are a tracker's mark or a checksum, not the group.
@@ -92,20 +79,21 @@ const groupOf = (raw) => {
     return null;
 };
 
-/** The packaging facets of a release name. Absent facets are null / []. */
+/**
+ * The packaging facets of a release name. Absent facets are null. The colour
+ * format is not one of them: that is common/colourKind's answer, which knows
+ * better evidence than the name (see `releaseLine`).
+ */
 const parseReleaseInfo = (raw) => {
     const name = typeof raw === 'string' ? raw : '';
     const text = spacedForTokens(name);
     const resolution = (RESOLUTIONS.find(([re]) => re.test(text)) ?? [null, null])[1];
     const sourceHit = SOURCES.find(([re]) => re.test(text));
     const service = text.match(SERVICE)?.[1] ?? null;
-    const hdr = hdrKinds(text);
     return {
         resolution,
         source: sourceHit ? sourceHit[1](text) : null,
         service,
-        hdr,
-        hdrLabel: hdrLabelOf(hdr),
         codec: (CODECS.find(([re]) => re.test(text)) ?? [null, null])[1],
         group: groupOf(name),
     };
@@ -113,15 +101,18 @@ const parseReleaseInfo = (raw) => {
 
 /**
  * The release line, as parts in display order: resolution (strong), service +
- * source, HDR kind, the codec only when nothing else says what kind of copy
- * this is (no HDR), then the group. Empty when the name says none of it.
+ * source, the colour format, the codec only when nothing else says what kind
+ * of copy this is (no HDR), then the group. Empty when nothing says any of it.
+ * `colour` is the resolved colour answer (common/colourKind resolveColour);
+ * its label is the HDR part.
  */
-const releaseLine = (info) => {
+const releaseLine = (info, colour) => {
     const parts = [];
     if (info.resolution) parts.push({ text: info.resolution, strong: true });
     const source = [info.service, info.source].filter(Boolean).join(' ');
     if (source.length > 0) parts.push({ text: source });
-    if (info.hdrLabel) parts.push({ text: info.hdrLabel });
+    const colourText = colourLabel(colour);
+    if (colourText) parts.push({ text: colourText });
     else if (info.codec) parts.push({ text: info.codec });
     if (info.group) parts.push({ text: info.group });
     return parts;

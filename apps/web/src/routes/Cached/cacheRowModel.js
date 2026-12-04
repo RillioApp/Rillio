@@ -30,6 +30,7 @@
 const { parseEpisode, parseReleaseName } = require('../../common/releaseParse');
 const { parseReleaseInfo, releaseLine, cleanName } = require('../../common/releaseInfo');
 const { decodeWatched, orderVideoIds } = require('../../common/watchedBitfield');
+const { resolveColour } = require('../../common/colourKind');
 
 const pad = (n) => String(n).padStart(2, '0');
 const isNumber = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -81,6 +82,14 @@ const episodeCount = (episodes) => new Set(episodes.flatMap((row) => {
 // What the entry is
 // ---------------------------------------------------------------------------
 
+/**
+ * The colour answer for a cache entry (common/colourKind): what the colour
+ * store remembers for its playable file (`entry.colour`, measured when it
+ * played or probed), else what its name says. The release line, the hero's
+ * HDR pill and the HDR filter all read this one value.
+ */
+const entryColour = (entry) => resolveColour({ remembered: entry.colour, text: entry.name });
+
 const episodeTag = (season, episode) => (isNumber(season) ? `S${pad(season)}E${pad(episode)}` : `Episode ${episode}`);
 
 const videoFor = (videos, season, episode) => {
@@ -116,7 +125,7 @@ const isPackName = (name) => {
  */
 const describeEntry = ({ entry, files, videos }) => {
     const meta = entry.meta;
-    const release = releaseLine(parseReleaseInfo(entry.name));
+    const release = releaseLine(parseReleaseInfo(entry.name), entryColour(entry));
     const { episodes } = splitFiles(files);
     const isSeries = meta === undefined || meta.type !== 'movie';
     // The file list decides when it says something: two or more episodes is a
@@ -694,7 +703,7 @@ const rowFacts = ({ entry, files, videos, library, addonNames, now }) => {
 };
 
 module.exports = {
-    rowFacts, etaText,
+    rowFacts, etaText, entryColour,
     splitFiles, describeEntry, episodeRows, itemView, rowVideoIds, packStrip, packSummary,
     diskText, viewText, minutesOf, copyNotes, primaryAction, recencyOf, lastActivityOf,
     formatSize, formatOf, relativeTime, exactTime, clockTime, basename, onDisk,

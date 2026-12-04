@@ -1,50 +1,36 @@
 // Parse an addon stream's title text into quality facets, then curate the best
-// pick per quality tier. Addons (Torrentio chiefly) encode resolution, HDR, size
-// and seeders in the name/description strings, so this is best-effort text parsing:
+// pick per quality tier. Addons (Torrentio chiefly) encode resolution, size and
+// seeders in the name/description strings, so this is best-effort text parsing:
 // anything we can't classify falls through to the "all streams" bucket rather than
 // being mis-tiered. Bitrate is not reported by addons; since every stream here is
 // the SAME title (same runtime), file SIZE is a faithful proxy for bitrate, so we
-// rank "highest bitrate / quality" by size within a tier.
+// rank "highest bitrate / quality" by size within a tier. The colour format (HDR
+// or not, which kind) is NOT parsed here: it is common/colourKind's answer, from
+// the best evidence there is (measured, probed, then the name).
 
-// Streams carry more than the parser needs (the UI attaches onClick, deep links,
-// etc.); the parser only reads name/description, so the rest is kept open.
-type StreamLike = { name?: string | null; description?: string | null; [key: string]: any };
+// Plain CommonJS (jest requires it directly: tests/streamQuality.spec.js).
+//
+// Shapes. A stream is the addon's object (the UI attaches onClick, deep links,
+// etc.). A quality is { resolution, hdr, colour, size, seeders, flags, langs }. A pick
+// is { tierKey, label, entry, candidates }: `candidates` is the tier's OWN
+// ranked list and `entry` is always candidates[0], so consumers that only read
+// `entry` keep the exact pre-candidates behavior; the tiles use the tail to
+// offer "switch to the next source in this tier". A screen is
+// { hdr, resolutionHeight }.
 
-type Quality = {
-    resolution: number | null;
-    hdr: boolean;
-    size: number | null;
-    seeders: number | null;
-    flags: string[];
-    langs: Set<string>;
-};
+const { resolveColour, streamText, colourKey } = require('../../../common/colourKind');
 
-type WithQuality = { stream: StreamLike; quality: Quality };
-
-type Tier = { key: string; label: string; match: (q: Quality) => boolean };
-
-// `candidates` is the tier's OWN ranked list; `entry` is always candidates[0],
-// so consumers that only read `entry` keep the exact pre-candidates behavior.
-// The tiles use the tail to offer "switch to the next source in this tier".
-type Pick = { tierKey: string; label: string; entry: WithQuality; candidates: WithQuality[] };
-
-type Curated = { picks: Pick[]; rest: WithQuality[] };
-
-type Recommendation = { entry: WithQuality; label: string; tierKey: string; pickIndex: number; candidates?: WithQuality[] };
-
-type Screen = { hdr?: boolean; resolutionHeight: number };
-
-const SIZE_UNITS: Record<string, number> = { tb: 1099511627776, tib: 1099511627776, gb: 1073741824, gib: 1073741824, mb: 1048576, mib: 1048576 };
+const SIZE_UNITS = { tb: 1099511627776, tib: 1099511627776, gb: 1073741824, gib: 1073741824, mb: 1048576, mib: 1048576 };
 
 // Human-readable size for a byte count (the display counterpart of parseSize).
-const formatSize = (bytes: number | null | undefined): string | null => {
+const formatSize = (bytes) => {
     if (!bytes) return null;
     const gb = bytes / SIZE_UNITS.gb;
     if (gb >= 1) return `${gb.toFixed(1)} GB`;
     return `${Math.round(bytes / SIZE_UNITS.mb)} MB`;
 };
 
-const parseSize = (text: string): number | null => {
+const parseSize = (text) => {
     const m = /([\d.]+)\s*(tib|tb|gib|gb|mib|mb)/i.exec(text);
     if (!m) return null;
     const n = parseFloat(m[1]);
@@ -52,13 +38,13 @@ const parseSize = (text: string): number | null => {
     return (isNaN(n) || !unit) ? null : Math.round(n * unit);
 };
 
-const parseSeeders = (text: string): number | null => {
+const parseSeeders = (text) => {
     // Torrentio: "👤 16". Others: "Seeders: 16" / "16 seeds".
     const m = /👤\s*(\d+)/.exec(text) || /(?:seeders?|seeds)\D{0,3}(\d+)/i.exec(text) || /(\d+)\s*(?:seeders?|seeds)/i.exec(text);
     return m ? parseInt(m[1], 10) : null;
 };
 
-const parseResolution = (text: string): number | null => {
+const parseResolution = (text) => {
     if (/\b(4k|2160p?|uhd)\b/i.test(text)) return 2160;
     if (/\b1440p?\b/i.test(text)) return 1440;
     if (/\b1080p?\b|\bfhd\b/i.test(text)) return 1080;
@@ -67,12 +53,10 @@ const parseResolution = (text: string): number | null => {
     return null;
 };
 
-const parseHdr = (text: string): boolean => /\b(hdr10\+?|hdr|dolby\s*vision|dovi|\bdv\b)\b/i.test(text);
-
 // Country (from a flag emoji) -> ISO 639-2 language code. Torrentio marks audio
 // languages with country flags; this maps the common ones. Unmapped flags are
 // still shown, they just don't participate in language matching.
-const COUNTRY_LANG: Record<string, string> = {
+const COUNTRY_LANG = {
     GB: 'eng', US: 'eng', AU: 'eng', CA: 'eng', IE: 'eng', NZ: 'eng',
     IT: 'ita', FR: 'fra', DE: 'deu', AT: 'deu', ES: 'spa', MX: 'spa', AR: 'spa',
     PT: 'por', BR: 'por', RU: 'rus', JP: 'jpn', KR: 'kor', CN: 'zho', TW: 'zho',
@@ -83,28 +67,33 @@ const COUNTRY_LANG: Record<string, string> = {
 };
 
 // Extract flag emojis (pairs of regional-indicator symbols) + their languages.
-const parseLanguages = (text: string): { flags: string[]; langs: Set<string> } => {
-    const flags: string[] = [];
-    const langs = new Set<string>();
+const parseLanguages = (text) => {
+    const flags = [];
+    const langs = new Set();
     const re = /[\u{1F1E6}-\u{1F1FF}]{2}/gu;
-    let m: RegExpExecArray | null;
+    let m;
     while ((m = re.exec(text)) !== null) {
         const flag = m[0];
         if (!flags.includes(flag)) flags.push(flag);
-        const country = String.fromCharCode(flag.codePointAt(0)! - 0x1F1E6 + 65, flag.codePointAt(2)! - 0x1F1E6 + 65);
+        const country = String.fromCharCode(flag.codePointAt(0) - 0x1F1E6 + 65, flag.codePointAt(2) - 0x1F1E6 + 65);
         if (COUNTRY_LANG[country]) langs.add(COUNTRY_LANG[country]);
     }
     if (/\bmulti\b/i.test(text)) langs.add('multi');
     return { flags, langs };
 };
 
-// Returns { resolution, hdr, size, seeders, flags, langs } for one stream.
-const parseStream = (stream: StreamLike): Quality => {
+// Returns { resolution, hdr, colour, size, seeders, flags, langs } for one
+// stream. `colour` is THE colour answer (common/colourKind: measured, probed,
+// named or none) and `hdr` its yes / no / null-for-unknown. `remembered` is the
+// colour store's record for this stream's file, when there is one.
+const parseStream = (stream, remembered) => {
     const text = `${stream.name || ''} ${stream.description || ''}`;
     const { flags, langs } = parseLanguages(text);
+    const colour = resolveColour({ remembered, text: streamText(stream) });
     return {
         resolution: parseResolution(text),
-        hdr: parseHdr(text),
+        hdr: colour.hdr,
+        colour,
         size: parseSize(text),
         seeders: parseSeeders(text),
         flags,
@@ -116,7 +105,7 @@ const parseStream = (stream: StreamLike): Quality => {
 // releases with NO language markers are assumed English (Torrentio only flags
 // non-English/multi audio), so they half-match when English is wanted; a stream
 // explicitly marked as OTHER languages ranks last.
-const langScore = (quality: Quality, lang: string | null | undefined): number => {
+const langScore = (quality, lang) => {
     if (!lang) return 1;
     if (quality.langs.has(lang) || quality.langs.has('multi')) return 2;
     if (quality.langs.size === 0) return lang === 'eng' ? 2 : 1;
@@ -124,16 +113,19 @@ const langScore = (quality: Quality, lang: string | null | undefined): number =>
 };
 
 // The four quality tiers, most-capable first. `match` is exclusive so a 4K HDR
-// stream only ever fills the 4K HDR tier (not the SDR 4K one).
-const TIERS: Tier[] = [
-    { key: '4k-hdr', label: '4K HDR', match: (q) => (q.resolution ?? 0) >= 2160 && q.hdr },
-    { key: '1080-hdr', label: '1080p HDR', match: (q) => q.resolution === 1080 && q.hdr },
-    { key: '4k', label: '4K', match: (q) => (q.resolution ?? 0) >= 2160 && !q.hdr },
-    { key: '1080', label: '1080p', match: (q) => q.resolution === 1080 && !q.hdr },
+// stream only ever fills the 4K HDR tier (not the 4K one). The HDR tiers take
+// streams KNOWN to be HDR (`hdr === true`, from any evidence); the plain tiers
+// take SDR and UNKNOWN alike, because their labels claim a resolution only
+// (see common/colourKind for what unknown means).
+const TIERS = [
+    { key: '4k-hdr', label: '4K HDR', hdr: true, match: (q) => (q.resolution ?? 0) >= 2160 && q.hdr === true },
+    { key: '1080-hdr', label: '1080p HDR', hdr: true, match: (q) => q.resolution === 1080 && q.hdr === true },
+    { key: '4k', label: '4K', hdr: false, match: (q) => (q.resolution ?? 0) >= 2160 && q.hdr !== true },
+    { key: '1080', label: '1080p', hdr: false, match: (q) => q.resolution === 1080 && q.hdr !== true },
 ];
 
-const bySizeDesc = (a: WithQuality, b: WithQuality): number => (b.quality.size || 0) - (a.quality.size || 0);
-const bySeedersDesc = (a: WithQuality, b: WithQuality): number => (b.quality.seeders || 0) - (a.quality.seeders || 0);
+const bySizeDesc = (a, b) => (b.quality.size || 0) - (a.quality.size || 0);
+const bySeedersDesc = (a, b) => (b.quality.seeders || 0) - (a.quality.seeders || 0);
 
 // Curate in two passes. Pass 1: the best stream of each tier IN the wanted
 // language (explicit flag or MULTi; unmarked releases count as English). Pass 2:
@@ -142,11 +134,16 @@ const bySeedersDesc = (a: WithQuality, b: WithQuality): number => (b.quality.see
 // it appears once). Returns { picks, rest }.
 // If nothing matches any tier at all, the single best-available stream becomes
 // the one pick so the user always has a curated option.
-const curateStreams = (streams: StreamLike[], lang: string | null | undefined): Curated => {
-    const withQuality: WithQuality[] = streams.map((stream) => ({ stream, quality: parseStream(stream) }));
-    const byLangThenSize = (a: WithQuality, b: WithQuality) => (langScore(b.quality, lang) - langScore(a.quality, lang)) || bySizeDesc(a, b);
-    const used = new Set<StreamLike>();
-    const picks: Pick[] = [];
+// `colourOf(stream)` is the colour store's record for a stream (undefined when
+// none is known); absent, every stream is judged by its name alone.
+const curateStreams = (streams, lang, colourOf) => {
+    const withQuality = streams.map((stream) => ({
+        stream,
+        quality: parseStream(stream, typeof colourOf === 'function' ? colourOf(stream) : undefined),
+    }));
+    const byLangThenSize = (a, b) => (langScore(b.quality, lang) - langScore(a.quality, lang)) || bySizeDesc(a, b);
+    const used = new Set();
+    const picks = [];
 
     // Pass 1 - wanted language, per tier.
     for (const tier of TIERS) {
@@ -188,10 +185,12 @@ const curateStreams = (streams: StreamLike[], lang: string | null | undefined): 
 //            downloads start faster).
 //   auto:    the tier the screen can show; if the exact tier is absent, take the
 //            highest-quality pick (at or above the screen downscales cleanly).
+//            An HDR screen wants a stream KNOWN to be HDR; an SDR screen takes
+//            SDR or unknown (the player tone maps either way).
 // Returns { entry, label, tierKey, pickIndex } where pickIndex is the index into
 // picks when the recommendation is one of them, or -1 (speed can recommend a
 // stream outside the curated picks).
-const recommendStream = ({ picks, rest }: Curated, preset: string, screen: Screen | null | undefined, lang: string | null | undefined): Recommendation | null => {
+const recommendStream = ({ picks, rest }, preset, screen, lang) => {
     if (!picks.length && !rest.length) return null;
 
     if (preset === 'speed') {
@@ -202,7 +201,7 @@ const recommendStream = ({ picks, rest }: Curated, preset: string, screen: Scree
         const all = picks.map((p) => p.entry).concat(rest);
         const withLang = lang ? all.filter((e) => langScore(e.quality, lang) === 2) : all;
         const pool = withLang.length ? withLang : all;
-        const bySpeed = (a: WithQuality, b: WithQuality): number => {
+        const bySpeed = (a, b) => {
             const seeders = (b.quality.seeders || 0) - (a.quality.seeders || 0);
             if (seeders !== 0) return seeders;
             const sizeA = a.quality.size || Infinity, sizeB = b.quality.size || Infinity;
@@ -228,7 +227,7 @@ const recommendStream = ({ picks, rest }: Curated, preset: string, screen: Scree
         const ideal = pool.find((p) => {
             const q = p.entry.quality;
             const res = (q.resolution ?? 0) >= 2160 ? 2160 : (q.resolution === 1080 ? 1080 : q.resolution);
-            return res === wantRes && !!q.hdr === wantHdr;
+            return res === wantRes && (wantHdr ? q.hdr === true : q.hdr !== true);
         });
         const chosen = ideal || pool[0];
         return { entry: chosen.entry, label: chosen.label, tierKey: chosen.tierKey, pickIndex: picks.indexOf(chosen) };
@@ -239,6 +238,37 @@ const recommendStream = ({ picks, rest }: Curated, preset: string, screen: Scree
     return { entry: pool[0].entry, label: pool[0].label, tierKey: pool[0].tierKey, pickIndex: picks.indexOf(pool[0]) };
 };
 
+// How many probes one title may spend. A probe can only move a stream out of
+// a PLAIN tier (unknown -> HDR) or confirm it there, so the decisions it can
+// change are the plain tiers' heads: one per plain tier per curation pass
+// (wanted language, overall). That is one full set of the tiles a probe can
+// re-tier; past it the rest stay named-only.
+const PROBES_PER_TITLE = TIERS.filter((tier) => !tier.hdr).length * 2;
+
+// The streams worth probing, best first: those whose answer can change a
+// decision on screen, and only while it is unknown. That is the Auto
+// recommendation (when unknown) and the head of every plain tier (an unknown
+// head that is really HDR belongs in the HDR tier, and on an HDR screen Auto
+// would take it). Torrents only (only they can be probed), never a stream
+// already answered by any evidence, and never more than `limit`.
+const probeCandidates = ({ picks }, rec, limit) => {
+    const plain = new Set(TIERS.filter((tier) => !tier.hdr).flatMap((tier) => [tier.key, `${tier.key}-lang`]));
+    const ordered = [];
+    if (rec && rec.entry) ordered.push(rec.entry);
+    for (const pick of picks) {
+        if (plain.has(pick.tierKey) || pick.tierKey === 'best') ordered.push(pick.entry);
+    }
+    const out = [];
+    for (const entry of ordered) {
+        if (out.length >= limit) break;
+        if (out.includes(entry)) continue;
+        if (entry.quality.colour.source !== 'none') continue;
+        if (colourKey(entry.stream) === null) continue;
+        out.push(entry);
+    }
+    return out;
+};
+
 // Language code -> representative country, covering the full ISO 639-2 catalog
 // the language picker lists (COUNTRY_LANG above only covers what torrent names
 // carry, ~40 languages - every other row fell back to the 🌐 globe). Where ISO
@@ -246,7 +276,7 @@ const recommendStream = ({ picks, rest }: Curated, preset: string, screen: Scree
 // BOTH are keys, so lookups work regardless of which form a code arrives in.
 // A representative country is an editorial pick (eng -> GB, spa -> ES); truly
 // country-less languages (Esperanto, Interlingua, Latin scripts aside) keep 🌐.
-const LANG_COUNTRY: Record<string, string> = {
+const LANG_COUNTRY = {
     aar: 'DJ', abk: 'GE', afr: 'ZA', aka: 'GH', alb: 'AL', sqi: 'AL', amh: 'ET',
     ara: 'SA', arg: 'ES', arm: 'AM', hye: 'AM', asm: 'IN', ava: 'RU', aym: 'BO',
     aze: 'AZ', bak: 'RU', bam: 'ML', baq: 'ES', eus: 'ES', bel: 'BY', ben: 'BD',
@@ -277,13 +307,13 @@ const LANG_COUNTRY: Record<string, string> = {
     wol: 'SN', xho: 'ZA', yid: 'IL', yor: 'NG', zha: 'CN', zul: 'ZA',
 };
 
-const countryFlag = (country: string): string =>
+const countryFlag = (country) =>
     String.fromCodePoint(0x1F1E6 + country.charCodeAt(0) - 65, 0x1F1E6 + country.charCodeAt(1) - 65);
 
 // Representative flag emoji for a language code. The direct table first; the
 // COUNTRY_LANG reverse scan stays as a safety net for any code that reaches us
 // in a form the table does not spell.
-const flagFor = (lang: string): string | null => {
+const flagFor = (lang) => {
     if (LANG_COUNTRY[lang]) {
         return countryFlag(LANG_COUNTRY[lang]);
     }
@@ -296,8 +326,8 @@ const flagFor = (lang: string): string | null => {
 };
 
 // Every language that appears (explicitly) across the given streams.
-const availableLanguages = (streams: StreamLike[]): string[] => {
-    const out = new Set<string>();
+const availableLanguages = (streams) => {
+    const out = new Set();
     for (const stream of streams) {
         const { langs } = parseLanguages(`${stream.name || ''} ${stream.description || ''}`);
         langs.forEach((l) => { if (l !== 'multi') out.add(l); });
@@ -305,4 +335,14 @@ const availableLanguages = (streams: StreamLike[]): string[] => {
     return [...out];
 };
 
-export { parseStream, curateStreams, recommendStream, flagFor, availableLanguages, formatSize, TIERS };
+module.exports = {
+    parseStream,
+    curateStreams,
+    recommendStream,
+    probeCandidates,
+    PROBES_PER_TITLE,
+    flagFor,
+    availableLanguages,
+    formatSize,
+    TIERS,
+};
