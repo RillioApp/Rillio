@@ -298,6 +298,20 @@ impl EngineEnv {
     }
 }
 
+/// How many MiB of downloaded blocks may wait in memory for the disk
+/// (librqbit's `defer_writes_up_to`). Past it, the download waits for the
+/// disk instead of growing the queue.
+///
+/// Measured 2026-12-04 (scratch bench, a 2 GiB stream over loopback from a
+/// local seeder, cache on E: = Samsung 870 QVO, download cap lifted, about
+/// 210 MB/s, 2-4 alternating runs each): complete 9.6-11.9 s at 32, 9.7-10.6 s
+/// at 256, 9.7-11.0 s with the old unbounded queue, inside each other's
+/// spread; first byte 0.17-0.28 s for all; peak working set 56-65 MiB at
+/// 32, about 295 MiB at 256, 297-640 MiB unbounded (it grows with how far
+/// the download outruns the disk). The 2 GiB stayed inside the drive's SLC
+/// cache, so sustained QLC writes were not reached.
+const DEFER_WRITES_MIB: usize = 32;
+
 /// "Any free port" (port 0: the system picks one when the listener opens).
 const LOCAL_ONLY_PORTS: std::ops::Range<u16> = 0..1;
 
@@ -1577,8 +1591,11 @@ impl Engine {
             socks_proxy_url: socks_proxy,
             // Batch disk writes (hold up to 32 MiB in memory before flushing) so
             // per-write fsync stalls don't cap throughput once a well-seeded title
-            // starts saturating the pipe.
-            defer_writes_up_to: Some(32 * 1024 * 1024),
+            // starts saturating the pipe. The unit is MiB: librqbit sizes the
+            // write queue as `mb * 1024 * 1024 / (CHUNK_SIZE + 300)` items
+            // (vendor session.rs), so this was `32 * 1024 * 1024` (about 2.1e9
+            // queue slots, no bound at all) until review round 1.
+            defer_writes_up_to: Some(DEFER_WRITES_MIB),
             // Drop dead/slow peers faster so their connection slots recycle to live
             // ones instead of sitting idle on a stalled handshake.
             peer_opts: Some(librqbit::PeerConnectionOptions {
