@@ -26,10 +26,11 @@ type TorrentSettingsView = {
     incoming: Incoming,
 };
 
-// The server re-checks "is anything downloading" this often (INCOMING_RECHECK
-// in crates/streaming-server/src/engine.rs), so the status cannot change
-// faster than this on its own; a toggle answers with the new state at once.
-const STATUS_REFRESH_MS = 5000;
+// How often this page refreshes the status it shows while it is open: the
+// page's own cadence, not a copy of any server timer (the server changes the
+// state when a stream opens or a play starts, and on its own rechecks).
+// A toggle does not wait for it: the POST answers with the new state.
+const STATUS_POLL_MS = 5000;
 
 const normalizeBase = (url?: string | null): string | null =>
     typeof url === 'string' && url.length > 0 ? url.replace(/\/+$/, '') : null;
@@ -73,7 +74,7 @@ const useFasterDownloads = (streamingServerUrl?: string | null) => {
                 setAvailable(false);
             });
         load();
-        const timer = setInterval(load, STATUS_REFRESH_MS);
+        const timer = setInterval(load, STATUS_POLL_MS);
         return () => {
             cancelled = true;
             clearInterval(timer);
