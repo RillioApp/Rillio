@@ -39,6 +39,8 @@ default-tls = [
     "librqbit-core/sha1-crypto-hash",
 ]
 disable-upload = []
+# Rillio: measurement hooks (src/rillio_probe.rs). Off in the app.
+rillio-probe = []
 http-api = [
     "axum",
     "tower-http",

@@ -203,7 +203,7 @@ short or empty file "read" successfully, with the buffer left as it was:
 - fastresume validation, which drops a bitfield only on a read ERROR, could
   not notice a data file that had been deleted and recreated empty.
 
-### Change 3: measurement hooks (inert in the app)
+### Change 3: measurement hooks (compiled out of the app)
 
 `src/rillio_probe.rs` (new, `pub mod rillio_probe` in `src/lib.rs`): a
 process-wide event sink and `emit(|| ...)` calls at the points that tell
@@ -211,13 +211,17 @@ where a stream's peers and seconds go: where a peer address came from
 (`session.rs` make_peer_rx: DHT, tracker, initial; `live/mod.rs`: PEX,
 incoming), the live-peer permit wait, the dial slot wait and connect()
 duration (`stream_connect.rs`), TCP connected, handshake, choke/unchoke and
-death with its error. With no sink installed each call is one atomic load;
-only `crates/streaming-server/examples/swarm_probe.rs` installs one.
+death with its error.
 
-`rillio_probe::bind_ip()` reads `RILLIO_PROBE_BIND_IP` once; when set, peer
-dials and the DHT socket bind that source address (the "direct" arm that
-compared dialing through a tunnel with dialing past it). Unset in the app,
-so nothing binds.
+All of it is behind the `rillio-probe` cargo feature (`Cargo.toml`), which
+the streaming server's `probe` feature turns on and only
+`examples/swarm_probe.rs` and `tests/dial_permits.rs` require. Without it
+`install` does not exist, `emit` is an empty inline function and
+`bind_ip()` returns `None` without reading anything.
+
+With the feature, `rillio_probe::bind_ip()` reads `RILLIO_PROBE_BIND_IP`
+once; when set, peer dials and the DHT socket bind that source address (the
+"direct" arm that compared dialing through a tunnel with dialing past it).
 
 `SessionOptions::dht_listen_ip` (new, `None` = upstream's all interfaces):
 the address the non-persistent DHT socket binds. The engine passes the
