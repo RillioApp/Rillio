@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use librqbit::{AddTorrent, AddTorrentOptions};
 use librqbit_sha1_wrapper::{ISha1, Sha1};
-use rillio_streaming_server::engine::{write_listen_choice, EngineEnv, Pick};
+use rillio_streaming_server::engine::{write_torrent_settings, EngineEnv, Pick};
+use rillio_streaming_server::types::{TorrentSettings, TorrentSettingsPatch};
 use rillio_streaming_server::Engine;
 
 const PIECE: usize = 16_384;
@@ -155,10 +156,26 @@ fn never_finishing(tag: &str) -> Vec<u8> {
     make_torrent(&format!("{tag}.bin"), &payload(tag))
 }
 
+/// The user's answer, written before an engine starts on `dir`.
+fn chose_before_start(dir: &Path, choice: bool) {
+    write_torrent_settings(dir, &TorrentSettings { listen_choice: Some(choice), ..TorrentSettings::default() })
+        .unwrap();
+}
+
+/// The user's answer, given to a running engine (the settings page's path).
+async fn choose(engine: &Engine, choice: bool) {
+    engine
+        .update_torrent_settings(TorrentSettingsPatch { listen_enabled: Some(choice), streaming_mode: None })
+        .await
+        .unwrap();
+}
+
+const SETTINGS_FILE: &str = "torrent-settings.json";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_who_chose_off_stays_off_and_on_applies_at_once() {
     let dir = fresh_dir("chose-off");
-    write_listen_choice(&dir, false).unwrap();
+    chose_before_start(&dir, false);
     let engine = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
 
     let handle = engine.add_blob(never_finishing("off"), Pick::Files(vec![0])).await.unwrap();
@@ -168,13 +185,61 @@ async fn a_user_who_chose_off_stays_off_and_on_applies_at_once() {
     assert_eq!((view.state, view.port), ("off", None), "a download does not override the user's no");
 
     // The same torrent, the choice flipped: it was the choice that kept it closed.
-    write_listen_choice(&dir, true).unwrap();
-    engine.apply_incoming().await;
+    choose(&engine, true).await;
     let view = engine.incoming_view();
     assert_eq!(view.state, "open");
     assert!(view.port.is_some());
 
     engine.session().stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The engine reads the settings file once and holds the choice: a damaged
+/// file under a running engine changes nothing, and an engine that starts on
+/// a damaged file reads it as OFF. A write that fails leaves the held choice
+/// as it was (the port stays closed) and is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_or_unwritable_settings_file_never_opens_the_port() {
+    let dir = fresh_dir("damaged");
+    let engine = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
+    choose(&engine, false).await;
+    let handle = engine.add_blob(never_finishing("damaged"), Pick::Files(vec![0])).await.unwrap();
+    tokio::time::timeout(HANG, handle.wait_until_initialized()).await.unwrap().unwrap();
+
+    // Gate: the file is damaged under the running engine (an older build's
+    // in-place write cut short), then the rule is applied.
+    for damaged in [&b""[..], b"{\"version\":2,\"listenCho"] {
+        std::fs::write(dir.join(SETTINGS_FILE), damaged).unwrap();
+        engine.apply_incoming().await;
+        assert_eq!(engine.incoming_view().state, "off", "the held choice decides, not the file");
+    }
+
+    // Gate: another program holds the file open with no sharing, so the
+    // engine's write (a rename over it) cannot land. The write fails loudly and
+    // the held refusal stays.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(SETTINGS_FILE)).unwrap();
+        let refused = engine
+            .update_torrent_settings(TorrentSettingsPatch { listen_enabled: Some(true), streaming_mode: None })
+            .await;
+        assert!(refused.is_err(), "a write that did not land is an error");
+        engine.apply_incoming().await;
+        assert_eq!(engine.incoming_view().state, "off", "a failed write changes nothing");
+        assert_eq!(engine.torrent_settings().listen_choice, Some(false));
+        drop(held);
+    }
+    engine.session().stop().await;
+
+    // A start on a damaged file: off, never the default.
+    std::fs::write(dir.join(SETTINGS_FILE), b"").unwrap();
+    let restarted = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
+    assert_eq!(restarted.torrent_settings().listen_choice, Some(false));
+    restarted.apply_incoming().await;
+    assert_eq!(restarted.incoming_view().state, "off");
+    restarted.session().stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A UDP tracker (BEP 15) that answers connects and reports the port of every
@@ -229,13 +294,11 @@ async fn trackers_hear_the_real_port_and_hear_again_when_it_changes() {
     assert_eq!(next_port(&mut ports).await, open, "the first announce names the listening port");
 
     // Turned off: the trackers hear port 0 at once, not at the next interval.
-    write_listen_choice(&dir, false).unwrap();
-    engine.apply_incoming().await;
+    choose(&engine, false).await;
     assert_eq!(next_port(&mut ports).await, 0, "closing re-announces without a port");
 
     // And back on.
-    write_listen_choice(&dir, true).unwrap();
-    engine.apply_incoming().await;
+    choose(&engine, true).await;
     let reopened = engine.incoming_view().port.expect("open again");
     assert_eq!(next_port(&mut ports).await, reopened, "reopening re-announces the port");
 
@@ -245,7 +308,7 @@ async fn trackers_hear_the_real_port_and_hear_again_when_it_changes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_proxy_keeps_it_off_whatever_the_choice() {
     let dir = fresh_dir("proxy");
-    write_listen_choice(&dir, true).unwrap();
+    chose_before_start(&dir, true);
     // Nothing listens there: the outgoing side fails, which is not what is tested.
     let env = EngineEnv { socks_proxy: Some("socks5://127.0.0.1:9".to_owned()), ..loopback_env() };
     let engine = Engine::new_with_env(dir, env).await.unwrap();

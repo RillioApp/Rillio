@@ -96,6 +96,11 @@ impl Success {
     }
 }
 
+/// Incoming connections for a user who never chose (owner decision
+/// 2026-12-04: on). The one place this default lives;
+/// [`TorrentSettings::listen_on`] is the one reader.
+pub const INCOMING_DEFAULT: bool = true;
+
 /// The persisted torrent preferences (`torrent-settings.json` in the cache
 /// root; see `engine::read_torrent_settings` for the file format and how a
 /// file from an older version is read). Rillio-specific, not part of the
@@ -103,7 +108,7 @@ impl Success {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TorrentSettings {
     /// The user's answer to "accept incoming connections": `None` until they
-    /// choose, which means yes (owner decision 2026-12-04).
+    /// choose, which means [`INCOMING_DEFAULT`].
     pub listen_choice: Option<bool>,
     /// Streaming mode: watched, un-kept streams are cleaned up from the cache
     /// automatically (the ephemeral sweeper in engine.rs). Defaults ON.
@@ -114,7 +119,13 @@ impl TorrentSettings {
     /// Whether the user wants incoming connections (whether they are open
     /// right now is `engine::incoming_wanted`).
     pub fn listen_on(&self) -> bool {
-        self.listen_choice.unwrap_or(true)
+        self.listen_on_with(INCOMING_DEFAULT)
+    }
+
+    /// [`TorrentSettings::listen_on`] for a given default, so the rule can be
+    /// tested whatever the default is.
+    pub fn listen_on_with(&self, default: bool) -> bool {
+        self.listen_choice.unwrap_or(default)
     }
 }
 

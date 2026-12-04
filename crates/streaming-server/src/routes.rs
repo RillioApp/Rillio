@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Redirect};
 use axum::Json;
 
 use crate::config::Config;
-use crate::engine::{self, BtProfile, Engine};
+use crate::engine::{BtProfile, Engine};
 use crate::types::{
     DeviceInfo, NetworkInfo, SettingsOption, SettingsResponse, SettingsSelection, SettingsValues,
     Success, TorrentSettingsView,
@@ -114,21 +114,12 @@ pub async fn post_torrent_settings(
     State(engine): State<Engine>,
     Json(patch): Json<crate::types::TorrentSettingsPatch>,
 ) -> Result<Json<TorrentSettingsView>, (StatusCode, String)> {
-    // Merge over the persisted settings so a one-field POST (the web posts each
-    // toggle alone) cannot reset the others. Streaming mode is re-read by the
-    // ephemeral sweeper each sweep; incoming connections are re-applied here.
-    let mut settings = engine::read_torrent_settings(engine.cache_root());
-    if let Some(choice) = patch.listen_enabled {
-        settings.listen_choice = Some(choice);
+    // A one-field POST (the web posts each toggle alone) leaves the others as
+    // they are: the engine merges it over what it holds.
+    if let Err(e) = engine.update_torrent_settings(patch).await {
+        tracing::error!("failed to persist torrent settings: {e:#}");
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("saving the setting failed: {e:#}")));
     }
-    if let Some(streaming_mode) = patch.streaming_mode {
-        settings.streaming_mode = streaming_mode;
-    }
-    if let Err(e) = engine::write_torrent_settings(engine.cache_root(), &settings) {
-        tracing::error!("failed to persist torrent settings: {e}");
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("saving the setting failed: {e}")));
-    }
-    engine.apply_incoming().await;
     Ok(Json(engine.torrent_settings_view()))
 }
 

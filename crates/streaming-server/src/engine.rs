@@ -79,25 +79,33 @@ const TORRENT_PREFS_FILE: &str = "torrent-settings.json";
 /// by 0.1.x up to this change; see [`parse_torrent_settings`].
 const TORRENT_PREFS_VERSION: u64 = 2;
 
-/// Read the persisted torrent preferences from the cache root. Absent ⇒
-/// defaults. Unreadable or malformed ⇒ defaults too, logged loudly: the file
-/// only holds preferences, and refusing to start the engine over it would cost
-/// the user every stream.
+/// Read the persisted torrent preferences from the cache root. The engine
+/// does this ONCE, at start, and holds the result (see
+/// [`Engine::update_torrent_settings`], the one write path).
+///
+/// - No file: nothing was ever chosen, the defaults apply.
+/// - A file that exists but cannot be read, is empty or is not JSON (a crash
+///   mid-write by an older build, which wrote in place, or another program
+///   holding it): incoming connections are OFF, logged loudly, and streaming
+///   mode keeps its default. The file may hold a refusal this build cannot
+///   see, and only a refusal is safe to assume.
 pub fn read_torrent_settings(cache_dir: &Path) -> types::TorrentSettings {
     let path = cache_dir.join(TORRENT_PREFS_FILE);
+    let unreadable = |why: String| {
+        tracing::error!(
+            path = %path.display(),
+            "torrent settings unreadable ({why}); incoming connections stay OFF until the setting is chosen again"
+        );
+        types::TorrentSettings { listen_choice: Some(false), ..types::TorrentSettings::default() }
+    };
     match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(value) => parse_torrent_settings(&value),
-            Err(e) => {
-                tracing::error!(path = %path.display(), "torrent settings are not JSON, using defaults: {e:#}");
-                types::TorrentSettings::default()
-            }
+            Ok(value) if value.is_object() => parse_torrent_settings(&value),
+            Ok(other) => unreadable(format!("not a JSON object: {other}")),
+            Err(e) => unreadable(format!("not JSON: {e:#}")),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => types::TorrentSettings::default(),
-        Err(e) => {
-            tracing::error!(path = %path.display(), "torrent settings unreadable, using defaults: {e:#}");
-            types::TorrentSettings::default()
-        }
+        Err(e) => unreadable(format!("{e:#}")),
     }
 }
 
@@ -109,40 +117,26 @@ pub fn read_torrent_settings(cache_dir: &Path) -> types::TorrentSettings {
 /// reading the same cache root after a downgrade; this build ignores it in a
 /// v2 file.
 ///
-/// No `version` key (every build before this one). Two writers existed:
-/// - 2365c1b (2026-07-10) to 0.1.23: only the listen toggle wrote the file,
-///   as `{"listenEnabled":bool}`. So a file without `streamingMode` exists
-///   only because the user clicked the toggle, and its value is their choice.
-/// - 0.1.24 (b16ad95) onward: either toggle wrote BOTH keys, and the listen
-///   default was off. `listenEnabled:true` can only come from the user
-///   turning it on. `listenEnabled:false` is either the old default carried
-///   along by a streaming-mode click, or an explicit off; the file cannot tell
-///   which. It is read as never chosen, so the new default (on) applies. That
-///   flips an explicit off made on 0.1.24 or later to on; the owner's rule is
-///   on for anyone who never chose, and the far more common writer of that
-///   value is the default carried along.
+/// No `version` key (every build before this one): `listenEnabled`, when
+/// present, IS the user's choice, whichever value it holds. Only a missing
+/// key means "never chose". Fail closed: since 0.1.24 either toggle wrote
+/// both keys, so a `false` there may be the old default carried along by a
+/// streaming-mode click rather than a refusal, and the file cannot tell which;
+/// it is kept as a refusal (review 2026-12-04, finding F1).
 pub fn parse_torrent_settings(value: &serde_json::Value) -> types::TorrentSettings {
     let streaming_mode = value
         .get("streamingMode")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or_else(types::default_streaming_mode);
-    let listen_choice = match value.get("version").and_then(serde_json::Value::as_u64) {
-        Some(_) => value.get("listenChoice").and_then(serde_json::Value::as_bool),
-        None => {
-            let listen = value.get("listenEnabled").and_then(serde_json::Value::as_bool);
-            let had_streaming_key = value.get("streamingMode").is_some();
-            match (listen, had_streaming_key) {
-                (Some(true), _) => Some(true),
-                (Some(false), false) => Some(false),
-                (Some(false), true) | (None, _) => None,
-            }
-        }
-    };
+    let key = if value.get("version").is_some() { "listenChoice" } else { "listenEnabled" };
+    let listen_choice = value.get(key).and_then(serde_json::Value::as_bool);
     types::TorrentSettings { listen_choice, streaming_mode }
 }
 
-/// Persist the torrent preferences in the version 2 format.
-pub fn write_torrent_settings(cache_dir: &Path, settings: &types::TorrentSettings) -> std::io::Result<()> {
+/// Persist the torrent preferences in the version 2 format, atomically: a
+/// temporary file in the same folder, renamed over the old one, so a reader
+/// (an older build, a crash) never sees half a file.
+pub fn write_torrent_settings(cache_dir: &Path, settings: &types::TorrentSettings) -> anyhow::Result<()> {
     let mut body = serde_json::json!({
         "version": TORRENT_PREFS_VERSION,
         "listenEnabled": settings.listen_on(),
@@ -151,15 +145,7 @@ pub fn write_torrent_settings(cache_dir: &Path, settings: &types::TorrentSetting
     if let Some(choice) = settings.listen_choice {
         body["listenChoice"] = serde_json::Value::Bool(choice);
     }
-    std::fs::write(cache_dir.join(TORRENT_PREFS_FILE), serde_json::to_vec(&body).expect("JSON value serializes"))
-}
-
-/// Record the user's answer to "accept incoming connections", keeping the
-/// other settings intact.
-pub fn write_listen_choice(cache_dir: &Path, choice: bool) -> std::io::Result<()> {
-    let mut settings = read_torrent_settings(cache_dir);
-    settings.listen_choice = Some(choice);
-    write_torrent_settings(cache_dir, &settings)
+    write_durably(&cache_dir.join(TORRENT_PREFS_FILE), &serde_json::to_vec(&body).expect("JSON value serializes"))
 }
 
 /// The configured SOCKS proxy (`RILLIO_SOCKS_PROXY`), the one place it is read.
@@ -548,6 +534,12 @@ pub struct Engine {
     /// stored for `/settings` reporting and the stats `opts` echo. See
     /// [`BtProfile`] and [`Engine::apply_bt_profile`].
     bt: Arc<Mutex<BtProfile>>,
+    /// The torrent preferences (`torrent-settings.json`): read once at start,
+    /// changed only through [`Engine::update_torrent_settings`], which writes
+    /// the file first and this copy after. Every reader (the incoming rule,
+    /// the ephemeral sweeper, the settings page) reads this, never the file,
+    /// so a write in progress or a damaged file cannot change a decision.
+    torrent_settings: Arc<Mutex<types::TorrentSettings>>,
     /// Lowercase hex infohashes the user chose to KEEP ("download to cache"):
     /// the cache-cap sweeper never evicts these. Persisted to
     /// [`PINS_FILE`] in the cache root, loaded at [`Engine::new`].
@@ -1859,6 +1851,7 @@ impl Engine {
         let watched = read_watched(&cache_root);
         let meta = read_meta(&cache_root);
         let added = read_added(&cache_root);
+        let torrent_settings = read_torrent_settings(&cache_root);
         let cache_root_session = cache_root.join("session");
         Self {
             session,
@@ -1867,6 +1860,7 @@ impl Engine {
             last_access: Arc::new(Mutex::new(HashMap::new())),
             prefetched: Arc::new(Mutex::new(HashSet::new())),
             bt: Arc::new(Mutex::new(BtProfile::ULTRA_FAST)),
+            torrent_settings: Arc::new(Mutex::new(torrent_settings)),
             pinned: Arc::new(Mutex::new(pinned)),
             watched: Arc::new(Mutex::new(watched)),
             meta: Arc::new(Mutex::new(meta)),
@@ -1924,7 +1918,7 @@ impl Engine {
         // Decide and apply as one step: two passes interleaved could apply an
         // older decision last (the supervisor's "idle" after an add's "active").
         let _applying = self.incoming.applying.lock().await;
-        let listen_on = plan.env_override.unwrap_or_else(|| read_torrent_settings(&self.cache_root).listen_on());
+        let listen_on = plan.env_override.unwrap_or_else(|| self.torrent_settings().listen_on());
         let decision = incoming_wanted(listen_on, plan.proxy, self.torrent_active());
         let result = self.session.set_incoming(decision.is_ok().then(|| plan.cfg.clone())).await;
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
@@ -1986,9 +1980,36 @@ impl Engine {
         }
     }
 
+    /// The torrent preferences as the engine holds them.
+    pub fn torrent_settings(&self) -> types::TorrentSettings {
+        *self.torrent_settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The one write path for the torrent preferences: merge `patch`, write
+    /// the file (atomically), and only once it is on disk change the copy
+    /// every reader uses, then apply incoming connections. A failed write
+    /// changes nothing and is returned. Writes are serialized by the lock on
+    /// the held copy, so two changes cannot lose each other.
+    pub async fn update_torrent_settings(&self, patch: types::TorrentSettingsPatch) -> anyhow::Result<()> {
+        {
+            let mut held = self.torrent_settings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = *held;
+            if let Some(choice) = patch.listen_enabled {
+                next.listen_choice = Some(choice);
+            }
+            if let Some(streaming_mode) = patch.streaming_mode {
+                next.streaming_mode = streaming_mode;
+            }
+            write_torrent_settings(&self.cache_root, &next).context("saving the torrent settings")?;
+            *held = next;
+        }
+        self.apply_incoming().await;
+        Ok(())
+    }
+
     /// The settings page's view: the stored preferences and the truth.
     pub fn torrent_settings_view(&self) -> types::TorrentSettingsView {
-        let settings = read_torrent_settings(&self.cache_root);
+        let settings = self.torrent_settings();
         types::TorrentSettingsView {
             listen_enabled: settings.listen_on(),
             listen_chosen: settings.listen_choice.is_some(),
@@ -2155,11 +2176,11 @@ impl Engine {
     /// "rewatch that scene" and the previous-episode-while-the-next-plays cases
     /// survive. Never touches pinned ("kept") torrents, anything streamed or
     /// queried within `grace` (active playback), and does nothing at all while
-    /// streaming mode is off (checked from the settings file each sweep, so
+    /// streaming mode is off (read from the held settings each sweep, so
     /// flipping the toggle applies live). Watched marks whose torrent is gone
     /// (deleted manually) are pruned so the map cannot grow stale entries.
     pub async fn sweep_watched(&self, ttl: Duration, grace: Duration) {
-        if !read_torrent_settings(&self.cache_root).streaming_mode {
+        if !self.torrent_settings().streaming_mode {
             return;
         }
         let watched = self.watched.lock().map(|w| w.clone()).unwrap_or_default();
@@ -3101,7 +3122,7 @@ mod tests {
 
     use super::{
         magnet_with_trackers, mark_prefetch_in, parse_torrent_settings, read_torrent_settings,
-        write_listen_choice, write_torrent_settings, DEFAULT_TRACKERS, TORRENT_PREFS_FILE,
+        write_torrent_settings, DEFAULT_TRACKERS, TORRENT_PREFS_FILE,
     };
     use crate::types::TorrentSettings;
 
@@ -3150,9 +3171,10 @@ mod tests {
         assert!(!mark_prefetch_in(&set, "def", 0));
     }
 
-    /// Each test gets its own dir so parallel runs don't clobber the shared file.
+    /// Each test gets its own dir, unique per process too, so parallel runs
+    /// (and other worktrees' runs) don't clobber the shared file.
     fn fresh_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rillio-torrent-prefs-{tag}"));
+        let dir = std::env::temp_dir().join(format!("rillio-torrent-prefs-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -3162,11 +3184,19 @@ mod tests {
         parse_torrent_settings(&serde_json::from_str(json).unwrap())
     }
 
+    /// Both defaults: the rule must hold whichever one `INCOMING_DEFAULT` is.
+    const DEFAULTS: [bool; 2] = [true, false];
+
     #[test]
-    fn no_file_means_never_chosen_so_incoming_is_on() {
-        let s = read_torrent_settings(&fresh_dir("absent"));
+    fn no_file_means_never_chosen_so_the_default_applies() {
+        let dir = fresh_dir("absent");
+        let s = read_torrent_settings(&dir);
         assert_eq!(s, TorrentSettings { listen_choice: None, streaming_mode: true });
-        assert!(s.listen_on());
+        for default in DEFAULTS {
+            assert_eq!(s.listen_on_with(default), default);
+        }
+        assert_eq!(s.listen_on(), crate::types::INCOMING_DEFAULT, "the one default is the one read");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3174,10 +3204,18 @@ mod tests {
         let dir = fresh_dir("roundtrip");
         write_torrent_settings(&dir, &TorrentSettings { listen_choice: None, streaming_mode: false }).unwrap();
         assert_eq!(read_torrent_settings(&dir).listen_choice, None, "writing other settings is not a choice");
-        write_listen_choice(&dir, false).unwrap();
-        assert_eq!(read_torrent_settings(&dir), TorrentSettings { listen_choice: Some(false), streaming_mode: false });
-        write_listen_choice(&dir, true).unwrap();
-        assert_eq!(read_torrent_settings(&dir), TorrentSettings { listen_choice: Some(true), streaming_mode: false });
+        for choice in [false, true] {
+            write_torrent_settings(&dir, &TorrentSettings { listen_choice: Some(choice), streaming_mode: false })
+                .unwrap();
+            let read = read_torrent_settings(&dir);
+            assert_eq!(read, TorrentSettings { listen_choice: Some(choice), streaming_mode: false });
+            for default in DEFAULTS {
+                assert_eq!(read.listen_on_with(default), choice, "a choice beats either default");
+            }
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from(TORRENT_PREFS_FILE)], "the write leaves no temp file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3186,22 +3224,33 @@ mod tests {
         write_torrent_settings(&dir, &TorrentSettings::default()).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(TORRENT_PREFS_FILE)).unwrap()).unwrap();
         assert_eq!(raw["version"], 2);
-        assert_eq!(raw["listenEnabled"], true);
+        assert_eq!(raw["listenEnabled"], crate::types::INCOMING_DEFAULT);
         assert!(raw.get("listenChoice").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The legacy rule (see `parse_torrent_settings`), one case per writer.
+    /// The legacy rule (see `parse_torrent_settings`): in a file without a
+    /// version, `listenEnabled` is the choice in every shape; only a missing
+    /// key is "never chose".
     #[test]
-    fn legacy_files_keep_an_explicit_choice_and_default_the_rest_to_on() {
-        // Before 0.1.24 only the listen toggle wrote the file: its value is a choice.
-        assert_eq!(settings_from(r#"{"listenEnabled":false}"#).listen_choice, Some(false));
-        assert_eq!(settings_from(r#"{"listenEnabled":true}"#).listen_choice, Some(true));
-        // 0.1.24 on: true was always the user's doing ...
-        assert_eq!(settings_from(r#"{"listenEnabled":true,"streamingMode":false}"#).listen_choice, Some(true));
-        // ... false may be the old default carried along: never chosen, so on.
-        let carried = settings_from(r#"{"listenEnabled":false,"streamingMode":false}"#);
-        assert_eq!(carried, TorrentSettings { listen_choice: None, streaming_mode: false });
-        assert!(carried.listen_on());
+    fn legacy_files_keep_listen_enabled_as_the_choice_in_every_shape() {
+        for (json, choice) in [
+            (r#"{"listenEnabled":false}"#, Some(false)),
+            (r#"{"listenEnabled":true}"#, Some(true)),
+            (r#"{"listenEnabled":true,"streamingMode":false}"#, Some(true)),
+            // 0.1.24 on: maybe the old default carried along, maybe a refusal.
+            // Kept as a refusal (fail closed).
+            (r#"{"listenEnabled":false,"streamingMode":false}"#, Some(false)),
+            (r#"{"listenEnabled":false,"streamingMode":true}"#, Some(false)),
+            (r#"{"streamingMode":false}"#, None),
+            (r#"{}"#, None),
+        ] {
+            let read = settings_from(json);
+            assert_eq!(read.listen_choice, choice, "{json}");
+            for default in DEFAULTS {
+                assert_eq!(read.listen_on_with(default), choice.unwrap_or(default), "{json}, default {default}");
+            }
+        }
         // A v2 file is read as written, whatever its effective value says.
         assert_eq!(settings_from(r#"{"version":2,"listenEnabled":true,"streamingMode":true}"#).listen_choice, None);
         assert_eq!(
@@ -3211,11 +3260,25 @@ mod tests {
         );
     }
 
+    /// A file that exists but cannot be used reads as incoming OFF, never as
+    /// the default: it may hold a refusal. Streaming mode keeps its default.
     #[test]
-    fn a_malformed_file_gives_the_defaults() {
-        let dir = fresh_dir("malformed");
-        std::fs::write(dir.join(TORRENT_PREFS_FILE), b"{ not valid json").unwrap();
-        assert_eq!(read_torrent_settings(&dir), TorrentSettings::default());
+    fn a_damaged_file_reads_as_incoming_off() {
+        let dir = fresh_dir("damaged");
+        for bytes in [&b""[..], b"{ not valid json", b"{\"version\":2,\"listenCho", b"null", b"[true]"] {
+            std::fs::write(dir.join(TORRENT_PREFS_FILE), bytes).unwrap();
+            let read = read_torrent_settings(&dir);
+            assert_eq!(
+                read,
+                TorrentSettings { listen_choice: Some(false), streaming_mode: crate::types::default_streaming_mode() },
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
+            for default in DEFAULTS {
+                assert!(!read.listen_on_with(default));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
