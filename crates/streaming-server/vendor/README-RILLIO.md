@@ -2,9 +2,25 @@
 
 ## librqbit 8.1.1 (Apache-2.0, https://github.com/ikatson/rqbit)
 
-The published crate, copied from the crates.io package as it is, with TWO
-changes. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
+The published crate, copied from the crates.io package as it is, with the
+changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
+
+### Change 3: measurement hooks (inert in the app)
+
+`src/rillio_probe.rs` (new, `pub mod rillio_probe` in `src/lib.rs`): a
+process-wide event sink and `emit(|| ...)` calls at the points that tell
+where a stream's peers and seconds go: where a peer address came from
+(`session.rs` make_peer_rx: DHT, tracker, initial; `live/mod.rs`: PEX,
+incoming), the live-peer permit wait, the dial slot wait and connect()
+duration (`stream_connect.rs`), TCP connected, handshake, choke/unchoke and
+death with its error. With no sink installed each call is one atomic load;
+only `crates/streaming-server/examples/swarm_probe.rs` installs one.
+
+`rillio_probe::bind_ip()` reads `RILLIO_PROBE_BIND_IP` once; when set, peer
+dials and the DHT socket bind that source address (the "direct" arm that
+compared dialing through a tunnel with dialing past it). Unset in the app,
+so nothing binds.
 
 ### Change 2: outgoing dials do not issue `connect()` from a runtime worker
 

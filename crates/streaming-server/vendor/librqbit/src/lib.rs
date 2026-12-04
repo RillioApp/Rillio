@@ -77,6 +77,7 @@ pub mod watch;
 // RILLIO (vendor/README-RILLIO.md): the test hook that models a held connect().
 #[doc(hidden)]
 pub use stream_connect::test_hooks as rillio_test_hooks;
+pub mod rillio_probe;
 
 pub use api::Api;
 pub use api_error::ApiError;

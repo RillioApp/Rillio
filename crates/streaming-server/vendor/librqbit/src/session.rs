@@ -526,6 +526,8 @@ impl Session {
                 let dht = if opts.disable_dht_persistence {
                     DhtBuilder::with_config(DhtConfig {
                         cancellation_token: Some(token.child_token()),
+                        listen_addr: crate::rillio_probe::bind_ip()
+                            .map(|ip| SocketAddr::new(ip, 0)),
                         ..Default::default()
                     })
                     .await
@@ -1340,13 +1342,20 @@ impl Session {
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
     ) -> Option<PeerStream> {
+        use crate::rillio_probe::{emit, PeerSource, ProbeEvent};
+        let tag = move |source: PeerSource| {
+            move |addr: &SocketAddr| {
+                let addr = *addr;
+                emit(|| ProbeEvent::Discovered { info_hash, addr, source })
+            }
+        };
         let announce_port = if announce { self.tcp_listen_port } else { None };
         let dht_rx = if is_private {
             None
         } else {
             self.dht
                 .as_ref()
-                .map(|dht| dht.get_peers(info_hash, announce_port))
+                .map(|dht| dht.get_peers(info_hash, announce_port).inspect(tag(PeerSource::Dht)))
         };
 
         if is_private && trackers.len() > 1 {
@@ -1369,12 +1378,13 @@ impl Session {
             announce_port,
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
-        );
+        )
+        .map(|s| s.inspect(tag(PeerSource::Tracker)));
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
         } else {
-            Some(futures::stream::iter(initial_peers))
+            Some(futures::stream::iter(initial_peers).inspect(tag(PeerSource::Initial)))
         };
         merge_two_optional_streams(
             merge_two_optional_streams(dht_rx, tracker_rx),

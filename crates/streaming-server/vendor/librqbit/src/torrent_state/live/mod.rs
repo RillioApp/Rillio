@@ -368,6 +368,11 @@ impl TorrentStateLive {
             }
         };
 
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Discovered {
+            info_hash: self.shared.info_hash,
+            addr: checked_peer.addr,
+            source: crate::rillio_probe::PeerSource::Incoming,
+        });
         let counters = match self.peers.states.entry(checked_peer.addr) {
             Entry::Occupied(mut occ) => {
                 let peer = occ.get_mut();
@@ -583,7 +588,14 @@ impl TorrentStateLive {
                 continue;
             }
 
+            let permit_wait_started = Instant::now();
             let permit = state.peer_semaphore.clone().acquire_owned().await?;
+            crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::PermitAcquired {
+                info_hash: state.shared.info_hash,
+                addr,
+                waited: permit_wait_started.elapsed(),
+                available_after: state.peer_semaphore.available_permits(),
+            });
             state.spawn(
                 error_span!(parent: state.shared.span.clone(), "manage_peer", peer = addr.to_string()),
                 aframe!(state.clone().task_manage_outgoing_peer(addr, permit)),
@@ -956,6 +968,11 @@ struct PeerHandler {
 
 impl PeerConnectionHandler for &PeerHandler {
     fn on_connected(&self, connection_time: Duration) {
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::TcpConnected {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+            elapsed: connection_time,
+        });
         self.counters
             .outgoing_connections
             .fetch_add(1, Ordering::Relaxed);
@@ -1040,6 +1057,11 @@ impl PeerConnectionHandler for &PeerHandler {
     }
 
     fn on_handshake<B>(&self, handshake: Handshake<B>) -> anyhow::Result<()> {
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Handshaked {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+            incoming: self.incoming,
+        });
         self.state.set_peer_live(self.addr, handshake);
         Ok(())
     }
@@ -1125,6 +1147,13 @@ impl PeerConnectionHandler for &PeerHandler {
 
 impl PeerHandler {
     fn on_peer_died(self, error: Option<anyhow::Error>) -> anyhow::Result<()> {
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Died {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+            incoming: self.incoming,
+            error: error.as_ref().map(|e| format!("{e:#}")),
+            fetched_bytes: self.counters.fetched_bytes.load(Ordering::Relaxed),
+        });
         let peers = &self.state.peers;
         let handle = self.addr;
         let mut pe = match peers.states.get_mut(&handle) {
@@ -1585,6 +1614,10 @@ impl PeerHandler {
     }
 
     fn on_i_am_choked(&self) {
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Choked {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+        });
         self.locked.write().i_am_choked = true;
     }
 
@@ -1595,6 +1628,10 @@ impl PeerHandler {
 
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Unchoked {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+        });
         self.locked.write().i_am_choked = false;
         self.unchoke_notify.notify_waiters();
         // 128 should be more than enough to maintain 100mbps
@@ -1875,6 +1912,11 @@ impl PeerHandler {
         msg.dropped_peers()
             .chain(msg.added_peers())
             .for_each(|peer| {
+                crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Discovered {
+                    info_hash: self.state.shared.info_hash,
+                    addr: peer.addr,
+                    source: crate::rillio_probe::PeerSource::Pex,
+                });
                 self.state
                     .add_peer_if_not_seen(peer.addr)
                     .map_err(|error| {
