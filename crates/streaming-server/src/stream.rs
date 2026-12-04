@@ -61,8 +61,9 @@ struct Flags {
     download: bool,
     subtitles: Option<String>,
     f: Vec<String>,
-    /// The stream's own trackers (`tr=`, as the core puts an addon stream's
-    /// tracker sources on the url), for a fresh add.
+    /// The stream's own peer sources (`tr=`: the core puts an addon stream's
+    /// `sources` on the url as they are, `tracker:<url>` and `dht:<ih>`),
+    /// for a fresh add. The engine vets them ([`crate::trackers`]).
     trackers: Vec<String>,
 }
 

@@ -1,8 +1,10 @@
 //! A magnet's own trackers are announced to on both ways a torrent arrives:
 //! the stream route (`GET /{ih}/{idx}?tr=...`, as the core builds the url for
-//! an addon stream that lists trackers) and `POST /{ih}/create` (its
+//! an addon stream that lists trackers: its `sources` as they are,
+//! `tracker:<url>` and `dht:<ih>`) and `POST /{ih}/create` (its
 //! `peerSearch` `tracker:` sources). One rule decides it, in the engine
-//! (`magnet_with_trackers`).
+//! (`magnet_with_trackers`, after `trackers::vetted`). The engine is built
+//! local-only, so its trackers may be on loopback.
 //!
 //! Each "tracker" is a local UDP socket that only records what reaches it. A
 //! UDP tracker announce starts with a connect request whose first 8 bytes are
@@ -52,9 +54,11 @@ async fn the_stream_route_and_create_both_announce_to_the_magnets_own_trackers()
     let ih_stream = "5e".repeat(20);
     let ih_create = "c7".repeat(20);
 
-    let enc: String = url::form_urlencoded::byte_serialize(stream_tr.as_bytes()).collect();
+    // Exactly what the core puts on the url (crates/core stream.rs: the
+    // stream's `sources` as `tr=` params, prefixes and all).
+    let enc = |s: &str| -> String { url::form_urlencoded::byte_serialize(s.as_bytes()).collect() };
     let stream_req = axum::http::Request::builder()
-        .uri(format!("/{ih_stream}/0?tr={enc}"))
+        .uri(format!("/{ih_stream}/0?tr={}&tr={}", enc(&format!("dht:{ih_stream}")), enc(&format!("tracker:{stream_tr}"))))
         .body(axum::body::Body::empty())
         .unwrap();
     let a = app.clone();

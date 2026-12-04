@@ -251,6 +251,9 @@ pub struct EngineEnv {
     /// listener is on the loopback address, which no router can forward to
     /// (so tests never touch the network's router).
     pub upnp: bool,
+    /// Where a source's own trackers may point ([`crate::trackers`]):
+    /// public addresses in the app; loopback too for a local-only engine.
+    pub tracker_reach: crate::trackers::TrackerReach,
 }
 
 impl EngineEnv {
@@ -274,6 +277,7 @@ impl EngineEnv {
             incoming_bind,
             incoming_ports: INCOMING_PORTS,
             upnp: !incoming_bind.is_loopback(),
+            tracker_reach: crate::trackers::TrackerReach::Public,
         })
     }
 
@@ -289,6 +293,7 @@ impl EngineEnv {
             incoming_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             incoming_ports: LOCAL_ONLY_PORTS,
             upnp: false,
+            tracker_reach: crate::trackers::TrackerReach::PublicAndLoopback,
         }
     }
 }
@@ -351,7 +356,8 @@ fn rate_limit_from_env(var: &str) -> Option<std::num::NonZeroU32> {
 /// torrent arrives (the stream route's `?tr=`, a `/create` `tracker:` source,
 /// a recovery record): the source's own trackers first, in their order, then
 /// [`DEFAULT_TRACKERS`], each url once. Returned as the magnet the add
-/// resolves, with every tracker a `&tr=` param.
+/// resolves, with every tracker a `&tr=` param. `own` must already be vetted
+/// ([`Engine::vetted_trackers`]): this only builds the uri.
 ///
 /// librqbit 8.1.1 honours `AddTorrentOptions::trackers` ONLY on the `.torrent`
 /// bytes path (session.rs extends the announce-list with them). The MAGNET path
@@ -550,6 +556,8 @@ pub struct Engine {
     /// swarm. [`METADATA_TIMEOUT`] always; a field only so the tests can
     /// shorten it instead of waiting minutes.
     resolve_timeout: Duration,
+    /// Where a source's own trackers may point (see [`EngineEnv::tracker_reach`]).
+    tracker_reach: crate::trackers::TrackerReach,
     /// Absolute cache root; torrents whose files would escape it are refused.
     cache_root: Arc<PathBuf>,
     /// Last time each torrent (by lowercase hex infohash) was streamed or queried.
@@ -1626,6 +1634,7 @@ impl Engine {
         invalidate_stale_fastresume(&session_dir);
         let session = Session::new_with_opts(cache_dir, opts).await?;
         let mut engine = Self::from_session(session, cache_root);
+        engine.tracker_reach = env.tracker_reach;
         engine.cache_lock = Arc::new(Mutex::new(Some(cache_lock)));
         {
             // The lock belongs to the running session, not to the last clone of
@@ -1789,7 +1798,10 @@ impl Engine {
         let bytes = match held {
             Ok(bytes) => bytes,
             Err(_) => {
-                let magnet = magnet_with_trackers(ih, &record.trackers);
+                // A record written by an older build may hold trackers that
+                // were never vetted.
+                let own = self.vetted_trackers(&record.trackers).await;
+                let magnet = magnet_with_trackers(ih, &own);
                 self.resolve_metadata(AddTorrent::from_url(magnet)).await?.torrent_bytes.to_vec()
             }
         };
@@ -1922,6 +1934,7 @@ impl Engine {
             gate: Arc::new(tokio::sync::Mutex::new(())),
             cache_lock: Arc::new(Mutex::new(None)),
             incoming: Arc::new(IncomingCtl::inert()),
+            tracker_reach: crate::trackers::TrackerReach::Public,
         }
     }
 
@@ -2832,6 +2845,13 @@ impl Engine {
         Ok(())
     }
 
+    /// A source's own trackers that may be announced to
+    /// ([`crate::trackers::vetted`]; the defaults are left out, they are
+    /// added anyway).
+    async fn vetted_trackers(&self, own: &[String]) -> Vec<String> {
+        crate::trackers::vetted(own, DEFAULT_TRACKERS, self.tracker_reach).await
+    }
+
     /// Get-or-create a torrent from its infohash and the source's own trackers
     /// (`POST /:ih/create`, and the auto-create behind
     /// [`Engine::get_or_create_for_file`]), downloading only `pick` if it is
@@ -2850,7 +2870,8 @@ impl Engine {
         let handle = match self.get(info_hash) {
             Some(handle) => handle,
             None => {
-                let magnet = magnet_with_trackers(info_hash, own_trackers);
+                let own = self.vetted_trackers(own_trackers).await;
+                let magnet = magnet_with_trackers(info_hash, &own);
                 self.add_source(AddTorrent::from_url(magnet), pick).await?
             }
         };
