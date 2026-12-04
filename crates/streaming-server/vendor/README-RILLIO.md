@@ -6,6 +6,44 @@ The published crate, copied from the crates.io package as it is, with the
 changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
 
+### Change 5: data files are sparse on Windows (upstream bd62a3213ddc, ced42663a422)
+
+`src/storage/filesystem/sparse.rs` (new): `FSCTL_SET_SPARSE` through
+`DeviceIoControl` (`windows-sys` 0.61, a Windows-only dependency in
+`Cargo.toml`). `opened_file.rs`: `OpenedFile::mark_sparse_once`, tried
+once per handle. `fs.rs` calls it before `set_len` in `ensure_file_length`
+and before the first `pwrite_all`. This is upstream's "windows: set files
+as sparse" (bd62a3213ddc, 2025-06-10). It includes ced42663a422's lesson:
+upstream first called the mark INSIDE a `debug!` argument, so with debug
+logging off the file was never marked. Here the call is a statement of
+its own, and a refusal (FAT32/exFAT have no sparse files) is logged once
+at warn.
+
+Why: `set_len` on a non-sparse file only moves the end of file. The first
+write far into the file makes NTFS zero-fill everything below it,
+synchronously, and no piece of that file verifies until it finishes. The
+stream route's tail prefetch writes the last 8 MiB on every fresh stream.
+Measured 2026-12-04: live -> first byte 15.8-22.9 s on 2.9-3.3 GB files
+(QLC SATA) against 0.5-1.9 s without the tail write; one 16 KiB write at
+2.5 GiB took 23.6 s non-sparse, 0.04 s sparse (NVMe: 1.9-2.1 s vs 0.6 ms).
+
+Consequences checked:
+- A file from an older version (sized without the flag) is converted on
+  its next `set_len`/write. Measured on NTFS: marking an existing
+  preallocated file keeps its data and also skips the zero-fill
+  (`tests/sparse_files.rs` pins both).
+- Running out of space now fails a WRITE (`os error 112`), not the
+  sizing. It did before as well: a failed `set_len` was only a warning
+  (`initializing.rs`), and the write failure reaches `stats.error` the same
+  way, so the player's disk-full message still applies. What changes is
+  that space is no longer reserved up front, so another program can take it
+  while a stream runs.
+- Nothing in Rillio reads a file's size as "bytes we have": `/cache/list`,
+  `/cache/files` and the cache-cap sweeper use piece have-bytes. Windows
+  Explorer shows the full length as Size and the real allocation as "Size
+  on disk".
+- Non-Windows: no change (the calls are `cfg(windows)`).
+
 ### Change 4: a short read is an error on Windows (upstream f39a27a2252b)
 
 `src/storage/filesystem/fs.rs`, `pread_exact` on Windows now goes through

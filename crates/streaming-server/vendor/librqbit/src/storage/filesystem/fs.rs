@@ -142,6 +142,9 @@ impl TorrentStorage for FilesystemStorage {
         #[cfg(target_family = "windows")]
         {
             use std::os::windows::fs::FileExt;
+            // RILLIO (Change 5): sparse before the first write, also for a
+            // file an older version sized without the flag.
+            of.mark_sparse_once();
             let mut remaining = buf.len();
             let g = of.file.read();
             let f = g.as_ref().context("file is None")?;
@@ -165,6 +168,9 @@ impl TorrentStorage for FilesystemStorage {
     }
 
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
+        // RILLIO (Change 5): sparse before it is sized.
+        #[cfg(windows)]
+        self.opened_files[file_id].mark_sparse_once();
         Ok(self.opened_files[file_id]
             .file
             .write()
