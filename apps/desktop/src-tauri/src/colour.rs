@@ -149,6 +149,28 @@ pub(crate) fn kind_of(params: &VideoParams) -> Result<(ColourKind, Option<u8>), 
     })
 }
 
+/// The colour kind of mpv's report as the web reads it, `{kind, dvProfile}`
+/// (the store's spelling): the player's stats panel shows it through the same
+/// resolver as every other colour in the app. `None` before the first decoded
+/// frame, and for a report [`kind_of`] refuses (the measurement of the load
+/// logs that refusal once; this is polled every second while the panel is open).
+pub(crate) fn colour_of(video_params: &str, dolby_vision_profile: Option<&str>) -> Option<serde_json::Value> {
+    let params = match VideoParams::parse(video_params, dolby_vision_profile) {
+        Ok(params) => params?,
+        Err(e) => {
+            tracing::debug!("colour: stats: {e}");
+            return None;
+        }
+    };
+    match kind_of(&params) {
+        Ok((kind, dv_profile)) => Some(serde_json::json!({ "kind": kind, "dvProfile": dv_profile })),
+        Err(e) => {
+            tracing::debug!("colour: stats: {e}");
+            None
+        }
+    }
+}
+
 /// The torrent file a player or probe url names, as the colour store keys
 /// it: `rillio://<ih>/<idx>` (the in-process byte plane) or the local
 /// streaming server's `http://<host>/<ih>/<idx>` route, where `idx` may be

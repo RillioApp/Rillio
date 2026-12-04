@@ -101,10 +101,22 @@ impl NativePlayer {
             NativePlayer::Mpv(ctrl) => ctrl.stream_cb,
         }
     }
-    /// Snapshot of the last-known player properties (the stats panel).
+    /// Snapshot of the last-known player properties (the stats panel), with
+    /// `colour`: the playing file's colour kind by the one classifier
+    /// (`{kind, dvProfile}`, see [`crate::colour::kind_of`]), absent until
+    /// mpv reports a decoded frame.
     fn stats(&self) -> serde_json::Map<String, Value> {
         match self {
-            NativePlayer::Mpv(ctrl) => ctrl.props.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            NativePlayer::Mpv(ctrl) => {
+                let mut stats = ctrl.props.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(colour) = stats.get("video-params").filter(|v| v.is_object()).and_then(|params| {
+                    let profile = ctrl.mpv.get_property_string("current-tracks/video/dolby-vision-profile");
+                    crate::colour::colour_of(&params.to_string(), profile.as_deref())
+                }) {
+                    stats.insert("colour".into(), colour);
+                }
+                stats
+            }
         }
     }
     /// A JPEG data-URL of the current frame for the panel backdrop. Blocking.
@@ -246,21 +258,8 @@ struct SnapshotCache {
 
 /// Extra mpv properties (beyond what ShellVideo observes) that the stats panel
 /// wants: codecs, bitrates, fps, hardware-decode status, container, geometry.
-const STATS_PROPS: &[&str] = &[
-    "video-codec",
-    "video-format",
-    "audio-codec",
-    "audio-codec-name",
-    "audio-params",
-    "container-fps",
-    "estimated-vf-fps",
-    "video-bitrate",
-    "audio-bitrate",
-    "hwdec-current",
-    "file-format",
-    "width",
-    "height",
-];
+/// One list with the prober's (see [`crate::file_facts::STATS_PROPS`]).
+use crate::file_facts::STATS_PROPS;
 
 /// Properties the shell observes for its OWN geometry maths - neither the stats
 /// panel nor the web player reads them. `osd-dimensions` carries the video
@@ -902,7 +901,10 @@ fn spawn_event_loop(ctrl: Arc<Controller>, app: AppHandle) {
                             let profile = mpv.get_property_string("current-tracks/video/dolby-vision-profile");
                             if let Some((file, params)) = colour.reported(path.as_deref(), &value.to_string(), profile.as_deref()) {
                                 drop(colour);
-                                let report = crate::file_facts::MpvReport::read(&mpv);
+                                // The stats the panel reads, with this frame's params.
+                                let mut stats = ctrl.props.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                stats.insert(name.clone(), value.clone());
+                                let report = crate::file_facts::MpvReport::read(&mpv, stats);
                                 let server = {
                                     use tauri::Manager;
                                     app.state::<crate::ServerHandle>().get()

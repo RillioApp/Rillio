@@ -38,9 +38,12 @@ use crate::file_facts::MpvReport;
 use crate::mpv::{Mpv, MpvEvent};
 
 /// How long one read may take, from the ask to mpv's first full report.
-/// See [`crate::probe`]'s journal entry (2026-12-04) for the measured times:
-/// a healthy swarm answers in seconds; past this the swarm is too slow to
-/// have played the stream well anyway, and the viewer is told so plainly.
+/// Measured 2026-12-04 (dev shell): Big Buck Bunny, a busy public torrent,
+/// answered in 10.6 s (metadata 5.0 s, then mpv's first frame); a torrent
+/// whose tracker and DHT gave no peer (archive.org's Tears of Steel, twice)
+/// had no metadata at all within the limit. A swarm that cannot hand over a
+/// file's head in a minute could not have played it well either, and the
+/// viewer is told so plainly.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often a waiting read looks at its cancel flag: the longest a
@@ -135,9 +138,8 @@ fn store_key(info_hash: &str, file_idx: i64) -> Result<String, String> {
 fn files_of(engine: &Engine, info_hash: &str, file_idx: i64) -> Vec<FileEntry> {
     let Some(handle) = engine.get(info_hash) else { return vec![] };
     let played = usize::try_from(file_idx).ok().or_else(|| engine.main_file(info_hash));
-    Engine::files(&handle)
+    Engine::payload_files(&handle)
         .into_iter()
-        .enumerate()
         .map(|(i, f)| FileEntry { name: f.name, length: f.length, played: Some(i) == played })
         .collect()
 }
@@ -190,7 +192,9 @@ pub async fn stream_info(app: tauri::AppHandle, info_hash: String, file_idx: i64
     let info_hash = info_hash.to_ascii_lowercase();
     let server = server(&app)?;
     if !refresh {
-        if let Some(record) = server.engine.colour().get(&key)?.filter(|r| r.facts.is_some()) {
+        // A read with mpv's report opens at once; one from before the report
+        // was kept (facts without stats) reads the file again.
+        if let Some(record) = server.engine.colour().get(&key)?.filter(|r| r.facts.as_ref().is_some_and(|f| !f.stats.is_empty())) {
             return Ok(ProbeAnswer {
                 record: Some(record),
                 files: files_of(&server.engine, &info_hash, file_idx),
@@ -434,8 +438,12 @@ fn read_head(
         mpv.set_option(name, value).map_err(|e| format!("probe option {name}={value}: {e}"))?;
     }
     mpv.initialize()?;
-    mpv.observe_property("video-params")?;
-    mpv.observe_property("track-list")?;
+    // The player's stats properties, observed the way the player observes
+    // them, so the info window's rows read what the player's panel reads.
+    for name in crate::file_facts::STATS_PROPS.iter().chain(crate::file_facts::STATS_FRAME_PROPS) {
+        mpv.observe_property(name)?;
+    }
+    let mut stats = serde_json::Map::new();
     let file = u32::try_from(file).map_err(|e| format!("file index {file}: {e}"))?;
     mpv.command(&["loadfile", &crate::stream_cb::format_url(info_hash, file)])?;
     loop {
@@ -456,13 +464,28 @@ fn read_head(
                 return Err(format!("mpv could not open it: {said}"));
             }
             MpvEvent::Shutdown => return Err("mpv shut down".into()),
+            MpvEvent::PropertyChange { name, value } => {
+                stats.insert(name, value);
+            }
             _ => {}
         }
-        let report = MpvReport::read(&mpv);
+        let report = MpvReport::read(&mpv, stats.clone());
         if let Some(json) = report.video_params.as_deref() {
             let profile = mpv.get_property_string("current-tracks/video/dolby-vision-profile");
             if let Some(params) = VideoParams::parse(json, profile.as_deref())? {
-                return Ok(Head::Read(params, report));
+                // mpv has the frame; the property events saying so (and the
+                // rest of the stats) may still be queued behind it. Take them
+                // all before reporting, or the stats miss what mpv already knows.
+                loop {
+                    match mpv.wait_event(0.0) {
+                        MpvEvent::PropertyChange { name, value } => {
+                            stats.insert(name, value);
+                        }
+                        MpvEvent::Empty => break,
+                        _ => {}
+                    }
+                }
+                return Ok(Head::Read(params, MpvReport { stats, ..report }));
             }
         }
         // The file is open and lists no video: there is no frame to wait for.

@@ -4,11 +4,68 @@
 //! stay absent (`None`, an empty track list), never guessed.
 
 use rillio_streaming_server::colour::{FileFacts, TrackFacts, VideoFacts};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+/// THE stats properties: what the player's stats panel and the stream info
+/// window show of a file (the web's one row model, common/mediaStats). The
+/// player observes them while it plays; the prober while it reads.
+pub(crate) const STATS_PROPS: &[&str] = &[
+    "video-codec",
+    "video-format",
+    "audio-codec",
+    "audio-codec-name",
+    "audio-params",
+    "container-fps",
+    "estimated-vf-fps",
+    "video-bitrate",
+    "audio-bitrate",
+    "hwdec-current",
+    "file-format",
+    "width",
+    "height",
+];
+
+/// The frame and track properties the same rows read. The player has them
+/// already (the web player observes them); the prober observes them itself.
+pub(crate) const STATS_FRAME_PROPS: &[&str] = &["video-params", "track-list"];
+
+/// The stats kept with a file's facts, from mpv's property values by name
+/// (the player's cache, or the prober's): the stats properties alone, each
+/// track without its `metadata` (container tags the rows never read, and
+/// most of a track list's size).
+pub(crate) fn kept_stats(props: &Map<String, Value>) -> Map<String, Value> {
+    STATS_PROPS
+        .iter()
+        .chain(STATS_FRAME_PROPS)
+        .filter_map(|name| {
+            let value = props.get(*name)?;
+            if value.is_null() {
+                return None;
+            }
+            let value = match (*name, value) {
+                ("track-list", Value::Array(tracks)) => Value::Array(
+                    tracks
+                        .iter()
+                        .map(|track| match track {
+                            Value::Object(fields) => {
+                                Value::Object(fields.iter().filter(|(k, _)| *k != "metadata").map(|(k, v)| (k.clone(), v.clone())).collect())
+                            }
+                            other => other.clone(),
+                        })
+                        .collect(),
+                ),
+                (_, other) => other.clone(),
+            };
+            Some(((*name).to_owned(), value))
+        })
+        .collect()
+}
 
 /// mpv's raw report for one open file.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct MpvReport {
+    /// mpv's values of the stats properties by name (see [`kept_stats`]).
+    pub stats: Map<String, Value>,
     /// `track-list`, mpv's JSON.
     pub track_list: Option<String>,
     /// `video-params`, mpv's JSON.
@@ -20,9 +77,11 @@ pub(crate) struct MpvReport {
 }
 
 impl MpvReport {
-    /// Read the report from a live mpv.
-    pub fn read(mpv: &crate::mpv::Mpv) -> Self {
+    /// Read the report from a live mpv; `stats` are the values the caller
+    /// observed (mpv's property events, the same ones for both callers).
+    pub fn read(mpv: &crate::mpv::Mpv, stats: Map<String, Value>) -> Self {
         Self {
+            stats,
             track_list: mpv.get_property_string("track-list"),
             video_params: mpv.get_property_string("video-params"),
             duration: mpv.get_property_string("duration"),
@@ -131,6 +190,7 @@ pub(crate) fn facts_from(report: &MpvReport, file_len: Option<u64>) -> FileFacts
         video,
         audio: of_type("audio").map(|t| track_facts(t, true)).collect(),
         subtitles: of_type("sub").map(|t| track_facts(t, false)).collect(),
+        stats: kept_stats(&report.stats),
     }
 }
 
@@ -151,6 +211,7 @@ mod tests {
 
     fn report() -> MpvReport {
         MpvReport {
+            stats: Map::new(),
             track_list: Some(TRACKS.into()),
             video_params: Some(PARAMS.into()),
             duration: Some("45.045000".into()),
@@ -206,6 +267,36 @@ mod tests {
         let facts = facts_from(&audio_only, None);
         assert_eq!(facts.video, None);
         assert_eq!(facts.audio.len(), 1);
+    }
+
+    #[test]
+    fn the_stats_kept_are_the_stats_properties_without_track_tags() {
+        let props: Map<String, Value> = serde_json::from_str(
+            r#"{
+                "video-codec": "HEVC",
+                "container-fps": 23.976,
+                "video-params": {"pixelformat": "yuv420p10", "gamma": "pq", "max-luma": 1000.603271484375},
+                "track-list": [{"id": 1, "type": "audio", "codec": "eac3", "demux-samplerate": 48000, "metadata": {"handler_name": "x", "language": "eng"}}],
+                "time-pos": 12.5,
+                "osd-dimensions": {"w": 1600},
+                "video-bitrate": null
+            }"#,
+        )
+        .unwrap();
+        let kept = kept_stats(&props);
+        // Playback state (time-pos), the shell's own geometry and values mpv
+        // has not given (null) are not stats of the file.
+        let mut names: Vec<&str> = kept.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["container-fps", "track-list", "video-codec", "video-params"]);
+        // Values stay exactly as mpv gave them.
+        assert_eq!(kept["video-params"]["max-luma"], 1000.603271484375);
+        let track = &kept["track-list"][0];
+        assert_eq!(track["demux-samplerate"], 48000);
+        assert!(track.get("metadata").is_none());
+        // And they ride with the facts.
+        let facts = facts_from(&MpvReport { stats: props, ..report() }, None);
+        assert_eq!(facts.stats, kept);
     }
 
     #[test]
