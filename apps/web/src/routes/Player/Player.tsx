@@ -179,21 +179,12 @@ const Player = () => {
         return streamingServer.statistics?.type === 'Ready' ? streamingServer.statistics.content as Statistics : null;
     }, [streamingServer.statistics]);
 
-    // Live streaming-server settings (the torrent profile lives here). Used by
-    // the slow-download escalation to offer "Fast mode" via the EXISTING profile
-    // mechanism, not a parallel flag.
-    const streamingSettings = React.useMemo(() => {
-        return streamingServer.settings?.type === 'Ready' ? streamingServer.settings.content as StreamingServerSettings : null;
-    }, [streamingServer.settings]);
-
     // Sustained-slow detection + ephemeral speed test for the Initializing panel.
     const slowDownload = useSlowDownload({
-        core,
         infoHash: statistics.infoHash,
         hasStatistics: statisticsDetails !== null,
         peers: statisticsDetails?.peers,
         speedBytesPerSec: statisticsDetails?.downloadSpeed,
-        streamingSettings,
     });
 
     // Next-episode preload: prompt scheduling, per-series dismissal, the
@@ -1150,9 +1141,7 @@ const Player = () => {
                         completed={statistics.completed}
                         escalated={slowDownload.escalated}
                         connectionSlow={slowDownload.connectionSlow}
-                        fastModeAvailable={slowDownload.fastModeAvailable}
                         onTryDifferentSource={onTryDifferentSource}
-                        onSwitchToFastMode={slowDownload.switchToFastMode}
                     />
                     :
                     null
