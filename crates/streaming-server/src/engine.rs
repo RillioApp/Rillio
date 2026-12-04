@@ -40,13 +40,18 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(180);
 /// Default public trackers announced to for every torrent, after the
 /// torrent's own (an addon stream's or magnet's trackers). Without them DHT is
 /// the only peer source for an infohash-only stream and less-popular content
-/// gets zero peers. Mirrors the blob (server.js:71921 / getDefaults).
+/// gets zero peers. The list began as the blob's (server.js:71921 /
+/// getDefaults). Pruned 2026-12-04 of the six whose names no longer resolve
+/// (checked against 1.1.1.1 and 8.8.8.8): open.demonoid.ch and
+/// run.publictracker.xyz (no such name), tracker.0x7c0.com, opentracker.io and
+/// bt.rer.lol (no address record), open.dstud.io (0.0.0.0). A name that
+/// resolves is no promise the tracker answers; re-check with
+/// `swarm_probe trackers` before adding one.
 ///
 /// These MUST reach a magnet through its `&tr=` params, not through
 /// `AddTorrentOptions::trackers` - see [`magnet_with_trackers`].
 const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.demonoid.ch:6969/announce",
     "udp://open.demonii.com:1337/announce",
     "udp://open.tracker.cl:1337/announce",
     "udp://open.stealth.si:80/announce",
@@ -55,14 +60,9 @@ const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.qu.ax:6969/announce",
     "udp://tracker.dler.org:6969/announce",
     "udp://tracker.bittor.pw:1337/announce",
-    "udp://tracker.0x7c0.com:6969/announce",
     "udp://tracker-udp.gbitt.info:80/announce",
-    "udp://run.publictracker.xyz:6969/announce",
-    "udp://opentracker.io:6969/announce",
-    "udp://open.dstud.io:6969/announce",
     "udp://leet-tracker.moe:1337/announce",
     "udp://explodie.org:6969/announce",
-    "udp://bt.rer.lol:6969/announce",
 ];
 
 /// Filename of the persisted torrent preferences, under the cache root. Written
