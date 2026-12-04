@@ -219,6 +219,11 @@ dials and the DHT socket bind that source address (the "direct" arm that
 compared dialing through a tunnel with dialing past it). Unset in the app,
 so nothing binds.
 
+`SessionOptions::dht_listen_ip` (new, `None` = upstream's all interfaces):
+the address the non-persistent DHT socket binds. The engine passes the
+address it receives incoming peers on, so a local-only engine (every test)
+binds the DHT to loopback. The probe's bind, when set, wins.
+
 ### Change 2: outgoing dials do not issue `connect()` from a runtime worker
 
 `src/stream_connect.rs`, `StreamConnector::connect` now goes through

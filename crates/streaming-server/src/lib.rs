@@ -222,7 +222,7 @@ pub async fn bind_and_serve(
         async move { axum::serve(listener, gate).await }
     });
 
-    let engine = match Engine::new(config.cache_root.clone()).await {
+    let engine = match Engine::new_from_env(config.cache_root.clone()).await {
         Ok(engine) => engine,
         Err(e) => {
             // Stop serving and free the port, so a retry can bind it again.

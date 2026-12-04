@@ -237,10 +237,11 @@ pub struct EngineEnv {
     /// `RILLIO_TORRENT_LISTEN=1|true|0|false`: overrides the user's choice
     /// (a developer switch; a dev shell sets 0 to avoid the firewall prompt).
     pub listen_override: Option<bool>,
-    /// `RILLIO_INCOMING_BIND`: the listener's address. All interfaces by
-    /// default. This crate's `.cargo/config.toml` sets the loopback address
-    /// for everything cargo runs from it (tests, examples): a listener on all
-    /// interfaces makes Windows ask the user to allow every new test binary.
+    /// `RILLIO_INCOMING_BIND`: the address the engine receives on (the
+    /// incoming-peer listener and the DHT socket). All interfaces by default.
+    /// Tests do not read it: they build their engines with
+    /// [`EngineEnv::local_only`] (a socket on all interfaces makes Windows
+    /// ask the user to allow every new test binary).
     pub incoming_bind: std::net::IpAddr,
     /// The ports tried, first free wins. [`INCOMING_PORTS`] in the app; a
     /// test gives each engine its own so parallel tests cannot answer on
@@ -277,8 +278,8 @@ impl EngineEnv {
     }
 
     /// Reachable from this machine only, and nothing read from the
-    /// environment: the listener (when the rule opens it) is on the loopback
-    /// address, on a port the system picks, with no UPnP. Tests and tools
+    /// environment: the DHT socket and the listener (when the rule opens it)
+    /// are on the loopback address, on ports the system picks, with no UPnP. Tests and tools
     /// build engines this way, so no test binary ever listens on the network,
     /// raises a firewall prompt or asks the router for a mapping.
     pub fn local_only() -> Self {
@@ -1503,7 +1504,18 @@ impl Engine {
     /// confined under `cache_dir` (path-traversal guard) and created
     /// non-executable. There is no per-torrent size cap - a streaming server
     /// plays a window of a torrent regardless of its total size.
+    ///
+    /// This engine is reachable from this machine only ([`EngineEnv::local_only`]):
+    /// what tests and tools build. The app builds its engine with
+    /// [`Engine::new_from_env`].
     pub async fn new(cache_dir: PathBuf) -> anyhow::Result<Self> {
+        Self::new_with_env(cache_dir, EngineEnv::local_only()).await
+    }
+
+    /// The app's engine: [`Engine::new`] with the incoming-connection inputs
+    /// read from the environment ([`EngineEnv::from_env`]): all interfaces
+    /// and UPnP by default, a SOCKS proxy if one is set.
+    pub async fn new_from_env(cache_dir: PathBuf) -> anyhow::Result<Self> {
         Self::new_with_env(cache_dir, EngineEnv::from_env()?).await
     }
 
@@ -1548,6 +1560,10 @@ impl Engine {
             // persisted peer cache, and the shared cache path otherwise serializes
             // multiple Session instances (e.g. concurrent tests) onto one file.
             disable_dht_persistence: true,
+            // The DHT receives where incoming peers do: all interfaces in the
+            // app, loopback for a local-only engine (tests never receive from
+            // the network or raise a firewall prompt).
+            dht_listen_ip: Some(env.incoming_bind),
             listen_port_range: None,
             enable_upnp_port_forwarding: false,
             socks_proxy_url: socks_proxy,

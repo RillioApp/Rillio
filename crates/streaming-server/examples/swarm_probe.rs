@@ -164,7 +164,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     std::fs::create_dir_all(&cache)?;
     let t_engine = ms();
-    let engine = Engine::new(cache.clone()).await?;
+    // The real swarm: the app's own environment (incoming bind, UPnP, proxy).
+    let engine = Engine::new_from_env(cache.clone()).await?;
     write_line(&events, json!({"t":ms(),"ev":"engine_up","took_ms":ms()-t_engine,"listen_port":engine.session().tcp_listen_port()}));
     if let Some(p) = args.get("--profile") {
         let profile = match p.as_str() {

@@ -389,6 +389,11 @@ pub struct SessionOptions {
     /// Pass in to configure DHT persistence filename. This can be used to run multiple
     /// librqbit instances at a time.
     pub dht_config: Option<PersistentDhtConfig>,
+    /// Rillio: the address the DHT socket binds (port picked by the system)
+    /// when persistence is off. `None` = all interfaces, upstream's default.
+    /// The engine passes the address it receives peers on, so an engine
+    /// built local-only does not receive on the network (no firewall prompt).
+    pub dht_listen_ip: Option<std::net::IpAddr>,
 
     /// Enable fastresume, to restore state quickly after restart.
     pub fastresume: bool,
@@ -502,7 +507,9 @@ impl Session {
                 let dht = if opts.disable_dht_persistence {
                     DhtBuilder::with_config(DhtConfig {
                         cancellation_token: Some(token.child_token()),
+                        // The probe's measurement arm wins when it is set.
                         listen_addr: crate::rillio_probe::bind_ip()
+                            .or(opts.dht_listen_ip)
                             .map(|ip| SocketAddr::new(ip, 0)),
                         ..Default::default()
                     })

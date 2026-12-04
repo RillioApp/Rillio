@@ -1,8 +1,0 @@
-# Everything cargo runs from this crate (tests, examples) listens for incoming
-# peer connections on the loopback address only: an engine with an active
-# torrent opens a listener (see `EngineEnv::incoming_bind` in src/engine.rs),
-# and a listener on all interfaces makes Windows Defender Firewall prompt for
-# every newly built test binary. Set RILLIO_INCOMING_BIND=0.0.0.0 in the
-# environment to override (an existing variable wins over this file).
-[env]
-RILLIO_INCOMING_BIND = "127.0.0.1"
