@@ -654,17 +654,13 @@ impl Session {
                 );
             }
 
-            // A port range in the options opens incoming connections for the
-            // session's whole life, as upstream does (on all interfaces).
-            if let Some(ports) = opts.listen_port_range.clone() {
-                session
-                    .set_incoming(Some(crate::rillio_incoming::IncomingConfig {
-                        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                        ports,
-                        upnp: opts.enable_upnp_port_forwarding,
-                    }))
-                    .await
-                    .context("error listening on TCP")?;
+            // RILLIO (Change 7): incoming connections are opened on the live
+            // session, for the torrents the caller names
+            // (`Session::set_incoming`). Upstream's "listen for the session's
+            // whole life, for every torrent" option is refused rather than
+            // half-honoured.
+            if opts.listen_port_range.is_some() || opts.enable_upnp_port_forwarding {
+                bail!("listen_port_range / enable_upnp_port_forwarding are replaced by Session::set_incoming (vendor/README-RILLIO.md, Change 7)");
             }
 
             if let Some(persistence) = session.persistence.as_ref() {
@@ -715,9 +711,13 @@ impl Session {
         addr: SocketAddr,
         mut stream: TcpStream,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
-        let rwtimeout = self
+        // RILLIO (Change 7): the handshake deadline of the dial side (connect
+        // timeout, 10 s by default as in peer_connection.rs), not the 60 s
+        // read/write timeout upstream used here: a connection that says
+        // nothing holds a socket and a read buffer until it passes.
+        let handshake_timeout = self
             .peer_opts
-            .read_write_timeout
+            .connect_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let incoming_ip = addr.ip();
@@ -727,13 +727,22 @@ impl Session {
 
         let mut read_buf = ReadBuf::new();
         let h = read_buf
-            .read_handshake(&mut stream, rwtimeout)
+            .read_handshake(&mut stream, handshake_timeout)
             .await
             .context("error reading handshake")?;
         trace!("received handshake from {addr}: {:?}", h);
 
         if h.peer_id == self.peer_id.0 {
             bail!("seems like we are connecting to ourselves, ignoring");
+        }
+
+        // RILLIO (Change 7): only the torrents incoming is open for take
+        // incoming peers; the rest of the cache is not served to strangers.
+        if !self.incoming.is_open_for(&Id20::new(h.info_hash)) {
+            bail!(
+                "incoming connections are not open for {:?}, refusing",
+                Id20::new(h.info_hash)
+            );
         }
 
         for (id, torrent) in self.db.read().torrents.iter() {
@@ -779,9 +788,21 @@ impl Session {
                         Ok((stream, addr)) => {
                             trace!("accepted connection from {addr}");
                             let session = session.upgrade().context("session is dead")?;
+                            // RILLIO (Change 7): at most MAX_PENDING_INCOMING
+                            // handshakes wait at once; one more is closed now.
+                            let Ok(pending) = session.incoming.pending.clone().try_acquire_owned() else {
+                                debug!("{} incoming handshakes already pending, closing {addr}", crate::rillio_incoming::MAX_PENDING_INCOMING);
+                                drop(stream);
+                                continue;
+                            };
                             let span = error_span!(parent: session.rs(), "incoming", addr=%addr);
+                            let check = session.check_incoming_connection(addr, stream);
                             futs.push(
-                                session.check_incoming_connection(addr, stream)
+                                async move {
+                                    let checked = check.await;
+                                    drop(pending);
+                                    checked
+                                }
                                     .map_err(|e| {
                                         debug!("error checking incoming connection: {e:#}");
                                         e
@@ -797,11 +818,12 @@ impl Session {
                 },
                 Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
                     match live.add_incoming_peer(checked) {
-                        Ok(()) => {
+                        Ok(true) => {
                             if let Some(session) = session.upgrade() {
                                 session.incoming.count_accepted();
                             }
                         }
+                        Ok(false) => {}
                         Err(e) => warn!("error handing over incoming connection: {e:#}"),
                     }
                 },
@@ -810,18 +832,24 @@ impl Session {
     }
 
     /// RILLIO (vendor/README-RILLIO.md, Change 7): open (`Some`) or close
-    /// (`None`) incoming peer connections on the live session. Opening binds
-    /// the first free port of the range, starts accepting and, if asked,
-    /// UPnP; closing ends all three. Either way every live torrent then
-    /// re-announces with the new port (none when closed). Asking for the state
-    /// it is already in changes nothing. Returns the listening port.
+    /// (`None`) incoming peer connections on the live session, for the
+    /// torrents in `open_for` only. Opening binds the first free port of the
+    /// range, starts accepting and, if asked, UPnP; closing ends all three.
+    /// A torrent whose port changes (opened or closed, entering or leaving
+    /// `open_for`) re-announces at once; the others are not disturbed. Asking
+    /// for the state it is already in changes nothing and wakes no one, also
+    /// when the bind fails again. Returns the listening port.
     pub async fn set_incoming(
         self: &Arc<Self>,
         want: Option<crate::rillio_incoming::IncomingConfig>,
+        open_for: HashSet<Id20>,
     ) -> anyhow::Result<Option<u16>> {
         let mut run = self.incoming.run.lock().await;
         match (run.as_ref(), want.as_ref()) {
-            (Some(r), Some(cfg)) if r.cfg == *cfg => return Ok(Some(r.port)),
+            (Some(r), Some(cfg)) if r.cfg == *cfg => {
+                self.incoming.publish(Some(r.port), open_for);
+                return Ok(Some(r.port));
+            }
             (None, None) => return Ok(None),
             _ => {}
         }
@@ -830,13 +858,13 @@ impl Session {
             info!(port = r.port, "closed incoming peer connections");
         }
         let Some(cfg) = want else {
-            self.incoming.begin(None, crate::rillio_incoming::UpnpStatus::Off);
+            self.incoming.begin(None, HashSet::new(), crate::rillio_incoming::UpnpStatus::Off);
             return Ok(None);
         };
         let (listener, port) = match crate::rillio_incoming::bind_first_free(cfg.bind, cfg.ports.clone()).await {
             Ok(bound) => bound,
             Err(e) => {
-                self.incoming.begin(None, crate::rillio_incoming::UpnpStatus::Off);
+                self.incoming.begin(None, HashSet::new(), crate::rillio_incoming::UpnpStatus::Off);
                 return Err(e);
             }
         };
@@ -852,7 +880,7 @@ impl Session {
         } else {
             crate::rillio_incoming::UpnpStatus::Off
         };
-        let generation = self.incoming.begin(Some(port), upnp);
+        let generation = self.incoming.begin(Some(port), open_for, upnp);
         if cfg.upnp {
             tokio::spawn(
                 crate::rillio_incoming::upnp_task(Arc::downgrade(self), generation, port, token.clone())
@@ -868,10 +896,17 @@ impl Session {
         self.incoming.status()
     }
 
-    /// RILLIO (Change 7): every change of the listening port (none when
-    /// closed), as the torrents hear it.
-    pub fn subscribe_incoming_port(&self) -> tokio::sync::watch::Receiver<Option<u16>> {
+    /// RILLIO (Change 7): every change of what the torrents hear (the
+    /// listening port and the torrents it is open for).
+    pub fn subscribe_incoming(&self) -> tokio::sync::watch::Receiver<crate::rillio_incoming::Announced> {
         self.incoming.subscribe()
+    }
+
+    /// RILLIO (Change 7): changes each time a file stream opens on any
+    /// torrent, so the owner of the incoming decision can look again at once
+    /// when someone starts reading.
+    pub fn subscribe_streams_opened(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.incoming.subscribe_streams_opened()
     }
 
     pub fn get_dht(&self) -> Option<&Dht> {
@@ -1083,11 +1118,18 @@ impl Session {
 
         let private = metadata.as_ref().is_some_and(|m| m.info.private);
 
+        // RILLIO (Change 7): the port this torrent announces is read from the
+        // same subscription its peer adder will watch, so every change after
+        // this point is one the adder sees.
+        let port_rx = self.incoming.subscribe();
+        let announced_port = port_rx.borrow().port_for(&info_hash);
+        let announce = !opts.paused && !opts.list_only;
+
         let make_peer_rx = || {
             self.make_peer_rx(
                 info_hash,
                 trackers.clone(),
-                !opts.paused && !opts.list_only,
+                announce.then_some(announced_port).flatten(),
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
                 private,
@@ -1095,10 +1137,6 @@ impl Session {
         };
 
         let mut seen_peers = Vec::new();
-
-        // RILLIO (Change 7): subscribed BEFORE the peer stream reads the
-        // port, so a change at any point after is seen and re-announced.
-        let port_rx = self.incoming.subscribe();
         let (metadata, peer_rx) = {
             match metadata {
                 Some(metadata) => {
@@ -1250,7 +1288,11 @@ impl Session {
         let _e = managed_torrent.shared.span.clone().entered();
 
         managed_torrent
-            .start(peer_rx, opts.paused, port_rx)
+            .start(
+                peer_rx,
+                opts.paused,
+                crate::torrent_state::PortWatch { rx: port_rx, announced: announced_port },
+            )
             .context("error starting torrent")?;
 
         if let Some(name) = metadata.info.name.as_ref() {
@@ -1357,16 +1399,19 @@ impl Session {
         Ok(())
     }
 
+    /// RILLIO (Change 7): `announce_port` replaces upstream's `announce`
+    /// flag (which announced the session's one port): the caller says which
+    /// port this torrent announces, none for "do not announce".
     pub fn make_peer_rx_managed_torrent(
         self: &Arc<Self>,
         t: &Arc<ManagedTorrent>,
-        announce: bool,
+        announce_port: Option<u16>,
     ) -> Option<PeerStream> {
         let is_private = t.with_metadata(|m| m.info.private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
             t.shared().trackers.iter().cloned().collect(),
-            announce,
+            announce_port,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
@@ -1378,7 +1423,7 @@ impl Session {
         self: &Arc<Self>,
         info_hash: Id20,
         mut trackers: Vec<url::Url>,
-        announce: bool,
+        announce_port: Option<u16>,
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
@@ -1390,7 +1435,6 @@ impl Session {
                 emit(|| ProbeEvent::Discovered { info_hash, addr, source })
             }
         };
-        let announce_port = if announce { self.incoming.port() } else { None };
         let dht_rx = if is_private {
             None
         } else {
@@ -1449,8 +1493,9 @@ impl Session {
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
         let port_rx = self.incoming.subscribe();
-        let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
-        handle.start(peer_rx, false, port_rx)?;
+        let announced = port_rx.borrow().port_for(&handle.info_hash());
+        let peer_rx = self.make_peer_rx_managed_torrent(handle, announced);
+        handle.start(peer_rx, false, crate::torrent_state::PortWatch { rx: port_rx, announced })?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }

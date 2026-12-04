@@ -3,14 +3,16 @@
 //! disk writes.
 //!
 //! Incoming connections (owner decision 2026-12-04): accepted by default,
-//! but only while a torrent is downloading. A listener (and a UPnP request
-//! to the router) exists from the moment a stream starts until shortly after
-//! nothing is downloading, so an idle Rillio has no open port. While it is
-//! open, the address and port are listed in tracker, DHT and peer-exchange
-//! answers for the torrents being downloaded, so more peers can find and
-//! reach this machine. A user who turns it off stays off; a bring-your-own
-//! SOCKS5 proxy (RILLIO_SOCKS_PROXY) keeps it off (a listener would publish
-//! the real address past the proxy). See [`incoming_wanted`] and
+//! but only while someone wants a torrent's bytes (a player reading it, an
+//! add in progress, an explicit "download to cache"; [`Engine::wanted_now`])
+//! and only for those torrents. A listener (and a UPnP request to the router)
+//! exists from the moment a stream starts until shortly after nothing is
+//! wanted, so an idle Rillio has no open port. While it is open, the address
+//! and port are listed in tracker, DHT and peer-exchange answers for the
+//! wanted torrents, so more peers can find and reach this machine; the rest
+//! of the cache is neither announced nor served to incoming peers. A user
+//! who turns it off stays off; a bring-your-own SOCKS5 proxy
+//! (RILLIO_SOCKS_PROXY) keeps it off. See [`incoming_wanted`] and
 //! [`Engine::apply_incoming`].
 
 use std::collections::{HashMap, HashSet};
@@ -23,6 +25,8 @@ use librqbit::{
     torrent_from_bytes, AddTorrent, ByteBuf, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig,
 };
+
+use librqbit_core::hash_id::Id20;
 
 use crate::{storage, types};
 
@@ -155,9 +159,10 @@ pub fn socks_proxy_from_env() -> Option<String> {
     std::env::var("RILLIO_SOCKS_PROXY").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-/// Why incoming connections are off, or `None` when they should be open now.
-/// The one rule behind the listener: the user did not refuse, no proxy hides
-/// us, and a torrent is active (an idle Rillio has no open port).
+/// Why incoming connections are off, or `Ok` when they should be open now.
+/// The one rule behind the listener: the user did not refuse, no proxy is
+/// set, and someone wants a torrent's bytes now (see [`Engine::wanted_now`];
+/// an idle Rillio has no open port). Open is only for the torrents wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IncomingOff {
     Proxy,
@@ -182,25 +187,28 @@ pub fn incoming_wanted(listen_on: bool, proxy: bool, active: bool) -> Result<(),
 /// used when the listener was a startup option).
 const INCOMING_PORTS: std::ops::Range<u16> = 6881..6889;
 
-/// How often the supervisor re-checks "is a torrent active" without being
-/// poked. A product choice, not a measurement: the longest a port may outlive
-/// the last active torrent (a finish or a pause inside librqbit has no hook to
-/// poke from). Adds, removals and setting changes poke it at once.
-const INCOMING_RECHECK: Duration = Duration::from_secs(5);
+/// How often the supervisor re-checks "is a torrent wanted" without being
+/// woken. A product choice, not a measurement: the longest a port may
+/// outlive the last reader or download (a stream closing, a finish or a pause
+/// inside librqbit has no hook to wake it from; and closing a moment late is
+/// cheaper than closing and reopening across a player's reconnect). Adds, a
+/// stream opening, pause, resume, removal and setting changes wake it at once.
+pub const INCOMING_RECHECK: Duration = Duration::from_secs(5);
 
 /// The engine side of incoming connections (vendored librqbit's Change 7:
-/// the session opens and closes its listener on request). One rule,
-/// [`incoming_wanted`], applied by [`Engine::apply_incoming`].
+/// the session opens and closes its listener on request, for the torrents
+/// named). One rule, [`incoming_wanted`], applied by [`Engine::apply_incoming`].
 pub(crate) struct IncomingCtl {
     /// What to open and the inputs fixed at start. `None` for an engine built
     /// around a session it did not open (tests): nothing is ever opened.
     plan: Option<IncomingPlan>,
     /// Wakes the supervisor early.
     poke: tokio::sync::Notify,
-    /// Adds in progress (metadata being resolved, then registration). A
-    /// stream that is starting is active before its torrent exists, so the
-    /// trackers and DHT already hear the port while metadata is fetched.
-    starting: std::sync::atomic::AtomicUsize,
+    /// Adds in progress, by torrent, from the moment the metadata is in hand
+    /// until the torrent's initial check is over (see `add_source`). An add
+    /// is a play or an explicit download, so it is wanted; counting it keeps
+    /// the port from closing and reopening between registration and live.
+    starting: Mutex<HashMap<Id20, usize>>,
     /// Held by [`Engine::apply_incoming`] from decision to applied.
     applying: tokio::sync::Mutex<()>,
     /// The last decision and bind failure, for the view and to log changes
@@ -267,7 +275,25 @@ impl EngineEnv {
             upnp: !incoming_bind.is_loopback(),
         })
     }
+
+    /// Reachable from this machine only, and nothing read from the
+    /// environment: the listener (when the rule opens it) is on the loopback
+    /// address, on a port the system picks, with no UPnP. Tests and tools
+    /// build engines this way, so no test binary ever listens on the network,
+    /// raises a firewall prompt or asks the router for a mapping.
+    pub fn local_only() -> Self {
+        Self {
+            socks_proxy: None,
+            listen_override: None,
+            incoming_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            incoming_ports: LOCAL_ONLY_PORTS,
+            upnp: false,
+        }
+    }
 }
+
+/// "Any free port" (port 0: the system picks one when the listener opens).
+const LOCAL_ONLY_PORTS: std::ops::Range<u16> = 0..1;
 
 #[derive(Default)]
 struct IncomingLast {
@@ -284,20 +310,28 @@ impl IncomingCtl {
         Self {
             plan,
             poke: tokio::sync::Notify::new(),
-            starting: std::sync::atomic::AtomicUsize::new(0),
+            starting: Mutex::new(HashMap::new()),
             applying: tokio::sync::Mutex::new(()),
             last: Mutex::new(IncomingLast::default()),
         }
     }
 }
 
-/// Counts one add as starting while it lives; dropping it wakes the
-/// supervisor, which closes the port if nothing else is active.
-struct StartingGuard(Arc<IncomingCtl>);
+/// Counts one add of `.1` as starting while it lives; dropping it wakes the
+/// supervisor, which closes the port if nothing else is wanted.
+struct StartingGuard(Arc<IncomingCtl>, Id20);
 
 impl Drop for StartingGuard {
     fn drop(&mut self) {
-        self.0.starting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut starting = self.0.starting.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = starting.get_mut(&self.1) {
+                *n -= 1;
+                if *n == 0 {
+                    starting.remove(&self.1);
+                }
+            }
+        }
         self.0.poke.notify_one();
     }
 }
@@ -1875,38 +1909,62 @@ impl Engine {
         }
     }
 
-    /// Re-apply the incoming rule whenever poked, and every
-    /// [`INCOMING_RECHECK`] regardless.
+    /// Re-apply the incoming rule whenever woken (a poke, a file stream
+    /// opening), and every [`INCOMING_RECHECK`] regardless.
     async fn supervise_incoming(&self) {
+        let mut streams_opened = self.session.subscribe_streams_opened();
         loop {
             self.apply_incoming().await;
             tokio::select! {
                 _ = self.incoming.poke.notified() => {}
+                changed = streams_opened.changed() => {
+                    if changed.is_err() {
+                        return; // the session is gone
+                    }
+                }
                 _ = tokio::time::sleep(INCOMING_RECHECK) => {}
             }
         }
     }
 
-    /// Wake the supervisor: something that decides "active" or the user's
+    /// Wake the supervisor: something that decides "wanted" or the user's
     /// choice changed.
     pub(crate) fn poke_incoming(&self) {
         self.incoming.poke.notify_one();
     }
 
-    /// A torrent is downloading: live, not paused (a paused one is not live),
-    /// and its selected files not complete. A finished torrent stays live in
-    /// the session for as long as it is cached, and keeping a port open for
-    /// it would make every Rillio with a cache reachable all the time. A torrent
-    /// still checking its files is not counted either: that happens at every
-    /// start for each cached torrent, and a new stream skips it (it has no
-    /// data to check), while an add in progress counts through `starting`.
-    fn torrent_active(&self) -> bool {
-        self.incoming.starting.load(std::sync::atomic::Ordering::SeqCst) > 0
-            || self.session.with_torrents(|it| {
-                it.map(|(_, h)| h).any(|h| {
-                    h.with_state(|s| matches!(s, librqbit::ManagedTorrentState::Live(_))) && !h.stats().finished
+    /// The torrents someone wants bytes of right now, the one owner of that
+    /// quantity (incoming connections are open for exactly these):
+    ///
+    /// - an add in progress (a play or an explicit download; see
+    ///   [`IncomingCtl::starting`]);
+    /// - a live (not paused) torrent whose selected files are not complete and
+    ///   that either has a file stream open on it (a player reading, a seek
+    ///   preview: librqbit's own count of readers) or is pinned (an explicit
+    ///   "download to cache", including the next-episode preload, in
+    ///   progress).
+    ///
+    /// Not wanted: a finished torrent (it stays live for as long as it is
+    /// cached), and an unfinished one nobody reads. librqbit restores every
+    /// unpaused torrent at launch and it downloads its selection again in the
+    /// background, so a half-downloaded title or a dead swarm would otherwise
+    /// open the port at every launch before anything is played.
+    pub fn wanted_now(&self) -> HashSet<Id20> {
+        let mut wanted: HashSet<Id20> =
+            self.incoming.starting.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let pinned = self.pinned.lock().map(|p| p.clone()).unwrap_or_default();
+        let downloading_for_someone: Vec<Id20> = self.session.with_torrents(|it| {
+            it.map(|(_, h)| h)
+                .filter(|h| {
+                    h.with_state(|s| matches!(s, librqbit::ManagedTorrentState::Live(_)))
+                        && !h.stats().finished
+                        && (h.open_streams() > 0 || pinned.contains(&Self::info_hash_hex(h)))
                 })
-            })
+                .map(|h| h.info_hash())
+                .collect()
+        });
+        wanted.extend(downloading_for_someone);
+        wanted
     }
 
     /// Apply the one rule ([`incoming_wanted`]) to the session now. Logs a
@@ -1916,11 +1974,12 @@ impl Engine {
     pub async fn apply_incoming(&self) {
         let Some(plan) = self.incoming.plan.clone() else { return };
         // Decide and apply as one step: two passes interleaved could apply an
-        // older decision last (the supervisor's "idle" after an add's "active").
+        // older decision last (the supervisor's "idle" after an add's "wanted").
         let _applying = self.incoming.applying.lock().await;
         let listen_on = plan.env_override.unwrap_or_else(|| self.torrent_settings().listen_on());
-        let decision = incoming_wanted(listen_on, plan.proxy, self.torrent_active());
-        let result = self.session.set_incoming(decision.is_ok().then(|| plan.cfg.clone())).await;
+        let wanted = self.wanted_now();
+        let decision = incoming_wanted(listen_on, plan.proxy, !wanted.is_empty());
+        let result = self.session.set_incoming(decision.is_ok().then(|| plan.cfg.clone()), wanted).await;
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let mut last = self.incoming.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.decision != Some(decision) {
@@ -1940,11 +1999,12 @@ impl Engine {
         *last = IncomingLast { decision: Some(decision), error };
     }
 
-    /// Count an add as starting (see [`IncomingCtl::starting`]) and apply the
-    /// rule before it resolves, so its first announces carry the port.
-    async fn incoming_starting(&self) -> StartingGuard {
-        self.incoming.starting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = StartingGuard(self.incoming.clone());
+    /// Count an add of `info_hash` as starting (see [`IncomingCtl::starting`])
+    /// and apply the rule before it registers, so its first announces carry
+    /// the port.
+    async fn incoming_starting(&self, info_hash: Id20) -> StartingGuard {
+        *self.incoming.starting.lock().unwrap_or_else(|e| e.into_inner()).entry(info_hash).or_default() += 1;
+        let guard = StartingGuard(self.incoming.clone(), info_hash);
         self.apply_incoming().await;
         guard
     }
@@ -2132,6 +2192,8 @@ impl Engine {
                 write_pins(&self.cache_root, &p);
             }
         }
+        // A pin is an explicit download: it decides "wanted".
+        self.poke_incoming();
     }
 
     /// Whether the player marked this torrent watched (streaming mode).
@@ -2573,10 +2635,12 @@ impl Engine {
     /// (a playback caller then selects its file on the restored torrent, as it
     /// does for any torrent that already exists).
     async fn add_source(&self, add: AddTorrent<'_>, pick: Pick<'_>) -> anyhow::Result<Handle> {
-        // Active from here until the torrent's initial check is over
-        // (incoming connections, see `incoming_starting`).
-        let starting = self.incoming_starting().await;
         let listed = self.resolve_metadata(add).await?;
+        // Wanted from here until the torrent's initial check is over
+        // (incoming connections, see `incoming_starting`). Not earlier: the
+        // metadata resolution above announces no port whatever the state
+        // (librqbit's list_only add never does).
+        let starting = self.incoming_starting(listed.info_hash).await;
         let info_hash = listed.info_hash.as_string();
         // What a NEW torrent would download, worked out here because the
         // caller's `pick` borrows and cannot go into the task below. It is a
@@ -2628,13 +2692,26 @@ impl Engine {
         })
         .await
         .context("the registration task ended abnormally")??;
-        // Still starting while librqbit checks the files: a checking torrent
-        // is not "active" (see `torrent_active`), and without this the port
-        // closed and reopened between registration and live (seen in the
-        // incoming test's log, 2026-12-04), re-announcing twice.
+        // Still starting while librqbit checks the files (a checking torrent
+        // has no reader yet), and after that until a reader takes over or
+        // one recheck interval passes: the caller (the stream route, the
+        // byte plane) opens its stream only once the torrent is live, and
+        // without the hand-over the port closed and reopened in between,
+        // re-announcing twice (seen in the incoming test's log, 2026-12-04).
+        // An add nobody reads (a pinned download counts on its own) lets go
+        // after the interval.
         let checked = handle.clone();
+        let mut opened = self.session.subscribe_streams_opened();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(METADATA_TIMEOUT, checked.wait_until_initialized()).await;
+            let handed_over = async {
+                while checked.open_streams() == 0 {
+                    if opened.changed().await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(INCOMING_RECHECK, handed_over).await;
             drop(starting);
         });
         Ok(handle)

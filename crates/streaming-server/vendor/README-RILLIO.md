@@ -9,62 +9,97 @@ changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml
 ### Change 7: incoming connections open and close on a live session
 
 `src/rillio_incoming.rs` (new), `src/session.rs`, `src/torrent_state/mod.rs`,
+`src/torrent_state/streaming.rs`, `src/torrent_state/live/mod.rs`,
 `src/lib.rs`. Ours, not an upstream port.
 
 8.1.1 decided incoming connections once, at `Session` construction: a
 `listen_port_range` meant a listener (and, with
 `enable_upnp_port_forwarding`, a UPnP forwarder) for the session's whole
-life, none meant never. The owner's rule (2026-12-04) is "reachable only
-while a torrent is downloading", which needs both directions on a running
-session.
+life and for every torrent, none meant never. The owner's rule (2026-12-04)
+is "reachable only for what is being downloaded, only while it is", which
+needs both directions on a running session and a per-torrent scope. Those
+two options are now refused at construction (an error naming
+`set_incoming`), rather than half-honoured.
 
-`Session::set_incoming(Some(IncomingConfig) | None)` moves the session
-between two states:
+`Session::set_incoming(Some(IncomingConfig) | None, open_for)` moves the
+session between two states:
 
-- closed: no listener, no UPnP, the announced port is none (trackers get
+- closed: no listener, no UPnP, no torrent announces a port (trackers get
   port 0, DHT gets no announce);
 - open: a listener on the first free port of `IncomingConfig::ports` at
-  `IncomingConfig::bind`, a task accepting on it, optionally a UPnP task,
-  and that port announced.
+  `IncomingConfig::bind` (port 0 asks the system for any free one), a task
+  accepting on it, optionally a UPnP task, and that port announced by the
+  torrents in `open_for` only.
 
-Asking for the state it is in changes nothing. Opening binds first and
-fails with the reason (the state stays closed) if no port of the range is
-free. Closing cancels the run's token: the accept task ends and drops the
-listener (the port closes at once), the UPnP task deletes its mapping.
-Connections already accepted stay up; they end the usual way.
+An incoming handshake for a torrent outside `open_for` is refused
+(`check_incoming_connection`), so the rest of a cache is neither announced
+nor served. Asking for the state it is in changes nothing; with the same
+config and another `open_for`, only the set changes (no rebind). Opening
+binds first and fails with the reason (the state stays closed) if no port
+of the range is free. Closing cancels the run's token: the accept task
+ends and drops the listener (the port closes at once), the UPnP task
+deletes its mapping. Connections already accepted stay up; they end the
+usual way.
 
-Re-announce: the session publishes the announced port on a watch channel
-(`IncomingState`), each torrent subscribes BEFORE its peer stream is built
-(add and unpause), and the peer adder (`spawn_peer_adder`) selects on it. A
-change replaces the torrent's peer stream (`make_peer_rx_managed_torrent`):
-the new stream announces the new port to every tracker and starts a DHT
-search that announces it; dropping the old one stops its announces. So the
-swarm hears a new port, or its absence, at once rather than at the next
-tracker interval (often 30 minutes).
+Re-announce: the session publishes what the torrents hear (`Announced`:
+the port and `open_for`) on a watch channel, with `send_if_modified`, so a
+pass that changes nothing (a bind failing again every few seconds) wakes
+no one. Each torrent reads its port (`Announced::port_for`) from the same
+subscription its peer adder will watch (`PortWatch`, at add and unpause),
+and builds its peer stream with that port. The peer adder
+(`spawn_peer_adder`) wakes on a change and compares the torrent's new port
+with the one its stream was built with: equal (another torrent's change)
+costs nothing; different replaces the torrent's peer stream
+(`make_peer_rx_managed_torrent`, which now takes the port instead of
+upstream's "announce the session's port" flag): the new stream announces
+the new port to every tracker and starts a DHT search that announces it;
+dropping the old one stops its announces. So the swarm hears a new port, or
+its absence, at once rather than at the next tracker interval (often 30
+minutes), and only the torrents whose port changed re-announce.
+
+Incoming handshakes are bounded (review 2026-12-04, F9): at most
+`MAX_PENDING_INCOMING` (the live-peer limit, 128) wait at once across all
+torrents, one more is closed on accept; and each waits at most the dial
+side's connect timeout (`PeerConnectionOptions::connect_timeout`, 10 s in
+the engine and by default) instead of upstream's 60 s read/write timeout.
+`add_incoming_peer` now says whether the peer became a live peer, so the
+count of accepted peers no longer includes peers dropped at the limit.
+
+File streams: `ManagedTorrent::stream` signals the session each time a
+stream opens (`Session::subscribe_streams_opened`), and
+`ManagedTorrent::open_streams()` counts the readers librqbit already tracks
+for piece priority. The engine reads both to decide what is wanted.
 
 UPnP (`upnp_task`): librqbit-upnp 1.0.0's forwarder only logs and never
 ends, so this keeps its discovery and its numbers (a 60 s lease renewed at
 half of it, a 10 s search) and adds a status a UI can show:
 `Searching`, `Mapped { gateway }`, `NoRouter`, `Refused { reason }` (the
 router's SOAP error), `Off`. Each change is logged once; none is an error
-to the user. With no router mapped it searches again every 60 s. Statuses
-carry the run's generation, so a late answer from a closed run cannot
-describe the current one. Known edge: a closing run's DeletePortMapping
-(bounded at 3 s) can land after a new run on the same port has mapped it;
-the new run's next renewal (at most 30 s later) maps it again.
+to the user. With no router mapped it searches again every 60 s. Every
+request to a router is bounded by `UPNP_REQUEST_TIMEOUT` (the search's
+10 s), so a router that never answers cannot keep a closed run's task
+alive. Statuses carry the run's generation, so a late answer from a closed
+run cannot describe the current one. Known edge: a closing run's
+DeletePortMapping (bounded at 3 s) can land after a new run on the same
+port has mapped it; the new run's next renewal (at most 30 s later) maps it
+again.
 
-`Session::incoming_status()` (port, UPnP status, incoming connections
-handed to a torrent since start) and `subscribe_incoming_port()` are what
-the engine and its tests read. A port range in `SessionOptions` still works
-as before (the constructor calls `set_incoming` with it), so an embedder
-that never calls `set_incoming` sees 8.1.1's behaviour.
+`Session::incoming_status()` (port, UPnP status, incoming peers taken as
+live peers since start, handshakes pending now) and `subscribe_incoming()`
+are what the engine and its tests read.
 
-Who decides: the engine (`incoming_wanted` and `Engine::apply_incoming` in
-`src/engine.rs`). Tests: `tests/incoming.rs` (two engines on loopback: the
-port opens for a download, data crosses a connection the engine accepted,
-the port closes when idle; a user's "off" and a proxy keep it closed; a
-local UDP tracker hears the real port, then port 0 when closed, then the
-new port when reopened, each at once).
+Who decides: the engine (`incoming_wanted`, `Engine::wanted_now` and
+`Engine::apply_incoming` in `src/engine.rs`). Tests: `tests/incoming.rs`
+(two engines on loopback: the port opens for a reader, data crosses a
+connection the engine accepted, the port closes when the torrent finishes;
+a restored download nobody reads keeps it closed, a reader or a pin opens
+it; only the wanted torrent is announced and a handshake for another is
+refused; a bind that keeps failing wakes no torrent; a user's "off", a
+damaged settings file and a proxy keep it closed; a local UDP tracker hears
+the real port, then port 0 when closed, then the new port when reopened,
+each at once) and `tests/incoming_flood.rs` (one connection past the
+pending bound is closed on accept; a silent connection is closed at the
+handshake deadline).
 
 ### Change 6: a dial in flight does not hold a live-peer slot
 

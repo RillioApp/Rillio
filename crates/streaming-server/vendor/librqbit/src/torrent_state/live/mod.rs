@@ -175,7 +175,7 @@ const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Live peers per torrent (librqbit 8.1.1's own fixed limit; see
 /// vendor/README-RILLIO.md, Change 6, for what a live peer is now).
-const MAX_LIVE_PEERS: usize = 128;
+pub(crate) const MAX_LIVE_PEERS: usize = 128;
 
 /// RILLIO (Change 6): outgoing attempts (connect + handshake) in flight per
 /// torrent. As many as there are live slots: measured 2026-12-04, 13-15% of
@@ -373,10 +373,14 @@ impl TorrentStateLive {
         self.shared.options.disk_write_queue.as_ref()
     }
 
+    /// RILLIO (Change 7): `Ok(true)` when the peer became a live peer,
+    /// `Ok(false)` when it was dropped at the live-peer limit (upstream
+    /// returned `Ok(())` for both, so a count of accepted peers counted the
+    /// dropped ones too).
     pub(crate) fn add_incoming_peer(
         self: &Arc<Self>,
         checked_peer: CheckedIncomingConnection,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         use dashmap::mapref::entry::Entry;
         let (tx, rx) = unbounded_channel();
         let permit = match self.peer_semaphore.clone().try_acquire_owned() {
@@ -386,7 +390,7 @@ impl TorrentStateLive {
                 self.peers.with_peer(checked_peer.addr, |p| {
                     atomic_inc(&p.stats.counters.incoming_connections);
                 });
-                return Ok(());
+                return Ok(false);
             }
         };
 
@@ -431,7 +435,7 @@ impl TorrentStateLive {
                 .clone()
                 .task_manage_incoming_peer(checked_peer, counters, tx, rx, permit)),
         );
-        Ok(())
+        Ok(true)
     }
 
     async fn task_upload_scheduler(

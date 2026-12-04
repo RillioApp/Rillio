@@ -302,13 +302,13 @@ impl ManagedTorrent {
 
     /// peer_rx: the peer stream. If start_paused=false, must be set.
     /// start_paused: if set, the torrent will initialize (check file integrity), but will not start
-    /// port_rx: RILLIO (Change 7), the session's listening port, subscribed
-    /// before `peer_rx` read it; a change seen on it re-announces.
+    /// port_rx: RILLIO (Change 7), what the session announces and the port
+    /// `peer_rx` was built with; a change of this torrent's port re-announces.
     pub(crate) fn start(
         self: &Arc<Self>,
         peer_rx: Option<PeerStream>,
         start_paused: bool,
-        port_rx: tokio::sync::watch::Receiver<Option<u16>>,
+        port_rx: PortWatch,
     ) -> anyhow::Result<()> {
         fn _start<'a>(
             t: &'a Arc<ManagedTorrent>,
@@ -317,7 +317,7 @@ impl ManagedTorrent {
             session: Arc<Session>,
             g: Option<parking_lot::RwLockWriteGuard<'a, ManagedTorrentLocked>>,
             token: CancellationToken,
-            port_rx: tokio::sync::watch::Receiver<Option<u16>>,
+            port_rx: PortWatch,
         ) -> anyhow::Result<()> {
             let mut g = g.unwrap_or_else(|| t.locked.write());
 
@@ -626,10 +626,18 @@ fn spawn_fatal_errors_receiver(
     );
 }
 
+/// RILLIO (vendor/README-RILLIO.md, Change 7): a subscription to what the
+/// session announces, and the port the torrent's current peer stream was
+/// built with (read from that same subscription, so no change is missed).
+pub(crate) struct PortWatch {
+    pub(crate) rx: tokio::sync::watch::Receiver<crate::rillio_incoming::Announced>,
+    pub(crate) announced: Option<u16>,
+}
+
 /// RILLIO (vendor/README-RILLIO.md, Change 7): what a peer adder needs to
-/// replace its peer stream when the session's listening port changes.
+/// replace its peer stream when this torrent's announced port changes.
 struct Reannounce {
-    port_rx: tokio::sync::watch::Receiver<Option<u16>>,
+    port_rx: PortWatch,
     session: std::sync::Weak<Session>,
     torrent: std::sync::Weak<ManagedTorrent>,
 }
@@ -647,7 +655,7 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream, mut r
                 };
                 loop {
                     let next = tokio::select! {
-                        changed = reannounce.port_rx.changed() => {
+                        changed = reannounce.port_rx.rx.changed() => {
                             if changed.is_err() {
                                 // The session is gone.
                                 return Ok(());
@@ -657,15 +665,21 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream, mut r
                             else {
                                 return Ok(());
                             };
-                            let port = *reannounce.port_rx.borrow_and_update();
-                            match session.make_peer_rx_managed_torrent(&torrent, true) {
+                            let port = reannounce.port_rx.rx.borrow_and_update().port_for(&torrent.info_hash());
+                            if port == reannounce.port_rx.announced {
+                                // Another torrent's change, or none at all:
+                                // this one's announces stay as they are.
+                                continue;
+                            }
+                            match session.make_peer_rx_managed_torrent(&torrent, port) {
                                 Some(rx) => {
-                                    debug!(?port, "listening port changed, re-announcing");
+                                    debug!(?port, "announced port changed, re-announcing");
                                     // Dropping the old stream stops its
                                     // tracker and DHT announces.
                                     peer_rx = rx;
+                                    reannounce.port_rx.announced = port;
                                 }
-                                None => debug!(?port, "listening port changed, no peer source to re-announce on"),
+                                None => debug!(?port, "announced port changed, no peer source to re-announce on"),
                             }
                             continue;
                         }

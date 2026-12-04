@@ -11,23 +11,58 @@
 //!   accepting on it, optionally a UPnP task asking the router to forward
 //!   the port, and that port announced.
 //!
-//! Every change of the announced port is published on a watch channel; each
-//! live torrent's peer adder listens to it and replaces its peer stream
-//! (trackers and DHT), so the swarm hears the new port at once instead of at
-//! the next announce interval. Closing cancels the run's token: the accept
-//! task ends and drops the listener (the port closes), the UPnP task deletes
-//! its mapping. Connections already accepted stay up.
+//! Open is for a set of torrents the caller names (`open_for`): only those
+//! announce the port, and an incoming handshake for any other torrent is
+//! refused. The caller decides which torrents someone wants bytes of right
+//! now; the session only enforces it.
+//!
+//! What the torrents hear ([`Announced`]: the port and the set) is published
+//! on a watch channel, and only when it really changes. Each live torrent's
+//! peer adder listens to it and, when ITS port changes (`Announced::port_for`),
+//! replaces its peer stream (trackers and DHT), so the swarm hears the new
+//! port at once instead of at the next announce interval; a change that
+//! leaves its port as it was costs it nothing. Closing cancels the run's
+//! token: the accept task ends and drops the listener (the port closes), the
+//! UPnP task deletes its mapping. Connections already accepted stay up.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use librqbit_core::hash_id::Id20;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 use url::Url;
+
+/// Incoming connections that may be waiting for their handshake at once,
+/// across all torrents; one more is closed on accept. The same bound as the
+/// outgoing side's attempts in flight per torrent (Change 6,
+/// `MAX_DIALS_IN_FLIGHT`, itself the live-peer limit): no torrent can take
+/// more peers than that at once, so more pending handshakes buy nothing and
+/// each holds a socket and a read buffer. A flood of silent connections thus
+/// holds at most this many sockets, each for at most the handshake deadline.
+pub const MAX_PENDING_INCOMING: usize = crate::torrent_state::live::MAX_LIVE_PEERS;
+
+/// What the torrents hear: the listening port, and the torrents it is
+/// announced for (and accepted for). Published only when it changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Announced {
+    pub port: Option<u16>,
+    pub open_for: Arc<HashSet<Id20>>,
+}
+
+impl Announced {
+    /// The port one torrent announces: the listening port if it is open for
+    /// that torrent, none otherwise.
+    pub fn port_for(&self, info_hash: &Id20) -> Option<u16> {
+        self.port.filter(|_| self.open_for.contains(info_hash))
+    }
+}
 
 /// What an open state listens on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +98,12 @@ pub struct IncomingStatus {
     /// The listening port; none when closed.
     pub port: Option<u16>,
     pub upnp: UpnpStatus,
-    /// Incoming connections handed to a torrent since the session started.
+    /// Incoming peers a torrent took as live peers since the session started
+    /// (one refused at the live-peer limit is not counted).
     pub accepted: u64,
+    /// Incoming connections waiting for their handshake right now (at most
+    /// [`MAX_PENDING_INCOMING`]).
+    pub pending: usize,
 }
 
 pub(crate) struct Run {
@@ -77,39 +116,76 @@ pub(crate) struct IncomingState {
     /// The open run, if any. A tokio mutex: opening awaits the bind, and
     /// opens and closes must not interleave.
     pub(crate) run: tokio::sync::Mutex<Option<Run>>,
-    port_tx: tokio::sync::watch::Sender<Option<u16>>,
+    announced: tokio::sync::watch::Sender<Announced>,
     /// (run generation, status). A UPnP task writes only while its own run
     /// is the current one, so a late answer cannot describe a closed run.
     upnp: parking_lot::Mutex<(u64, UpnpStatus)>,
     generation: AtomicU64,
     accepted: AtomicU64,
+    pub(crate) pending: Arc<tokio::sync::Semaphore>,
+    /// Bumped each time a file stream opens on any torrent (see
+    /// `ManagedTorrent::stream`): someone wants bytes now, so the owner of
+    /// the open/close decision may want to look again.
+    streams_opened: tokio::sync::watch::Sender<u64>,
 }
 
 impl IncomingState {
     pub(crate) fn new() -> Self {
         Self {
             run: tokio::sync::Mutex::new(None),
-            port_tx: tokio::sync::watch::channel(None).0,
+            announced: tokio::sync::watch::channel(Announced::default()).0,
             upnp: parking_lot::Mutex::new((0, UpnpStatus::Off)),
             generation: AtomicU64::new(0),
             accepted: AtomicU64::new(0),
+            pending: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_INCOMING)),
+            streams_opened: tokio::sync::watch::channel(0).0,
         }
     }
 
     pub(crate) fn port(&self) -> Option<u16> {
-        *self.port_tx.borrow()
+        self.announced.borrow().port
     }
 
-    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<u16>> {
-        self.port_tx.subscribe()
+    pub(crate) fn port_for(&self, info_hash: &Id20) -> Option<u16> {
+        self.announced.borrow().port_for(info_hash)
     }
 
-    /// Start a new generation with this UPnP status and announce `port`.
-    pub(crate) fn begin(&self, port: Option<u16>, upnp: UpnpStatus) -> u64 {
+    pub(crate) fn is_open_for(&self, info_hash: &Id20) -> bool {
+        self.port_for(info_hash).is_some()
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Announced> {
+        self.announced.subscribe()
+    }
+
+    /// Publish what the torrents hear; receivers wake only if it changed (a
+    /// failed bind repeated every pass publishes "none" again and wakes no
+    /// one). The set means nothing without a port and is dropped then.
+    pub(crate) fn publish(&self, port: Option<u16>, open_for: HashSet<Id20>) {
+        let next = Announced { port, open_for: Arc::new(if port.is_some() { open_for } else { HashSet::new() }) };
+        self.announced.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+
+    /// Start a new generation with this UPnP status and publish `port`.
+    pub(crate) fn begin(&self, port: Option<u16>, open_for: HashSet<Id20>, upnp: UpnpStatus) -> u64 {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self.upnp.lock() = (generation, upnp);
-        self.port_tx.send_replace(port);
+        self.publish(port, open_for);
         generation
+    }
+
+    pub(crate) fn stream_opened(&self) {
+        self.streams_opened.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_streams_opened(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.streams_opened.subscribe()
     }
 
     pub(crate) fn set_upnp(&self, generation: u64, status: UpnpStatus) -> bool {
@@ -130,14 +206,20 @@ impl IncomingState {
             port: self.port(),
             upnp: self.upnp.lock().1.clone(),
             accepted: self.accepted.load(Ordering::Relaxed),
+            pending: MAX_PENDING_INCOMING - self.pending.available_permits(),
         }
     }
 }
 
+/// The first port of `ports` that binds; port 0 asks the system for any free
+/// one. Returns the port actually bound.
 pub(crate) async fn bind_first_free(bind: IpAddr, ports: Range<u16>) -> anyhow::Result<(TcpListener, u16)> {
     for port in ports.clone() {
         match TcpListener::bind((bind, port)).await {
-            Ok(l) => return Ok((l, port)),
+            Ok(l) => {
+                let bound = l.local_addr().context("reading the bound port")?.port();
+                return Ok((l, bound));
+            }
             Err(e) => debug!("error listening on {bind}:{port}: {e:#}"),
         }
     }
@@ -161,6 +243,13 @@ const WAN_IP_CONNECTION: &str = "urn:schemas-upnp-org:service:WANIPConnection:1"
 /// How long a DeletePortMapping may take when the run closes; past it the
 /// lease runs out on its own (at most [`UPNP_LEASE`]).
 const UPNP_DELETE_BOUND: Duration = Duration::from_secs(3);
+/// How long one request to a router (reading its description, adding or
+/// renewing a mapping) may take. The search's own bound: a router that
+/// answered the search within it is expected to answer a request within it
+/// too, and one that does not is treated like one that refused. Without it a
+/// router that accepts the connection and never answers would keep a closed
+/// run's task alive.
+const UPNP_REQUEST_TIMEOUT: Duration = UPNP_SEARCH_TIMEOUT;
 
 struct Mapping {
     control_url: Url,
@@ -175,10 +264,15 @@ async fn find_gateways() -> anyhow::Result<Vec<Mapping>> {
     drop(tx);
     let mut out = Vec::new();
     while let Some(found) = rx.recv().await {
-        let desc = match librqbit_upnp::discover_services(found.location.clone()).await {
-            Ok(d) => d,
-            Err(e) => {
+        let read = tokio::time::timeout(UPNP_REQUEST_TIMEOUT, librqbit_upnp::discover_services(found.location.clone()));
+        let desc = match read.await {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
                 debug!("UPnP: reading {} failed: {e:#}", found.location);
+                continue;
+            }
+            Err(_) => {
+                debug!("UPnP: reading {} timed out", found.location);
                 continue;
             }
         };
@@ -209,7 +303,10 @@ async fn soap(control_url: &Url, action: &str, args: &str) -> anyhow::Result<()>
     let body = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{WAN_IP_CONNECTION}">{args}</u:{action}></s:Body></s:Envelope>"#
     );
-    let resp = reqwest::Client::new()
+    let resp = reqwest::Client::builder()
+        .timeout(UPNP_REQUEST_TIMEOUT)
+        .build()
+        .context("building the UPnP client")?
         .post(control_url.clone())
         .header("Content-Type", "text/xml; charset=\"utf-8\"")
         .header("SOAPAction", format!("\"{WAN_IP_CONNECTION}#{action}\""))
