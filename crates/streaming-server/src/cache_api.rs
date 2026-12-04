@@ -73,6 +73,13 @@ pub(crate) struct CacheEntry {
     /// every one of those look unplayable (no Play button on a finished movie).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_idx: Option<usize>,
+    /// What the colour store remembers about the playable file (measured
+    /// while it played, or probed; see [`crate::colour`]). Absent when it
+    /// remembers nothing, when there is no single playable file, and when the
+    /// store could not be read (that failure is the lookup route's to report;
+    /// the list does not depend on it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour: Option<crate::colour::ColourRecord>,
     /// When this torrent entered the cache, unix epoch milliseconds. Stamped on
     /// add; pre-existing caches are backfilled once from on-disk file times
     /// (see engine::added_at_stamped). Drives the Cache page's date sort.
@@ -206,6 +213,47 @@ pub(crate) fn main_feature(videos: &[usize], length: impl Fn(usize) -> u64) -> O
     }
 }
 
+/// The colour store's record for one file of a listed torrent. A store that
+/// could not be read answers nothing here (it was logged at open, and the
+/// lookup route reports it); the list must not fail because of it.
+fn remembered_colour(engine: &Engine, info_hash: &str, idx: usize) -> Option<crate::colour::ColourRecord> {
+    let key = crate::colour::key(info_hash, i64::try_from(idx).ok()?)?;
+    engine.colour().get(&key).ok().flatten()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ColourLookupBody {
+    keys: Vec<String>,
+}
+
+/// `POST /colour/lookup` - what the colour store remembers for these torrent
+/// files (`<infohash>/<fileIdx>`, `-1` for a stream that names no file):
+/// `{ "<key>": { kind, dvProfile?, source, at } }` for the keys it knows.
+/// POST because the key list is a body, not because it mutates anything.
+///
+/// 400 for a malformed key or more keys than the store can ever hold (no
+/// request can usefully ask for more); 500 with the reason when the store
+/// could not be read, so the web says so instead of reading "nothing known".
+pub(crate) async fn colour_lookup(State(engine): State<Engine>, Json(body): Json<ColourLookupBody>) -> Response {
+    if body.keys.len() > crate::colour::MAX_ENTRIES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("at most {} keys per lookup", crate::colour::MAX_ENTRIES) })),
+        )
+            .into_response();
+    }
+    if let Some(bad) = body.keys.iter().find(|k| !crate::colour::is_key(k)) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("not a torrent file key: {bad:?}") })))
+            .into_response();
+    }
+    match engine.colour().lookup(&body.keys) {
+        Ok(found) => Json(found).into_response(),
+        Err(reason) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": reason }))).into_response()
+        }
+    }
+}
+
 /// `GET /cache/list` - every torrent the engine manages (the session persists
 /// across restarts, so this is the whole cache), biggest first.
 pub(crate) async fn list(State(engine): State<Engine>) -> Json<Vec<CacheEntry>> {
@@ -214,6 +262,9 @@ pub(crate) async fn list(State(engine): State<Engine>) -> Json<Vec<CacheEntry>> 
     let mut entries: Vec<CacheEntry> = engine
         .all()
         .iter()
+        // A torrent in the engine only for a colour probe is not a download
+        // the user made; it is gone again when the probe ends.
+        .filter(|handle| !engine.is_probe(&Engine::info_hash_hex(handle)))
         .map(|handle| {
             let stats = handle.stats();
             let info_hash = Engine::info_hash_hex(handle);
@@ -295,6 +346,7 @@ pub(crate) async fn list(State(engine): State<Engine>) -> Json<Vec<CacheEntry>> 
                 watched_at: engine.watched_at(&info_hash),
                 meta: engine.meta(&info_hash),
                 added_at: engine.added_at_stamped(&info_hash, handle),
+                colour: playable.and_then(|idx| remembered_colour(&engine, &info_hash, idx)),
                 info_hash,
                 name,
                 downloaded,
@@ -335,6 +387,7 @@ pub(crate) async fn list(State(engine): State<Engine>) -> Json<Vec<CacheEntry>> 
             meta: engine.meta(&info_hash),
             file_count: 0,
             file_idx: None,
+            colour: None,
             added_at: engine.added_at(&info_hash).unwrap_or(0),
             info_hash,
         }

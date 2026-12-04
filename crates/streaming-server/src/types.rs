@@ -111,10 +111,27 @@ pub struct TorrentSettings {
     /// must read as enabled, same as a fresh install.
     #[serde(default = "default_streaming_mode")]
     pub streaming_mode: bool,
+    /// Colour probing: before playing, check the format (HDR, Dolby Vision,
+    /// ...) of the few streams a title's list cannot tell apart by name, by
+    /// reading the head of the file. A real privacy cost: a probe joins the
+    /// stream's swarm, which shows the viewer's IP to the peers of streams
+    /// they never chose to play. The default is [`PROBE_COLOUR_DEFAULT`]; a
+    /// settings file written before this field reads as that default.
+    #[serde(default = "default_probe_colour")]
+    pub probe_colour: bool,
 }
 
 pub fn default_streaming_mode() -> bool {
     true
+}
+
+/// THE default of colour probing (see [`TorrentSettings::probe_colour`]):
+/// off, so nothing joins a swarm the viewer did not choose until they turn it
+/// on. One named constant so the owner's call on the default is one edit.
+pub const PROBE_COLOUR_DEFAULT: bool = false;
+
+pub fn default_probe_colour() -> bool {
+    PROBE_COLOUR_DEFAULT
 }
 
 /// `POST /torrent-settings` body: every field optional so a caller updating one
@@ -125,6 +142,7 @@ pub fn default_streaming_mode() -> bool {
 pub struct TorrentSettingsPatch {
     pub listen_enabled: Option<bool>,
     pub streaming_mode: Option<bool>,
+    pub probe_colour: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
