@@ -15,6 +15,49 @@ use crate::storage::{StorageFactory, TorrentStorage};
 
 use super::opened_file::OpenedFile;
 
+/// RILLIO (vendor/README-RILLIO.md, Change 4; upstream f39a27a2252b "fix
+/// windows pread_exact (#625)"): `seek_read` may return fewer bytes than
+/// asked, and 0 at end of file. The published 8.1.1 called it once and
+/// ignored the count, so a short or empty file "read" successfully with the
+/// buffer left as it was. The initial check then SHA1-hashed the whole
+/// torrent over a 0-byte fresh file instead of skipping it, and a piece
+/// identical to the previous one verified with nothing on disk. Loop until
+/// full; 0 bytes is EOF, an error, as `read_exact_at` is on unix.
+#[cfg(target_family = "windows")]
+pub(crate) fn pread_exact_windows(
+    f: &std::fs::File,
+    mut offset: u64,
+    mut buf: &mut [u8],
+) -> anyhow::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = f.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof").into());
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+/// The storage layer's positional read on one open file, the same call
+/// `FilesystemStorage::pread_exact` makes. Exposed (hidden) so
+/// `crates/streaming-server/tests` can pin its contract: a read that cannot
+/// fill the buffer is an error on every platform.
+#[doc(hidden)]
+pub fn rillio_pread_exact(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+    #[cfg(target_family = "windows")]
+    {
+        pread_exact_windows(f, offset, buf)
+    }
+    #[cfg(target_family = "unix")]
+    {
+        use std::os::unix::fs::FileExt;
+        Ok(f.read_exact_at(buf, offset)?)
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
 
@@ -70,11 +113,9 @@ impl TorrentStorage for FilesystemStorage {
         }
         #[cfg(target_family = "windows")]
         {
-            use std::os::windows::fs::FileExt;
             let g = of.file.read();
             let f = g.as_ref().context("file is None")?;
-            f.seek_read(buf, offset)?;
-            Ok(())
+            pread_exact_windows(f, offset, buf)
         }
         #[cfg(not(any(target_family = "unix", target_family = "windows")))]
         {

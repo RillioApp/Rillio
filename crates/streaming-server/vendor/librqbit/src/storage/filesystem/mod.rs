@@ -3,4 +3,7 @@ mod mmap;
 mod opened_file;
 
 pub use fs::{FilesystemStorage, FilesystemStorageFactory};
+// RILLIO (vendor/README-RILLIO.md, Change 4): the read contract under test.
+#[doc(hidden)]
+pub use fs::rillio_pread_exact;
 pub use mmap::{MmapFilesystemStorage, MmapFilesystemStorageFactory};

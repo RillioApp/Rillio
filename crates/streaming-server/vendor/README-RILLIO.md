@@ -6,6 +6,29 @@ The published crate, copied from the crates.io package as it is, with the
 changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
 
+### Change 4: a short read is an error on Windows (upstream f39a27a2252b)
+
+`src/storage/filesystem/fs.rs`, `pread_exact` on Windows now goes through
+`pread_exact_windows`, which loops until the buffer is full and treats a
+0-byte read (end of file) as `UnexpectedEof`. This is upstream's own fix,
+"fix windows pread_exact (#625)", commit f39a27a2252b (2026-08-15, in 9.0.0),
+ported onto 8.1.1's code layout. `rillio_pread_exact` (hidden, re-exported
+from `storage::filesystem`) is the same call, exposed so the contract can be
+tested from `crates/streaming-server/tests/initial_check.rs`.
+
+Why: the published code called `seek_read` once and ignored the count. A
+short or empty file "read" successfully, with the buffer left as it was:
+- the initial check of a fresh torrent (every file 0 bytes) SHA1-hashed
+  every piece of the WHOLE torrent instead of skipping the empty files.
+  Measured 2026-12-04 (.claude/journal-read/stream-speed): 2.9 GB in 9.7 s
+  median [5.7-39.8], 4.7 GB in 12.2 s [7.6-17.7], 75-85% of a fresh
+  stream's time to first byte;
+- a missing piece whose bytes equal the previous piece's "verified" from the
+  stale buffer, and an all-zero torrent was declared complete with nothing
+  on disk (both pinned by the test above);
+- fastresume validation, which drops a bitfield only on a read ERROR, could
+  not notice a data file that had been deleted and recreated empty.
+
 ### Change 3: measurement hooks (inert in the app)
 
 `src/rillio_probe.rs` (new, `pub mod rillio_probe` in `src/lib.rs`): a
