@@ -3,6 +3,10 @@
 import React from 'react';
 import { useCore } from 'rillio/core';
 
+const { torrentNumbers } = require('rillio/common/mediaStats') as {
+    torrentNumbers: (statistics: any) => { peers: number, speed: number, completed: number },
+};
+
 const useStatistics = (player: { stream: Loadable<any> | null }, streamingServer: StreamingServer) => {
     const core = useCore();
 
@@ -30,26 +34,8 @@ const useStatistics = (player: { stream: Loadable<any> | null }, streamingServer
             null;
     }, [streamingServer.statistics]);
 
-    const peers = React.useMemo(() => {
-        return statistics?.peers ?
-            statistics.peers
-            :
-            0;
-    }, [statistics]);
-
-    const speed = React.useMemo(() => {
-        return statistics?.downloadSpeed ?
-            parseFloat((statistics.downloadSpeed / 1000 / 1000).toFixed(2))
-            :
-            0;
-    }, [statistics]);
-
-    const completed = React.useMemo(() => {
-        return statistics?.streamProgress ?
-            parseFloat((statistics.streamProgress * 100).toFixed(2))
-            :
-            0;
-    }, [statistics]);
+    // Peers, MB/s and percent in, as the stream info window shows them too.
+    const { peers, speed, completed } = React.useMemo(() => torrentNumbers(statistics), [statistics]);
 
     React.useEffect(() => {
         statistics && setProgress(() => {

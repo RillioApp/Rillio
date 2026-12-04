@@ -15,26 +15,33 @@
  */
 
 import React from 'react';
+import { useTranslation } from 'react-i18next';
 import { Info, Play, RefreshCw } from 'lucide-react';
 import { languages } from 'rillio/common';
+import { serverFetch } from 'rillio/common/serverFetch';
 import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
 import { cn } from 'rillio/components/ui/cn';
 import { Button } from 'rillio/components/ui/button';
 import { Tooltip } from 'rillio/components/ui/tooltip';
 import { ModalRoute } from 'rillio/components/ui/dialog';
 
-type Row = { label: string, value: string };
-type Track = { lang: string | null, title: string | null, detail: string, default: boolean, forced: boolean };
+type Row = { key: string, label: string, value: string, tier: string };
+type Track = {
+    language: string | null, heading: string | null, title: string | null, detail: string | null,
+    default: boolean, forced: boolean, rows: Row[],
+};
 type Info = {
     releaseName: string,
     summary: string,
-    video: Row[] | null,
-    general: Row[] | null,
+    hasVideo: boolean | null,
+    essentials: Row[] | null,
+    advanced: Row[] | null,
     audio: Track[] | null,
     subtitles: Track[] | null,
     files: { name: string, size: string | null, played: boolean }[] | null,
 };
 type State = { phase: string, answer: any };
+type Swarm = { peers: number, speed: number };
 
 const { INITIAL, infoReducer, describeInfo } = require('./streamInfoModel') as {
     INITIAL: State,
@@ -42,6 +49,32 @@ const { INITIAL, infoReducer, describeInfo } = require('./streamInfoModel') as {
     describeInfo: (stream: any, answer: any) => Info,
 };
 const { colourKey } = require('rillio/common/colourKind') as { colourKey: (stream: any) => string | null };
+const { torrentNumbers } = require('rillio/common/mediaStats') as { torrentNumbers: (statistics: any) => Swarm & { completed: number } };
+
+// How often the window asks for the torrent's peers and speed (the player's
+// stats panel polls mpv at the same rate).
+const SWARM_POLL_MS = 1000;
+
+// The torrent's peers and speed while the engine has it (during a read, and
+// after one while the window keeps it for Play); null otherwise. The route
+// never adds a torrent, so asking connects to nothing.
+const useSwarm = (serverUrl: string | null, infoHash: string, fileIdx: string, open: boolean): Swarm | null => {
+    const [swarm, setSwarm] = React.useState<Swarm | null>(null);
+    React.useEffect(() => {
+        setSwarm(null);
+        if (!open || !serverUrl || Number(fileIdx) < 0) return undefined;
+        let live = true;
+        const url = new URL(`${infoHash}/${fileIdx}/stats.json`, serverUrl);
+        const poll = () => serverFetch(url)
+            .then((resp) => (resp.ok ? resp.json() : Promise.reject(new Error(`stats responded ${resp.status}`))))
+            .then((body) => { if (live) setSwarm(body ? torrentNumbers(body) : null); })
+            .catch((error) => console.error(`stream info ${infoHash}: the torrent's stats could not be read`, error));
+        poll();
+        const id = setInterval(poll, SWARM_POLL_MS);
+        return () => { live = false; clearInterval(id); };
+    }, [serverUrl, infoHash, fileIdx, open]);
+    return swarm;
+};
 
 const LABEL = 'Stream info';
 
@@ -57,6 +90,9 @@ const PHASE_TEXT: Record<string, string> = {
     failed: 'Couldn\'t read this file.',
 };
 
+// A group: its label, a small gap, its content. The space ABOVE a group is
+// the body's one sibling rule (every block after the first), so it is the
+// same for every section and for the Show more row.
 const Section = ({ title, children }: { title: string, children: React.ReactNode }) => (
     <section className="flex flex-col gap-1.5">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-fg-subtle">{title}</h3>
@@ -64,29 +100,39 @@ const Section = ({ title, children }: { title: string, children: React.ReactNode
     </section>
 );
 
-const Rows = ({ rows }: { rows: Row[] }) => (
-    <dl className="grid grid-cols-[minmax(6rem,auto)_1fr] gap-x-4 gap-y-1 text-sm">
+// Every label/value row in the window, the video list and each track's rows
+// alike. The label column has ONE fixed width (not max-content), so the
+// values of separate lists share one left edge; an indented list (a track's
+// rows) indents inside the label cell, never the value column. A long value
+// (mpv's codec description, the info hash) wraps inside its column, and
+// every value can be selected and copied.
+const Rows = ({ rows, indent = false }: { rows: { label: string, value: string }[], indent?: boolean }) => (
+    <dl className="grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-1 text-sm">
         {rows.map((r) => (
             <React.Fragment key={r.label}>
-                <dt className="text-fg-muted">{r.label}</dt>
-                <dd className="text-fg">{r.value}</dd>
+                <dt className={cn('text-fg-muted', indent && 'pl-3')}>{r.label}</dt>
+                <dd className="select-text text-fg [overflow-wrap:anywhere]">{r.value}</dd>
             </React.Fragment>
         ))}
     </dl>
 );
 
-const Tracks = ({ tracks, empty }: { tracks: Track[], empty: string }) => (
+// `more`: each track's own detail rows (the player panel's audio rows) too.
+const Tracks = ({ tracks, empty, more }: { tracks: Track[], empty: string, more: boolean }) => (
     tracks.length === 0 ?
         <div className="text-sm text-fg-muted">{empty}</div>
         :
-        <ul className="flex flex-col divide-y divide-line text-sm">
+        <ul className="divide-y divide-line text-sm">
             {tracks.map((t, i) => (
-                <li key={i} className="flex flex-wrap items-baseline gap-x-2 py-1.5">
-                    <span className="text-fg">{t.lang ? languages.label(languages.toCode(t.lang)) || t.lang : 'Unknown language'}</span>
-                    {t.detail ? <span className="text-fg-muted">{t.detail}</span> : null}
-                    {t.title ? <span className="truncate text-fg-subtle">{t.title}</span> : null}
-                    {t.default ? <span className="rounded-full bg-white/5 px-2 text-xs text-fg-muted">Default</span> : null}
-                    {t.forced ? <span className="rounded-full bg-white/5 px-2 text-xs text-fg-muted">Forced</span> : null}
+                <li key={i} className="py-1.5 [&>*+*]:mt-1">
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                        <span className="text-fg [overflow-wrap:anywhere]">{t.language ? languages.label(languages.toCode(t.language)) || t.language : t.heading}</span>
+                        {t.detail ? <span className="text-fg-muted">{t.detail}</span> : null}
+                        {t.title ? <span className="text-fg-subtle [overflow-wrap:anywhere]">{t.title}</span> : null}
+                        {t.default ? <span className="rounded-full bg-white/5 px-2 text-xs text-fg-muted">Default</span> : null}
+                        {t.forced ? <span className="rounded-full bg-white/5 px-2 text-xs text-fg-muted">Forced</span> : null}
+                    </div>
+                    {more && t.rows.length ? <Rows rows={t.rows} indent /> : null}
                 </li>
             ))}
         </ul>
@@ -94,12 +140,19 @@ const Tracks = ({ tracks, empty }: { tracks: Track[], empty: string }) => (
 
 type OnRead = (key: string, record: any) => void;
 
-const StreamInfoModal = ({ stream, open, onClose, onRead, tauri }: { stream: any, open: boolean, onClose: () => void, onRead: OnRead, tauri: any }) => {
+const StreamInfoModal = (
+    { stream, open, onClose, onRead, tauri, serverUrl }:
+    { stream: any, open: boolean, onClose: () => void, onRead: OnRead, tauri: any, serverUrl: string | null },
+) => {
+    const { t } = useTranslation();
     const [state, dispatch] = React.useReducer(infoReducer, INITIAL);
     const [asked, setAsked] = React.useState(0);
+    // Show more: for this open of the window only.
+    const [more, setMore] = React.useState(false);
     const played = React.useRef(false);
     const key = colourKey(stream) as string;
     const [infoHash, fileIdx] = key.split('/');
+    const swarm = useSwarm(serverUrl, infoHash, fileIdx, open);
 
     // One read per open (and per "Read again"); the stage events say where it is.
     React.useEffect(() => {
@@ -145,17 +198,32 @@ const StreamInfoModal = ({ stream, open, onClose, onRead, tauri }: { stream: any
         setAsked((n) => n + 1);
     }, []);
 
+    // Play keeps the read's torrent (the player adopts it) and closes the
+    // window: the details page stays mounted under the player, so an open
+    // window would sit over the video.
     const onPlay = React.useCallback((event: React.MouseEvent) => {
         played.current = true;
         if (typeof stream.onClick === 'function') stream.onClick(event);
-    }, [stream]);
+        onClose();
+    }, [stream, onClose]);
 
     const info = React.useMemo(() => describeInfo(stream, state.answer), [stream, state.answer]);
     const busy = state.phase === 'connecting' || state.phase === 'reading';
     const playHref = stream.deepLinks ? stream.deepLinks.player : null;
 
     return (
-        <ModalRoute open={open} onClose={onClose} size="lg" title={LABEL} className="gap-4">
+        // Sized by the viewport, one scroll area (the body). Why every child is
+        // shrink-0 and the body is a block: the app's reset gives every element
+        // overflow:hidden, which lets a flex item in a capped column shrink
+        // below its content (its automatic minimum height is then 0), clipping
+        // rows; nothing here may shrink but the body, which scrolls instead.
+        <ModalRoute
+            open={open}
+            onClose={onClose}
+            size="lg"
+            title={LABEL}
+            className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 [&>*]:shrink-0"
+        >
             <div className="flex flex-col gap-1">
                 <div className="break-all text-sm text-fg-muted">{info.releaseName}</div>
                 {info.summary ? <div className="text-lg font-semibold text-fg">{info.summary}</div> : null}
@@ -168,22 +236,47 @@ const StreamInfoModal = ({ stream, open, onClose, onRead, tauri }: { stream: any
                     :
                     null
             }
-            <div className="-mx-2 flex max-h-[60vh] flex-col gap-5 overflow-y-auto px-2 [scrollbar-width:thin]">
-                {info.video !== null ?
+            {/* Spacing by sibling margin: the reset's `margin: 0` outranks space-y's zero-specificity selector. */}
+            <div className="-mx-2 min-h-0 !shrink overflow-y-auto px-2 [&>*+*]:mt-5">
+                {swarm !== null ?
+                    // How well it is shared, live while the torrent is in (the player's summary).
+                    <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
+                        <span><span className="text-fg-muted">{t('PLAYER_PEERS')}</span> <span className="tabular-nums text-fg">{swarm.peers}</span></span>
+                        <span><span className="text-fg-muted">{t('PLAYER_SPEED')}</span> <span className="tabular-nums text-fg">{`${swarm.speed} ${t('MB_S')}`}</span></span>
+                    </div>
+                    : null}
+                {info.essentials !== null ?
                     <Section title="Video">
-                        {info.video.length ? <Rows rows={info.video} /> : <div className="text-sm text-fg-muted">No video in this file.</div>}
-                        {info.general && info.general.length ? <Rows rows={info.general} /> : null}
+                        {info.hasVideo ? null : <div className="text-sm text-fg-muted">No video in this file.</div>}
+                        {/* One list, so every value lines up in one column. */}
+                        <Rows
+                            rows={more ?
+                                [...info.essentials, ...(info.advanced || []), { label: t('PLAYER_INFO_HASH'), value: infoHash }]
+                                :
+                                info.essentials}
+                        />
                     </Section>
                     : null}
                 {info.audio !== null ?
                     <Section title={`Audio tracks (${info.audio.length})`}>
-                        <Tracks tracks={info.audio} empty="No audio tracks." />
+                        <Tracks tracks={info.audio} empty="No audio tracks." more={more} />
                     </Section>
                     : null}
                 {info.subtitles !== null ?
                     <Section title={`Subtitle tracks (${info.subtitles.length})`}>
-                        <Tracks tracks={info.subtitles} empty="No subtitles in the file." />
+                        <Tracks tracks={info.subtitles} empty="No subtitles in the file." more={more} />
                     </Section>
+                    : null}
+                {info.essentials !== null ?
+                    // The player panel's toggle, as a button (keyboard reach).
+                    <button
+                        type="button"
+                        aria-expanded={more}
+                        onClick={() => setMore((v) => !v)}
+                        className="block rounded-full font-semibold text-primary opacity-90 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-primary"
+                    >
+                        {more ? t('SHOW_LESS') : t('SHOW_MORE')}
+                    </button>
                     : null}
                 {info.files !== null ?
                     <Section title={`Files (${info.files.length})`}>
@@ -221,8 +314,8 @@ const StreamInfoModal = ({ stream, open, onClose, onRead, tauri }: { stream: any
 // whether the window is open (the picker holds its tiles still meanwhile, so
 // the tile hosting this window is never swapped out from under it).
 export const StreamInfoButton = (
-    { stream, className, onRead, onOpenChange }:
-    { stream: any, className?: string, onRead?: OnRead, onOpenChange?: (open: boolean) => void },
+    { stream, className, onRead, onOpenChange, serverUrl = null }:
+    { stream: any, className?: string, onRead?: OnRead, onOpenChange?: (open: boolean) => void, serverUrl?: string | null },
 ) => {
     const tauri = useTauriApi();
     const [open, setOpen] = React.useState(false);
@@ -256,7 +349,7 @@ export const StreamInfoButton = (
             {open ?
                 // Stops clicks inside the portal bubbling (through React) to the row's play.
                 <span onClick={(event) => event.stopPropagation()}>
-                    <StreamInfoModal stream={stream} open={open} onClose={onClose} onRead={heard} tauri={tauri} />
+                    <StreamInfoModal stream={stream} open={open} onClose={onClose} onRead={heard} tauri={tauri} serverUrl={serverUrl} />
                 </span>
                 : null}
         </React.Fragment>

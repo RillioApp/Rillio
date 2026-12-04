@@ -159,6 +159,18 @@ const colourLabel = (answer) => {
 };
 
 /**
+ * The colour as a line of its own says it (the stream info window, the
+ * player's stats): 'SDR', 'HDR10', 'Dolby Vision, profile 8', ... Null when
+ * the answer knows no kind.
+ */
+const colourName = (answer) => {
+    if (!answer || !answer.kind) return null;
+    if (answer.kind === 'sdr') return 'SDR';
+    if (answer.kind === 'dv' && Number.isInteger(answer.dvProfile)) return `Dolby Vision, profile ${answer.dvProfile}`;
+    return colourLabel(answer);
+};
+
+/**
  * The colour store's key for a torrent file: `<infohash>/<fileIdx>`, with
  * -1 for a stream that names no file (the player opens it as `/<ih>/-1`, the
  * engine's main-file pick, and the store records that alias too). Null for a
@@ -175,4 +187,4 @@ const colourKey = (stream) => {
     return `${stream.infoHash.toLowerCase()}/${file}`;
 };
 
-module.exports = { KINDS, nameEvidence, streamText, resolveColour, colourLabel, colourKey };
+module.exports = { KINDS, nameEvidence, streamText, resolveColour, colourLabel, colourName, colourKey };

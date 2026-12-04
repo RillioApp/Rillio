@@ -18,6 +18,21 @@ const FACTS = {
         { codec: 'aac', channels: 2 },
     ],
     subtitles: [{ lang: 'eng', codec: 'subrip', forced: true }, { codec: 'hdmv_pgs_subtitle', title: 'SDH' }],
+    // mpv's report as the shell's read keeps it (the player panel's properties).
+    stats: {
+        'video-codec': 'HEVC (High Efficiency Video Coding)',
+        'container-fps': 23.976,
+        'file-format': 'matroska,webm',
+        width: 3840,
+        height: 1600,
+        'video-params': { gamma: 'pq', primaries: 'bt.2020', pixelformat: 'yuv420p10', w: 3840, h: 1600, 'max-cll': 1000, 'max-luma': 1000.603271484375 },
+        'track-list': [
+            { id: 1, type: 'video', codec: 'hevc', 'demux-bitrate': 20_000_000, selected: true },
+            { id: 1, type: 'audio', codec: 'eac3', 'demux-channels': '5.1', 'demux-samplerate': 48000, 'demux-bitrate': 768000 },
+            { id: 2, type: 'audio', codec: 'aac', 'demux-channels': 'stereo', 'demux-samplerate': 44100 },
+            { id: 1, type: 'sub', codec: 'subrip' },
+        ],
+    },
 };
 const probed = (record, files) => ({ outcome: 'probed', record, files: files || [] });
 
@@ -70,18 +85,24 @@ describe('what the window shows', () => {
         const answer = probed({ kind: 'dv', dvProfile: 8, source: 'probed', facts: FACTS });
         const info = describeInfo(s, answer);
         expect(info.summary).toBe('4K Dolby Vision, profile 8');
-        expect(info.video).toEqual([
-            { label: 'Resolution', value: '3840 x 1600 (4K)' },
-            { label: 'Codec', value: 'HEVC' },
-            { label: 'Bit depth', value: '10-bit' },
-            { label: 'Frame rate', value: '23.976 fps' },
-            { label: 'Colour', value: 'Dolby Vision, profile 8' },
+        // The player panel's rows (one row model), essentials first.
+        expect(info.essentials.map((r) => [r.label, r.value])).toEqual([
+            ['Codec', 'HEVC (HIGH EFFICIENCY VIDEO CODING)'],
+            ['Resolution', '3840 × 1600 (4K UHD)'],
+            ['Dynamic range', 'Dolby Vision, profile 8'],
+            ['Duration', '1 h 52 min'],
         ]);
-        expect(info.general).toEqual([
-            { label: 'Duration', value: '1 h 52 min' },
-            { label: 'Bitrate', value: '24.3 Mb/s' },
-            { label: 'Container', value: 'MKV' },
+        expect(info.advanced.map((r) => [r.label, r.value])).toEqual([
+            ['Frame rate', '23.976 fps'],
+            ['Bit depth', '10-bit'],
+            ['Color primaries', 'BT.2020'],
+            ['HDR mastering', 'MaxCLL 1000 · MaxLuma 1001 nits'],
+            ['Pixel format', 'yuv420p10'],
+            ['Bitrate', '20.00 Mbps'],
+            ['Container', 'MATROSKA,WEBM'],
         ]);
+        // Nothing about playing: no Decoding, no Downloaded.
+        expect([...info.essentials, ...info.advanced].some((r) => r.tier === 'playback')).toBe(false);
         // The picker reads the same record the same way: the tile moves too.
         expect(parseStream(s, answer.record).resolution).toBe(2160);
         expect(parseStream(s, answer.record).hdr).toBe(true);
@@ -89,48 +110,58 @@ describe('what the window shows', () => {
 
     it('tracks as the file lists them; an unknown language stays unknown', () => {
         const info = describeInfo(stream('x'), probed({ kind: 'sdr', source: 'probed', facts: FACTS }));
-        expect(info.audio).toEqual([
-            { lang: 'eng', title: 'Atmos', detail: 'E-AC-3 5.1', default: true, forced: false },
-            { lang: null, title: null, detail: 'AAC Stereo', default: false, forced: false },
+        const brief = (t) => ({ language: t.language, heading: t.heading, title: t.title, detail: t.detail, default: t.default, forced: t.forced });
+        expect(info.audio.map(brief)).toEqual([
+            { language: 'eng', heading: null, title: 'Atmos', detail: 'E-AC-3 5.1', default: true, forced: false },
+            // No language tag, no title: named by its format, not "Unknown language".
+            { language: null, heading: 'AAC Stereo', title: null, detail: null, default: false, forced: false },
         ]);
-        expect(info.subtitles).toEqual([
-            { lang: 'eng', title: null, detail: 'SRT', default: false, forced: true },
-            { lang: null, title: 'SDH', detail: 'PGS', default: false, forced: false },
+        // Each audio track's detail is the player panel's audio rows.
+        expect(info.audio.map((t) => t.rows.map((r) => r.value))).toEqual([
+            ['EAC3', '5.1', '48.0 kHz', '768 kbps'],
+            ['AAC', 'stereo', '44.1 kHz'],
+        ]);
+        expect(info.subtitles.map(brief)).toEqual([
+            { language: 'eng', heading: null, title: null, detail: 'SRT', default: false, forced: true },
+            // No language tag: named by its title, the format beside it.
+            { language: null, heading: 'SDH', title: null, detail: 'PGS', default: false, forced: false },
         ]);
     });
 
     it('the files, with the played one marked', () => {
         const files = [{ name: 'Movie.mkv', length: 2 * 1073741824, played: true }, { name: 'sample.mkv', length: 50 * 1048576, played: false }];
         expect(describeInfo(stream('x'), probed({ kind: 'sdr', source: 'probed', facts: FACTS }, files)).files).toEqual([
-            { name: 'Movie.mkv', size: '2.0 GB', played: true },
-            { name: 'sample.mkv', size: '50 MB', played: false },
+            { name: 'Movie.mkv', size: '2.00 GB', played: true },
+            { name: 'sample.mkv', size: '50.0 MB', played: false },
         ]);
     });
 
     it('nothing read yet: the name only, no sections', () => {
         const info = describeInfo(stream('Movie.2160p.HDR10.mkv'), null);
         expect(info.summary).toBe('4K HDR10');
-        expect([info.video, info.general, info.audio, info.subtitles, info.files]).toEqual([null, null, null, null, null]);
+        expect([info.essentials, info.advanced, info.audio, info.subtitles, info.files]).toEqual([null, null, null, null, null]);
     });
 
     it('partial and old-shape records: what is missing is left out, never invented', () => {
         // A record from before facts existed.
         const old = describeInfo(stream('Movie.1080p'), { outcome: 'known', record: { kind: 'hdr10', source: 'measured' } });
         expect(old.summary).toBe('1080p HDR10');
-        expect(old.video).toBeNull();
-        // No audio tracks, an untimed file, no container.
-        const bare = describeInfo(stream('x'), probed({ kind: 'sdr', source: 'probed', facts: { video: { width: 1280, height: 720 } } }));
-        expect(bare.video).toEqual([{ label: 'Resolution', value: '1280 x 720 (720p)' }, { label: 'Colour', value: 'SDR' }]);
-        expect(bare.general).toEqual([]);
-        expect(bare.audio).toEqual([]);
-        expect(bare.subtitles).toEqual([]);
-        // A file with no video: an empty video section, tracks still listed.
+        expect(old.essentials).toBeNull();
+        // Facts from before mpv's report was kept: the colour still reads.
+        const noStats = describeInfo(stream('x'), probed({ kind: 'sdr', source: 'probed', facts: { video: { width: 1280, height: 720 } } }));
+        expect(noStats.essentials.map((r) => [r.label, r.value])).toEqual([['Dynamic range', 'SDR']]);
+        expect(noStats.advanced).toEqual([]);
+        expect(noStats.audio).toEqual([]);
+        expect(noStats.subtitles).toEqual([]);
+        // A file with no video: no video rows, tracks still listed.
         const audioOnly = describeInfo(stream('x'), probed({ kind: 'sdr', source: 'probed', facts: { audio: [{ codec: 'flac', channels: 2 }] } }));
-        expect(audioOnly.video).toEqual([]);
+        expect(audioOnly.hasVideo).toBe(false);
+        expect(audioOnly.essentials).toEqual([]);
         expect(audioOnly.audio).toHaveLength(1);
+        expect(audioOnly.audio[0].rows).toEqual([]);
         // Garbage in a field is dropped, not shown.
-        const odd = describeInfo(stream('x'), probed({ kind: 'sdr', source: 'probed', facts: { duration: 'long', bitrate: -1, audio: 'none' } }));
-        expect(odd.general).toEqual([]);
+        const odd = describeInfo(stream('x'), probed({ kind: 'sdr', source: 'probed', facts: { duration: 'long', bitrate: -1, audio: 'none', stats: 'x' } }));
+        expect(odd.essentials).toEqual([]);
         expect(odd.audio).toEqual([]);
     });
 });

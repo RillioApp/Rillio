@@ -40,13 +40,14 @@ const { heldColours } = require('./colourProbing') as {
 };
 
 // What a tile's info window reports back to the picker: what it read, and
-// whether it is open (tiles hold still while it is).
-type InfoHooks = { onRead: (key: string, record: ColourRecord) => void, onOpenChange: (open: boolean) => void };
+// whether it is open (tiles hold still while it is); and the streaming
+// server it asks for the torrent's peers.
+type InfoHooks = { onRead: (key: string, record: ColourRecord) => void, onOpenChange: (open: boolean) => void, serverUrl: string | null };
 const InfoHooksContext = React.createContext<InfoHooks | undefined>(undefined);
 
 const RowStreamInfo = ({ stream, className }: { stream: any, className?: string }) => {
     const hooks = React.useContext(InfoHooksContext);
-    return <StreamInfoButton stream={stream} className={className} onRead={hooks?.onRead} onOpenChange={hooks?.onOpenChange} />;
+    return <StreamInfoButton stream={stream} className={className} onRead={hooks?.onRead} onOpenChange={hooks?.onOpenChange} serverUrl={hooks?.serverUrl ?? null} />;
 };
 
 // The row actions' reveal: on hover, and on keyboard focus inside the row.
@@ -442,7 +443,7 @@ const CuratedStreams = ({ streams, leading }: { streams: any[]; leading?: React.
         const key = colourKey(stream);
         return key === null ? undefined : shown[key];
     }, [shown]);
-    const infoHooks = React.useMemo<InfoHooks>(() => ({ onRead: remember, onOpenChange: setInfoOpen }), [remember]);
+    const infoHooks = React.useMemo<InfoHooks>(() => ({ onRead: remember, onOpenChange: setInfoOpen, serverUrl: serverUrl || null }), [remember, serverUrl]);
 
     const curated = React.useMemo(() => curateStreams(streams, lang, colourOf), [streams, lang, colourOf]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, lang), [curated, preset, screen, lang]);
