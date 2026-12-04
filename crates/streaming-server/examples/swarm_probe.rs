@@ -268,32 +268,14 @@ async fn probe_one(
         files.iter().enumerate().max_by_key(|(_, f)| f.length).map(|(i, _)| i)
     };
     let add = async {
-        if honor_tr && !spec.trackers.is_empty() {
-            // What /create does with peerSearch tracker sources: the trackers ride in the magnet.
-            let mut magnet = format!("magnet:?xt=urn:btih:{ih}");
-            for t in &spec.trackers {
-                magnet.push_str("&tr=");
-                magnet.extend(form_urlencoded::byte_serialize(t.as_bytes()));
-            }
-            let pick_files;
-            let decide = |files: &[rillio_streaming_server::types::File]| -> anyhow::Result<Vec<usize>> {
-                Ok(vec![largest(files).context("no files")?])
-            };
-            let pick = match spec.idx {
-                Some(i) => {
-                    pick_files = vec![i];
-                    rillio_streaming_server::engine::Pick::Files(pick_files)
-                }
-                None => rillio_streaming_server::engine::Pick::Decide(&decide),
-            };
-            engine.add_magnet(&magnet, pick).await?;
-        }
-        // The stream route's own call (a bare infohash + the defaults).
+        // The stream route's own call: the torrent's trackers (its `tr=`
+        // params) when honour_tr is on, the defaults on top either way.
+        let own: &[String] = if honor_tr { &spec.trackers } else { &[] };
         let file_ref = match spec.idx {
             Some(i) => FileRef::Index(i),
             None => FileRef::Resolve(&largest),
         };
-        engine.get_or_create_for_file(&ih, file_ref).await
+        engine.get_or_create_for_file(&ih, file_ref, own).await
     };
     let added = tokio::time::timeout(deadline, add).await;
     let (handle, idx) = match added {
