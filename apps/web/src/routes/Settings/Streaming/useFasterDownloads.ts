@@ -3,22 +3,56 @@ import { useTranslation } from 'react-i18next';
 import { useToast } from 'rillio/common';
 import { serverFetch } from 'rillio/common/serverFetch';
 
-// Rillio-specific "faster downloads" toggle: it drives the streaming server's
-// inbound listen port + UPnP via GET/POST /torrent-settings. That endpoint only
-// exists on our embedded Rust server, so a failed fetch (external server, or a
-// browser with no server) simply hides the control. The engine reads the
-// preference at startup, so a change takes effect on the next app launch.
+// The "accept incoming connections" toggle and what it is doing right now,
+// from GET/POST /torrent-settings. That endpoint only exists on our embedded
+// Rust server, so a failed fetch (external server, or a browser with no
+// server) hides the control. A change applies at once: the server opens or
+// closes the port and answers with the new state.
+
+export type IncomingState = 'open' | 'waiting' | 'off' | 'proxy' | 'failed';
+export type UpnpState = 'off' | 'searching' | 'mapped' | 'no-router' | 'refused';
+
+export type Incoming = {
+    state: IncomingState,
+    port: number | null,
+    upnp: UpnpState,
+    upnpDetail: string | null,
+    peersConnected: number,
+    error: string | null,
+};
+
+type TorrentSettingsView = {
+    listenEnabled: boolean,
+    incoming: Incoming,
+};
+
+// The server re-checks "is anything downloading" this often (INCOMING_RECHECK
+// in crates/streaming-server/src/engine.rs), so the status cannot change
+// faster than this on its own; a toggle answers with the new state at once.
+const STATUS_REFRESH_MS = 5000;
 
 const normalizeBase = (url?: string | null): string | null =>
     typeof url === 'string' && url.length > 0 ? url.replace(/\/+$/, '') : null;
+
+const isView = (body: unknown): body is TorrentSettingsView =>
+    typeof body === 'object' && body !== null &&
+    typeof (body as TorrentSettingsView).listenEnabled === 'boolean' &&
+    typeof (body as TorrentSettingsView).incoming === 'object' && (body as TorrentSettingsView).incoming !== null;
 
 const useFasterDownloads = (streamingServerUrl?: string | null) => {
     const { t } = useTranslation();
     const toast = useToast();
     const [available, setAvailable] = useState(false);
-    const [enabled, setEnabled] = useState(false);
+    const [enabled, setEnabled] = useState(true);
+    const [incoming, setIncoming] = useState<Incoming | null>(null);
 
     const base = normalizeBase(streamingServerUrl);
+
+    const apply = useCallback((body: unknown) => {
+        if (!isView(body)) throw new Error('unexpected /torrent-settings answer');
+        setEnabled(body.listenEnabled);
+        setIncoming(body.incoming);
+    }, []);
 
     useEffect(() => {
         let cancelled = false;
@@ -26,20 +60,25 @@ const useFasterDownloads = (streamingServerUrl?: string | null) => {
             setAvailable(false);
             return;
         }
-        serverFetch(`${base}/torrent-settings`)
+        const load = () => serverFetch(`${base}/torrent-settings`)
             .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
             .then((body) => {
                 if (cancelled) return;
-                setEnabled(!!body.listenEnabled);
+                apply(body);
                 setAvailable(true);
             })
-            .catch(() => {
-                if (!cancelled) setAvailable(false);
+            .catch((error) => {
+                if (cancelled) return;
+                console.error('torrent-settings: failed to load', error);
+                setAvailable(false);
             });
+        load();
+        const timer = setInterval(load, STATUS_REFRESH_MS);
         return () => {
             cancelled = true;
+            clearInterval(timer);
         };
-    }, [base]);
+    }, [base, apply]);
 
     const toggle = useCallback(() => {
         if (!base) return;
@@ -50,26 +89,20 @@ const useFasterDownloads = (streamingServerUrl?: string | null) => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ listenEnabled: next }),
         })
-            .then((res) => {
-                if (!res.ok) throw new Error(String(res.status));
-                toast.show({
-                    type: 'success',
-                    title: next ? t('SETTINGS_FASTER_DOWNLOADS_ON') : t('SETTINGS_FASTER_DOWNLOADS_OFF'),
-                    message: t('SETTINGS_FASTER_DOWNLOADS_RESTART'),
-                    timeout: 6000,
-                });
-            })
-            .catch(() => {
+            .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
+            .then(apply)
+            .catch((error) => {
+                console.error('torrent-settings: failed to save', error);
                 setEnabled(!next);
                 toast.show({
                     type: 'error',
-                    title: t('SETTINGS_FASTER_DOWNLOADS_FAILED'),
+                    title: t('SETTINGS_INCOMING_SAVE_FAILED'),
                     timeout: 3000,
                 });
             });
-    }, [base, enabled, t]);
+    }, [base, enabled, apply, t]);
 
-    return { available, enabled, toggle };
+    return { available, enabled, incoming, toggle };
 };
 
 export default useFasterDownloads;

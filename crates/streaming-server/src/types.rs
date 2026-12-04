@@ -96,21 +96,63 @@ impl Success {
     }
 }
 
-/// Body of `GET`/`POST /torrent-settings` - Rillio-specific (not part of the
-/// Stremio `/settings` schema, so it stays out of that oracle-diffed response).
-/// `listenEnabled` opts the torrent engine into an inbound listen port + UPnP
-/// ("faster downloads", at the cost of being a discoverable seeder). The engine
-/// reads it only at startup, so a change takes effect on the next launch.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// The persisted torrent preferences (`torrent-settings.json` in the cache
+/// root; see `engine::read_torrent_settings` for the file format and how a
+/// file from an older version is read). Rillio-specific, not part of the
+/// Stremio `/settings` schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TorrentSettings {
-    pub listen_enabled: bool,
+    /// The user's answer to "accept incoming connections": `None` until they
+    /// choose, which means yes (owner decision 2026-12-04).
+    pub listen_choice: Option<bool>,
     /// Streaming mode: watched, un-kept streams are cleaned up from the cache
-    /// automatically (the ephemeral sweeper in engine.rs). Defaults ON, which is
-    /// why the serde default exists - a settings file written before this field
-    /// must read as enabled, same as a fresh install.
-    #[serde(default = "default_streaming_mode")]
+    /// automatically (the ephemeral sweeper in engine.rs). Defaults ON.
     pub streaming_mode: bool,
+}
+
+impl TorrentSettings {
+    /// Whether the user wants incoming connections (whether they are open
+    /// right now is `engine::incoming_wanted`).
+    pub fn listen_on(&self) -> bool {
+        self.listen_choice.unwrap_or(true)
+    }
+}
+
+impl Default for TorrentSettings {
+    fn default() -> Self {
+        Self { listen_choice: None, streaming_mode: default_streaming_mode() }
+    }
+}
+
+/// `GET /torrent-settings`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentSettingsView {
+    /// The user's choice, the default (on) when they never chose.
+    pub listen_enabled: bool,
+    /// False while the choice is the default.
+    pub listen_chosen: bool,
+    pub streaming_mode: bool,
+    /// What incoming connections are doing right now.
+    pub incoming: IncomingView,
+}
+
+/// The truth about incoming connections, for the settings page.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingView {
+    /// `open` (listening now), `waiting` (on, nothing is downloading), `off`
+    /// (the user turned it off), `proxy` (a SOCKS proxy keeps it off), or
+    /// `failed` (no port could be opened; `error` says why).
+    pub state: &'static str,
+    pub port: Option<u16>,
+    /// `off`, `searching`, `mapped`, `no-router` or `refused`.
+    pub upnp: &'static str,
+    /// The router's name for `mapped`, its answer for `refused`.
+    pub upnp_detail: Option<String>,
+    /// Peers that connected to us since the app started.
+    pub peers_connected: u64,
+    pub error: Option<String>,
 }
 
 pub fn default_streaming_mode() -> bool {
@@ -119,7 +161,8 @@ pub fn default_streaming_mode() -> bool {
 
 /// `POST /torrent-settings` body: every field optional so a caller updating one
 /// toggle cannot silently reset the other to its default (the web's
-/// faster-downloads toggle posts `{listenEnabled}` alone).
+/// incoming-connections toggle posts `{listenEnabled}` alone). A
+/// `listenEnabled` here is the user's explicit choice and applies at once.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TorrentSettingsPatch {

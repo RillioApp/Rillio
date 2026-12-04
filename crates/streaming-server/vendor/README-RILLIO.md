@@ -6,6 +6,66 @@ The published crate, copied from the crates.io package as it is, with the
 changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
 
+### Change 7: incoming connections open and close on a live session
+
+`src/rillio_incoming.rs` (new), `src/session.rs`, `src/torrent_state/mod.rs`,
+`src/lib.rs`. Ours, not an upstream port.
+
+8.1.1 decided incoming connections once, at `Session` construction: a
+`listen_port_range` meant a listener (and, with
+`enable_upnp_port_forwarding`, a UPnP forwarder) for the session's whole
+life, none meant never. The owner's rule (2026-12-04) is "reachable only
+while a torrent is downloading", which needs both directions on a running
+session.
+
+`Session::set_incoming(Some(IncomingConfig) | None)` moves the session
+between two states:
+
+- closed: no listener, no UPnP, the announced port is none (trackers get
+  port 0, DHT gets no announce);
+- open: a listener on the first free port of `IncomingConfig::ports` at
+  `IncomingConfig::bind`, a task accepting on it, optionally a UPnP task,
+  and that port announced.
+
+Asking for the state it is in changes nothing. Opening binds first and
+fails with the reason (the state stays closed) if no port of the range is
+free. Closing cancels the run's token: the accept task ends and drops the
+listener (the port closes at once), the UPnP task deletes its mapping.
+Connections already accepted stay up; they end the usual way.
+
+Re-announce: the session publishes the announced port on a watch channel
+(`IncomingState`), each torrent subscribes BEFORE its peer stream is built
+(add and unpause), and the peer adder (`spawn_peer_adder`) selects on it. A
+change replaces the torrent's peer stream (`make_peer_rx_managed_torrent`):
+the new stream announces the new port to every tracker and starts a DHT
+search that announces it; dropping the old one stops its announces. So the
+swarm hears a new port, or its absence, at once rather than at the next
+tracker interval (often 30 minutes).
+
+UPnP (`upnp_task`): librqbit-upnp 1.0.0's forwarder only logs and never
+ends, so this keeps its discovery and its numbers (a 60 s lease renewed at
+half of it, a 10 s search) and adds a status a UI can show:
+`Searching`, `Mapped { gateway }`, `NoRouter`, `Refused { reason }` (the
+router's SOAP error), `Off`. Each change is logged once; none is an error
+to the user. With no router mapped it searches again every 60 s. Statuses
+carry the run's generation, so a late answer from a closed run cannot
+describe the current one. Known edge: a closing run's DeletePortMapping
+(bounded at 3 s) can land after a new run on the same port has mapped it;
+the new run's next renewal (at most 30 s later) maps it again.
+
+`Session::incoming_status()` (port, UPnP status, incoming connections
+handed to a torrent since start) and `subscribe_incoming_port()` are what
+the engine and its tests read. A port range in `SessionOptions` still works
+as before (the constructor calls `set_incoming` with it), so an embedder
+that never calls `set_incoming` sees 8.1.1's behaviour.
+
+Who decides: the engine (`incoming_wanted` and `Engine::apply_incoming` in
+`src/engine.rs`). Tests: `tests/incoming.rs` (two engines on loopback: the
+port opens for a download, data crosses a connection the engine accepted,
+the port closes when idle; a user's "off" and a proxy keep it closed; a
+local UDP tracker hears the real port, then port 0 when closed, then the
+new port when reopened, each at once).
+
 ### Change 6: a dial in flight does not hold a live-peer slot
 
 `src/torrent_state/live/mod.rs`. Ours, not an upstream port.
@@ -33,7 +93,9 @@ Now there are two stages, each with its own bound:
 
 Both permits live on the `PeerHandler` and are released when it drops.
 connect() itself still runs off the async workers, bounded by Change 2's
-dial slots. Incoming peers take neither (unchanged).
+dial slots. An incoming peer takes a live permit when it is handed over
+(`try_acquire`, dropped when none is free; unchanged) and never a dial
+permit.
 
 Measured (3 reps each, interleaved, 3 MiB/s cap, tail read on), from
 the torrent going live: on ubuntu-26.04 (about 600 peers seen) the live

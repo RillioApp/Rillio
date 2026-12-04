@@ -6,7 +6,28 @@ import { Button } from 'rillio/components/ui/button';
 import { Section, Option, SettingsSelect, SettingsSwitch } from '../components';
 import URLsManager from './URLsManager';
 import useStreamingOptions from './useStreamingOptions';
-import useFasterDownloads from './useFasterDownloads';
+import useFasterDownloads, { Incoming } from './useFasterDownloads';
+
+// One plain sentence for what incoming connections are doing right now.
+const incomingStatusText = (t: (key: string, options?: Record<string, unknown>) => string, incoming: Incoming): string => {
+    switch (incoming.state) {
+        case 'open': {
+            const open = t('SETTINGS_INCOMING_OPEN', { port: incoming.port, peers: incoming.peersConnected });
+            switch (incoming.upnp) {
+                case 'mapped': return `${open} ${t('SETTINGS_INCOMING_UPNP_MAPPED')}`;
+                case 'searching': return `${open} ${t('SETTINGS_INCOMING_UPNP_SEARCHING')}`;
+                case 'no-router': return `${open} ${t('SETTINGS_INCOMING_UPNP_NO_ROUTER')}`;
+                case 'refused': return `${open} ${t('SETTINGS_INCOMING_UPNP_REFUSED')}`;
+                default: return open;
+            }
+        }
+        case 'waiting': return t('SETTINGS_INCOMING_WAITING');
+        case 'off': return t('SETTINGS_INCOMING_OFF');
+        case 'proxy': return t('SETTINGS_INCOMING_PROXY');
+        case 'failed': return t('SETTINGS_INCOMING_FAILED', { error: incoming.error ?? '' });
+        default: return '';
+    }
+};
 
 type Props = {
     profile: Profile,
@@ -86,13 +107,22 @@ const Streaming = forwardRef<HTMLDivElement, Props>(({ profile, streamingServer 
             }
             {
                 fasterDownloads.available &&
-                    <Option label={'SETTINGS_FASTER_DOWNLOADS'}>
-                        <SettingsSwitch
-                            className="ml-auto"
-                            checked={fasterDownloads.enabled}
-                            onClick={fasterDownloads.toggle}
-                        />
-                    </Option>
+                    <>
+                        <Option className="mb-2" label={'SETTINGS_INCOMING'}>
+                            <SettingsSwitch
+                                className="ml-auto"
+                                checked={fasterDownloads.enabled}
+                                onClick={fasterDownloads.toggle}
+                            />
+                        </Option>
+                        <div className="mb-8 text-sm leading-5 text-fg-muted">
+                            <div>{t('SETTINGS_INCOMING_EXPLAIN')}</div>
+                            {
+                                fasterDownloads.incoming !== null &&
+                                    <div className="text-fg">{incomingStatusText(t, fasterDownloads.incoming)}</div>
+                            }
+                        </div>
+                    </>
             }
             {
                 transcodingProfileSelect !== null &&

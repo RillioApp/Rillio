@@ -78,6 +78,9 @@ pub mod watch;
 #[doc(hidden)]
 pub use stream_connect::test_hooks as rillio_test_hooks;
 pub mod rillio_probe;
+// RILLIO (vendor/README-RILLIO.md, Change 7): incoming connections on a live session.
+mod rillio_incoming;
+pub use rillio_incoming::{IncomingConfig, IncomingStatus, UpnpStatus};
 
 pub use api::Api;
 pub use api_error::ApiError;

@@ -1,11 +1,17 @@
 //! Torrent engine - a thin wrapper over one librqbit [`Session`] shared across
-//! the whole server. Quiet by default: DHT + injected trackers for peer
-//! discovery and batched disk writes, but NO inbound listen port and NO UPnP -
-//! we connect outbound to peers without advertising a reachable port, so we are
-//! not a discoverable seeder. `RILLIO_TORRENT_LISTEN=1` opts into the louder,
-//! marginally-faster-on-rare-titles inbound behavior. A bring-your-own SOCKS5
-//! proxy (RILLIO_SOCKS_PROXY) hides the client IP from peers and keeps the
-//! inbound port off (no real-IP leak past the proxy). See [`Engine::new`].
+//! the whole server: DHT + injected trackers for peer discovery and batched
+//! disk writes.
+//!
+//! Incoming connections (owner decision 2026-12-04): accepted by default,
+//! but only while a torrent is downloading. A listener (and a UPnP request
+//! to the router) exists from the moment a stream starts until shortly after
+//! nothing is downloading, so an idle Rillio has no open port. While it is
+//! open, the address and port are listed in tracker, DHT and peer-exchange
+//! answers for the torrents being downloaded, so more peers can find and
+//! reach this machine. A user who turns it off stays off; a bring-your-own
+//! SOCKS5 proxy (RILLIO_SOCKS_PROXY) keeps it off (a listener would publish
+//! the real address past the proxy). See [`incoming_wanted`] and
+//! [`Engine::apply_incoming`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -66,39 +72,248 @@ const DEFAULT_TRACKERS: &[&str] = &[
 ];
 
 /// Filename of the persisted torrent preferences, under the cache root. Written
-/// by `POST /torrent-settings` (the desktop "faster downloads" toggle), read
-/// once at [`Engine::new`].
+/// by `POST /torrent-settings` (the settings page toggles).
 const TORRENT_PREFS_FILE: &str = "torrent-settings.json";
 
-/// Read the persisted torrent preferences from the cache root. Absent /
-/// unreadable / malformed ⇒ defaults (listen off, streaming mode on).
+/// The version this build writes. Files without a `version` key were written
+/// by 0.1.x up to this change; see [`parse_torrent_settings`].
+const TORRENT_PREFS_VERSION: u64 = 2;
+
+/// Read the persisted torrent preferences from the cache root. Absent ⇒
+/// defaults. Unreadable or malformed ⇒ defaults too, logged loudly: the file
+/// only holds preferences, and refusing to start the engine over it would cost
+/// the user every stream.
 pub fn read_torrent_settings(cache_dir: &Path) -> types::TorrentSettings {
-    std::fs::read(cache_dir.join(TORRENT_PREFS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<types::TorrentSettings>(&bytes).ok())
-        .unwrap_or(types::TorrentSettings {
-            listen_enabled: false,
-            streaming_mode: types::default_streaming_mode(),
-        })
+    let path = cache_dir.join(TORRENT_PREFS_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) => parse_torrent_settings(&value),
+            Err(e) => {
+                tracing::error!(path = %path.display(), "torrent settings are not JSON, using defaults: {e:#}");
+                types::TorrentSettings::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => types::TorrentSettings::default(),
+        Err(e) => {
+            tracing::error!(path = %path.display(), "torrent settings unreadable, using defaults: {e:#}");
+            types::TorrentSettings::default()
+        }
+    }
 }
 
-/// Persist the torrent preferences.
+/// The file format, and how "never chose" is told apart from "chose off".
+///
+/// Version 2 (this build): `{"version":2, "listenChoice":bool (present only
+/// once the user chose), "listenEnabled":bool, "streamingMode":bool}`.
+/// `listenEnabled` is the effective value, written for an older app version
+/// reading the same cache root after a downgrade; this build ignores it in a
+/// v2 file.
+///
+/// No `version` key (every build before this one). Two writers existed:
+/// - 2365c1b (2026-07-10) to 0.1.23: only the listen toggle wrote the file,
+///   as `{"listenEnabled":bool}`. So a file without `streamingMode` exists
+///   only because the user clicked the toggle, and its value is their choice.
+/// - 0.1.24 (b16ad95) onward: either toggle wrote BOTH keys, and the listen
+///   default was off. `listenEnabled:true` can only come from the user
+///   turning it on. `listenEnabled:false` is either the old default carried
+///   along by a streaming-mode click, or an explicit off; the file cannot tell
+///   which. It is read as never chosen, so the new default (on) applies. That
+///   flips an explicit off made on 0.1.24 or later to on; the owner's rule is
+///   on for anyone who never chose, and the far more common writer of that
+///   value is the default carried along.
+pub fn parse_torrent_settings(value: &serde_json::Value) -> types::TorrentSettings {
+    let streaming_mode = value
+        .get("streamingMode")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(types::default_streaming_mode);
+    let listen_choice = match value.get("version").and_then(serde_json::Value::as_u64) {
+        Some(_) => value.get("listenChoice").and_then(serde_json::Value::as_bool),
+        None => {
+            let listen = value.get("listenEnabled").and_then(serde_json::Value::as_bool);
+            let had_streaming_key = value.get("streamingMode").is_some();
+            match (listen, had_streaming_key) {
+                (Some(true), _) => Some(true),
+                (Some(false), false) => Some(false),
+                (Some(false), true) | (None, _) => None,
+            }
+        }
+    };
+    types::TorrentSettings { listen_choice, streaming_mode }
+}
+
+/// Persist the torrent preferences in the version 2 format.
 pub fn write_torrent_settings(cache_dir: &Path, settings: &types::TorrentSettings) -> std::io::Result<()> {
-    let body = serde_json::to_vec(settings).expect("TorrentSettings serializes");
-    std::fs::write(cache_dir.join(TORRENT_PREFS_FILE), body)
+    let mut body = serde_json::json!({
+        "version": TORRENT_PREFS_VERSION,
+        "listenEnabled": settings.listen_on(),
+        "streamingMode": settings.streaming_mode,
+    });
+    if let Some(choice) = settings.listen_choice {
+        body["listenChoice"] = serde_json::Value::Bool(choice);
+    }
+    std::fs::write(cache_dir.join(TORRENT_PREFS_FILE), serde_json::to_vec(&body).expect("JSON value serializes"))
 }
 
-/// The "inbound listen port + UPnP" preference. Takes effect at [`Engine::new`]
-/// (librqbit fixes the listener at session construction).
-pub fn read_listen_pref(cache_dir: &Path) -> bool {
-    read_torrent_settings(cache_dir).listen_enabled
-}
-
-/// Persist the listen preference, keeping the other settings intact.
-pub fn write_listen_pref(cache_dir: &Path, listen_enabled: bool) -> std::io::Result<()> {
+/// Record the user's answer to "accept incoming connections", keeping the
+/// other settings intact.
+pub fn write_listen_choice(cache_dir: &Path, choice: bool) -> std::io::Result<()> {
     let mut settings = read_torrent_settings(cache_dir);
-    settings.listen_enabled = listen_enabled;
+    settings.listen_choice = Some(choice);
     write_torrent_settings(cache_dir, &settings)
+}
+
+/// The configured SOCKS proxy (`RILLIO_SOCKS_PROXY`), the one place it is read.
+/// A proxy keeps incoming connections off: a listener would publish the real
+/// address the proxy exists to hide.
+pub fn socks_proxy_from_env() -> Option<String> {
+    std::env::var("RILLIO_SOCKS_PROXY").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Why incoming connections are off, or `None` when they should be open now.
+/// The one rule behind the listener: the user did not refuse, no proxy hides
+/// us, and a torrent is active (an idle Rillio has no open port).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncomingOff {
+    Proxy,
+    Refused,
+    Idle,
+}
+
+pub fn incoming_wanted(listen_on: bool, proxy: bool, active: bool) -> Result<(), IncomingOff> {
+    if proxy {
+        Err(IncomingOff::Proxy)
+    } else if !listen_on {
+        Err(IncomingOff::Refused)
+    } else if !active {
+        Err(IncomingOff::Idle)
+    } else {
+        Ok(())
+    }
+}
+
+/// The ports tried for incoming connections, first free wins: BitTorrent's
+/// customary range (librqbit's and rqbit's default, and the range this engine
+/// used when the listener was a startup option).
+const INCOMING_PORTS: std::ops::Range<u16> = 6881..6889;
+
+/// How often the supervisor re-checks "is a torrent active" without being
+/// poked. A product choice, not a measurement: the longest a port may outlive
+/// the last active torrent (a finish or a pause inside librqbit has no hook to
+/// poke from). Adds, removals and setting changes poke it at once.
+const INCOMING_RECHECK: Duration = Duration::from_secs(5);
+
+/// The engine side of incoming connections (vendored librqbit's Change 7:
+/// the session opens and closes its listener on request). One rule,
+/// [`incoming_wanted`], applied by [`Engine::apply_incoming`].
+pub(crate) struct IncomingCtl {
+    /// What to open and the inputs fixed at start. `None` for an engine built
+    /// around a session it did not open (tests): nothing is ever opened.
+    plan: Option<IncomingPlan>,
+    /// Wakes the supervisor early.
+    poke: tokio::sync::Notify,
+    /// Adds in progress (metadata being resolved, then registration). A
+    /// stream that is starting is active before its torrent exists, so the
+    /// trackers and DHT already hear the port while metadata is fetched.
+    starting: std::sync::atomic::AtomicUsize,
+    /// Held by [`Engine::apply_incoming`] from decision to applied.
+    applying: tokio::sync::Mutex<()>,
+    /// The last decision and bind failure, for the view and to log changes
+    /// once instead of every pass.
+    last: Mutex<IncomingLast>,
+}
+
+#[derive(Clone)]
+struct IncomingPlan {
+    cfg: librqbit::IncomingConfig,
+    /// A SOCKS proxy is configured ([`socks_proxy_from_env`]).
+    proxy: bool,
+    /// `RILLIO_TORRENT_LISTEN=1|0`, a developer override of the user's choice.
+    env_override: Option<bool>,
+}
+
+/// The engine's inputs from the process environment, read in one place.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct EngineEnv {
+    /// `RILLIO_SOCKS_PROXY`: bring-your-own SOCKS5 proxy (privacy): peers see
+    /// the proxy's address, not yours. We never ship a curated proxy list: a
+    /// stranger's free proxy sees your address and all traffic, and often
+    /// cannot carry UDP (breaks DHT). Trust is the user's to bring.
+    pub socks_proxy: Option<String>,
+    /// `RILLIO_TORRENT_LISTEN=1|true|0|false`: overrides the user's choice
+    /// (a developer switch; a dev shell sets 0 to avoid the firewall prompt).
+    pub listen_override: Option<bool>,
+    /// `RILLIO_INCOMING_BIND`: the listener's address. All interfaces by
+    /// default. This crate's `.cargo/config.toml` sets the loopback address
+    /// for everything cargo runs from it (tests, examples): a listener on all
+    /// interfaces makes Windows ask the user to allow every new test binary.
+    pub incoming_bind: std::net::IpAddr,
+    /// The ports tried, first free wins. [`INCOMING_PORTS`] in the app; a
+    /// test gives each engine its own so parallel tests cannot answer on
+    /// each other's port.
+    pub incoming_ports: std::ops::Range<u16>,
+    /// Ask the router to forward the port (UPnP). Derived: on unless the
+    /// listener is on the loopback address, which no router can forward to
+    /// (so tests never touch the network's router).
+    pub upnp: bool,
+}
+
+impl EngineEnv {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let listen_override = match std::env::var("RILLIO_TORRENT_LISTEN") {
+            Err(_) => None,
+            Ok(v) => match v.trim() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                "" => None,
+                other => anyhow::bail!("RILLIO_TORRENT_LISTEN={other:?}: expected 1, true, 0 or false"),
+            },
+        };
+        let incoming_bind = match std::env::var("RILLIO_INCOMING_BIND") {
+            Err(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            Ok(v) => v.trim().parse().with_context(|| format!("RILLIO_INCOMING_BIND={v:?} is not an IP address"))?,
+        };
+        Ok(Self {
+            socks_proxy: socks_proxy_from_env(),
+            listen_override,
+            incoming_bind,
+            incoming_ports: INCOMING_PORTS,
+            upnp: !incoming_bind.is_loopback(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct IncomingLast {
+    decision: Option<Result<(), IncomingOff>>,
+    error: Option<String>,
+}
+
+impl IncomingCtl {
+    fn inert() -> Self {
+        Self::with_plan(None)
+    }
+
+    fn with_plan(plan: Option<IncomingPlan>) -> Self {
+        Self {
+            plan,
+            poke: tokio::sync::Notify::new(),
+            starting: std::sync::atomic::AtomicUsize::new(0),
+            applying: tokio::sync::Mutex::new(()),
+            last: Mutex::new(IncomingLast::default()),
+        }
+    }
+}
+
+/// Counts one add as starting while it lives; dropping it wakes the
+/// supervisor, which closes the port if nothing else is active.
+struct StartingGuard(Arc<IncomingCtl>);
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        self.0.starting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.poke.notify_one();
+    }
 }
 
 /// Parse a KiB/s rate limit from an env var into librqbit's bytes-per-second
@@ -449,6 +664,9 @@ pub struct Engine {
     /// `None` for an engine built around a session it did not open
     /// ([`Engine::from_session`], tests).
     cache_lock: Arc<Mutex<Option<std::fs::File>>>,
+    /// Incoming connections: open while a torrent is active, the user did not
+    /// refuse, and no proxy is configured. See [`Engine::apply_incoming`].
+    incoming: Arc<IncomingCtl>,
 }
 
 /// Take the cache's engine lock (see [`Engine::cache_lock`]), or say who has it.
@@ -1260,6 +1478,13 @@ impl Engine {
     /// non-executable. There is no per-torrent size cap - a streaming server
     /// plays a window of a torrent regardless of its total size.
     pub async fn new(cache_dir: PathBuf) -> anyhow::Result<Self> {
+        Self::new_with_env(cache_dir, EngineEnv::from_env()?).await
+    }
+
+    /// [`Engine::new`] with the environment's inputs given instead of read,
+    /// so a test can run engines with different ones in one process.
+    #[doc(hidden)]
+    pub async fn new_with_env(cache_dir: PathBuf, env: EngineEnv) -> anyhow::Result<Self> {
         let cache_root = storage::absolutize(&cache_dir)?;
 
         // DIAGNOSIS AID, off unless RILLIO_HOLD_CONNECT_MS is a positive number:
@@ -1278,34 +1503,17 @@ impl Engine {
             librqbit::rillio_test_hooks::hold_outgoing_connects(Duration::from_millis(ms));
         }
 
-        // Bring-your-own SOCKS5 proxy (privacy): peers see the proxy's IP, not
-        // yours. Off unless RILLIO_SOCKS_PROXY is set. NOTE: we never ship a
-        // curated proxy list - a stranger's free proxy sees your IP + all traffic
-        // and often can't carry UDP (breaks DHT/uTP). Trust is the user's to bring.
-        let socks_proxy = std::env::var("RILLIO_SOCKS_PROXY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        // Inbound listen port + UPnP make us reachable by NAT'd/passive seeders -
-        // more peers, faster especially on less-seeded titles. But being reachable
-        // is also what makes a client a discoverable SEEDER: anti-piracy monitors
-        // join a swarm and connect INBOUND to log distributors. Outbound-only
-        // leeching still saturates the pipe on well-seeded content (BitTorrent is
-        // already multi-source), so the download-speed cost of staying quiet is
-        // small while the exposure saved is large. OFF by default.
-        //
-        // Resolved as: RILLIO_TORRENT_LISTEN env (explicit on/off, a dev escape
-        // hatch) ⇒ else the persisted "faster downloads" toggle from the cache
-        // root ⇒ else off. A SOCKS5 proxy only tunnels OUTBOUND, so a
-        // real-interface listener would leak the real IP past it - the proxy keeps
-        // the listener off regardless of the above.
-        let listen_requested = match std::env::var("RILLIO_TORRENT_LISTEN").as_deref() {
-            Ok("1") | Ok("true") => true,
-            Ok("0") | Ok("false") => false,
-            _ => read_listen_pref(&cache_dir),
+        // Incoming connections are NOT a session option any more: the
+        // supervisor started below opens and closes them on the live session
+        // (see `apply_incoming`). A SOCKS5 proxy only tunnels OUTBOUND, so a
+        // listener would publish the real address past it; the proxy keeps
+        // incoming off, decided in `incoming_wanted`.
+        let plan = IncomingPlan {
+            cfg: librqbit::IncomingConfig { bind: env.incoming_bind, ports: env.incoming_ports, upnp: env.upnp },
+            proxy: env.socks_proxy.is_some(),
+            env_override: env.listen_override,
         };
-        let listen_enabled = socks_proxy.is_none() && listen_requested;
+        let socks_proxy = env.socks_proxy;
 
         let opts = SessionOptions {
             // DHT on: with trackers off it is the only peer source for a magnet.
@@ -1314,8 +1522,8 @@ impl Engine {
             // persisted peer cache, and the shared cache path otherwise serializes
             // multiple Session instances (e.g. concurrent tests) onto one file.
             disable_dht_persistence: true,
-            listen_port_range: if listen_enabled { Some(6881..6889) } else { None },
-            enable_upnp_port_forwarding: listen_enabled,
+            listen_port_range: None,
+            enable_upnp_port_forwarding: false,
             socks_proxy_url: socks_proxy,
             // Batch disk writes (hold up to 32 MiB in memory before flushing) so
             // per-write fsync stalls don't cap throughput once a well-seeded title
@@ -1387,6 +1595,17 @@ impl Engine {
             tokio::spawn(async move {
                 stop.cancelled().await;
                 held.lock().unwrap_or_else(|e| e.into_inner()).take();
+            });
+        }
+        engine.incoming = Arc::new(IncomingCtl::with_plan(Some(plan)));
+        {
+            let supervisor = engine.clone();
+            let stop = engine.session.cancellation_token().clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    _ = supervisor.supervise_incoming() => {}
+                }
             });
         }
         engine.set_aside_at_start =
@@ -1658,6 +1877,123 @@ impl Engine {
             unrestored: Arc::new(Mutex::new(HashMap::new())),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             cache_lock: Arc::new(Mutex::new(None)),
+            incoming: Arc::new(IncomingCtl::inert()),
+        }
+    }
+
+    /// Re-apply the incoming rule whenever poked, and every
+    /// [`INCOMING_RECHECK`] regardless.
+    async fn supervise_incoming(&self) {
+        loop {
+            self.apply_incoming().await;
+            tokio::select! {
+                _ = self.incoming.poke.notified() => {}
+                _ = tokio::time::sleep(INCOMING_RECHECK) => {}
+            }
+        }
+    }
+
+    /// Wake the supervisor: something that decides "active" or the user's
+    /// choice changed.
+    pub(crate) fn poke_incoming(&self) {
+        self.incoming.poke.notify_one();
+    }
+
+    /// A torrent is downloading: live, not paused (a paused one is not live),
+    /// and its selected files not complete. A finished torrent stays live in
+    /// the session for as long as it is cached, and keeping a port open for
+    /// it would make every Rillio with a cache reachable all the time. A torrent
+    /// still checking its files is not counted either: that happens at every
+    /// start for each cached torrent, and a new stream skips it (it has no
+    /// data to check), while an add in progress counts through `starting`.
+    fn torrent_active(&self) -> bool {
+        self.incoming.starting.load(std::sync::atomic::Ordering::SeqCst) > 0
+            || self.session.with_torrents(|it| {
+                it.map(|(_, h)| h).any(|h| {
+                    h.with_state(|s| matches!(s, librqbit::ManagedTorrentState::Live(_))) && !h.stats().finished
+                })
+            })
+    }
+
+    /// Apply the one rule ([`incoming_wanted`]) to the session now. Logs a
+    /// change of decision, and a bind failure, once each. Public for the
+    /// tests, which use it as their gate instead of waiting on the supervisor.
+    #[doc(hidden)]
+    pub async fn apply_incoming(&self) {
+        let Some(plan) = self.incoming.plan.clone() else { return };
+        // Decide and apply as one step: two passes interleaved could apply an
+        // older decision last (the supervisor's "idle" after an add's "active").
+        let _applying = self.incoming.applying.lock().await;
+        let listen_on = plan.env_override.unwrap_or_else(|| read_torrent_settings(&self.cache_root).listen_on());
+        let decision = incoming_wanted(listen_on, plan.proxy, self.torrent_active());
+        let result = self.session.set_incoming(decision.is_ok().then(|| plan.cfg.clone())).await;
+        let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        let mut last = self.incoming.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.decision != Some(decision) {
+            match (decision, &result) {
+                (Ok(()), Ok(Some(port))) => tracing::info!("incoming connections: open on port {port}"),
+                (Ok(()), _) => {}
+                (Err(why), _) => tracing::info!("incoming connections: closed ({why:?})"),
+            }
+        }
+        if error != last.error {
+            match &error {
+                Some(e) => tracing::error!("incoming connections: no port could be opened: {e}"),
+                None if last.error.is_some() => tracing::info!("incoming connections: a port opened after all"),
+                None => {}
+            }
+        }
+        *last = IncomingLast { decision: Some(decision), error };
+    }
+
+    /// Count an add as starting (see [`IncomingCtl::starting`]) and apply the
+    /// rule before it resolves, so its first announces carry the port.
+    async fn incoming_starting(&self) -> StartingGuard {
+        self.incoming.starting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = StartingGuard(self.incoming.clone());
+        self.apply_incoming().await;
+        guard
+    }
+
+    /// What incoming connections are doing right now, for the settings page.
+    pub fn incoming_view(&self) -> types::IncomingView {
+        let status = self.session.incoming_status();
+        let last = self.incoming.last.lock().unwrap_or_else(|e| e.into_inner());
+        let state = match (status.port, last.decision, &last.error) {
+            (Some(_), _, _) => "open",
+            (None, Some(Err(IncomingOff::Proxy)), _) => "proxy",
+            (None, Some(Err(IncomingOff::Refused)), _) => "off",
+            (None, Some(Err(IncomingOff::Idle)), _) => "waiting",
+            (None, _, Some(_)) => "failed",
+            // Not applied yet (the first pass runs at start), or an engine
+            // that never opens anything.
+            (None, _, None) => if self.incoming.plan.is_some() { "waiting" } else { "off" },
+        };
+        let (upnp, upnp_detail) = match status.upnp {
+            librqbit::UpnpStatus::Off => ("off", None),
+            librqbit::UpnpStatus::Searching => ("searching", None),
+            librqbit::UpnpStatus::Mapped { gateway } => ("mapped", Some(gateway)),
+            librqbit::UpnpStatus::NoRouter => ("no-router", None),
+            librqbit::UpnpStatus::Refused { reason } => ("refused", Some(reason)),
+        };
+        types::IncomingView {
+            state,
+            port: status.port,
+            upnp,
+            upnp_detail,
+            peers_connected: status.accepted,
+            error: last.error.clone(),
+        }
+    }
+
+    /// The settings page's view: the stored preferences and the truth.
+    pub fn torrent_settings_view(&self) -> types::TorrentSettingsView {
+        let settings = read_torrent_settings(&self.cache_root);
+        types::TorrentSettingsView {
+            listen_enabled: settings.listen_on(),
+            listen_chosen: settings.listen_choice.is_some(),
+            streaming_mode: settings.streaming_mode,
+            incoming: self.incoming_view(),
         }
     }
 
@@ -1881,7 +2217,9 @@ impl Engine {
         if handle.is_paused() {
             return Ok(());
         }
-        self.session.pause(handle).await.context("pause failed")
+        let paused = self.session.pause(handle).await.context("pause failed");
+        self.poke_incoming();
+        paused
     }
 
     /// For the operations that make librqbit rewrite a torrent's session entry
@@ -1908,7 +2246,9 @@ impl Engine {
         if !handle.is_paused() {
             return Ok(());
         }
-        self.session.unpause(handle).await.context("unpause failed")
+        let resumed = self.session.unpause(handle).await.context("unpause failed");
+        self.poke_incoming();
+        resumed
     }
 
     /// Make sure `file_idx` is downloading: the invariant every playback entry
@@ -2212,6 +2552,9 @@ impl Engine {
     /// (a playback caller then selects its file on the restored torrent, as it
     /// does for any torrent that already exists).
     async fn add_source(&self, add: AddTorrent<'_>, pick: Pick<'_>) -> anyhow::Result<Handle> {
+        // Active from here until the torrent's initial check is over
+        // (incoming connections, see `incoming_starting`).
+        let starting = self.incoming_starting().await;
         let listed = self.resolve_metadata(add).await?;
         let info_hash = listed.info_hash.as_string();
         // What a NEW torrent would download, worked out here because the
@@ -2245,7 +2588,7 @@ impl Engine {
         // torrent a second way; left on the caller's future, a request dropped
         // inside librqbit's add would end the transaction half-way.
         let engine = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let _gate = engine.gate.clone().lock_owned().await;
             // A concurrent add of the same torrent may have landed while we
             // resolved: its selection stands, and re-adding would only come
@@ -2263,7 +2606,17 @@ impl Engine {
                 .await
         })
         .await
-        .context("the registration task ended abnormally")?
+        .context("the registration task ended abnormally")??;
+        // Still starting while librqbit checks the files: a checking torrent
+        // is not "active" (see `torrent_active`), and without this the port
+        // closed and reopened between registration and live (seen in the
+        // incoming test's log, 2026-12-04), re-announcing twice.
+        let checked = handle.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(METADATA_TIMEOUT, checked.wait_until_initialized()).await;
+            drop(starting);
+        });
+        Ok(handle)
     }
 
     /// Hand a torrent whose metadata is in hand to librqbit: `selection` is
@@ -2496,7 +2849,9 @@ impl Engine {
         let info_hash = info_hash.to_owned();
         tokio::spawn(async move {
             let _gate = engine.gate.clone().lock_owned().await;
-            engine.remove_gated(&info_hash).await
+            let removed = engine.remove_gated(&info_hash).await;
+            engine.poke_incoming();
+            removed
         })
         .await
         .context("the removal task ended abnormally")?
@@ -2745,9 +3100,10 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{
-        magnet_with_trackers, mark_prefetch_in, read_listen_pref, write_listen_pref,
-        DEFAULT_TRACKERS, TORRENT_PREFS_FILE,
+        magnet_with_trackers, mark_prefetch_in, parse_torrent_settings, read_torrent_settings,
+        write_listen_choice, write_torrent_settings, DEFAULT_TRACKERS, TORRENT_PREFS_FILE,
     };
+    use crate::types::TorrentSettings;
 
     // The contract that matters is not the string we build, it is what librqbit
     // parses back out of it - that is the step where opts.trackers was silently
@@ -2802,25 +3158,74 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn absent_pref_is_quiet_default() {
-        assert!(!read_listen_pref(&fresh_dir("absent")));
+    fn settings_from(json: &str) -> TorrentSettings {
+        parse_torrent_settings(&serde_json::from_str(json).unwrap())
     }
 
     #[test]
-    fn pref_roundtrips_both_ways() {
+    fn no_file_means_never_chosen_so_incoming_is_on() {
+        let s = read_torrent_settings(&fresh_dir("absent"));
+        assert_eq!(s, TorrentSettings { listen_choice: None, streaming_mode: true });
+        assert!(s.listen_on());
+    }
+
+    #[test]
+    fn a_choice_roundtrips_both_ways_and_keeps_streaming_mode() {
         let dir = fresh_dir("roundtrip");
-        write_listen_pref(&dir, true).unwrap();
-        assert!(read_listen_pref(&dir));
-        write_listen_pref(&dir, false).unwrap();
-        assert!(!read_listen_pref(&dir));
+        write_torrent_settings(&dir, &TorrentSettings { listen_choice: None, streaming_mode: false }).unwrap();
+        assert_eq!(read_torrent_settings(&dir).listen_choice, None, "writing other settings is not a choice");
+        write_listen_choice(&dir, false).unwrap();
+        assert_eq!(read_torrent_settings(&dir), TorrentSettings { listen_choice: Some(false), streaming_mode: false });
+        write_listen_choice(&dir, true).unwrap();
+        assert_eq!(read_torrent_settings(&dir), TorrentSettings { listen_choice: Some(true), streaming_mode: false });
     }
 
     #[test]
-    fn malformed_pref_falls_back_to_off() {
+    fn a_v2_file_tells_an_older_build_the_effective_value() {
+        let dir = fresh_dir("v2-compat");
+        write_torrent_settings(&dir, &TorrentSettings::default()).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(TORRENT_PREFS_FILE)).unwrap()).unwrap();
+        assert_eq!(raw["version"], 2);
+        assert_eq!(raw["listenEnabled"], true);
+        assert!(raw.get("listenChoice").is_none());
+    }
+
+    /// The legacy rule (see `parse_torrent_settings`), one case per writer.
+    #[test]
+    fn legacy_files_keep_an_explicit_choice_and_default_the_rest_to_on() {
+        // Before 0.1.24 only the listen toggle wrote the file: its value is a choice.
+        assert_eq!(settings_from(r#"{"listenEnabled":false}"#).listen_choice, Some(false));
+        assert_eq!(settings_from(r#"{"listenEnabled":true}"#).listen_choice, Some(true));
+        // 0.1.24 on: true was always the user's doing ...
+        assert_eq!(settings_from(r#"{"listenEnabled":true,"streamingMode":false}"#).listen_choice, Some(true));
+        // ... false may be the old default carried along: never chosen, so on.
+        let carried = settings_from(r#"{"listenEnabled":false,"streamingMode":false}"#);
+        assert_eq!(carried, TorrentSettings { listen_choice: None, streaming_mode: false });
+        assert!(carried.listen_on());
+        // A v2 file is read as written, whatever its effective value says.
+        assert_eq!(settings_from(r#"{"version":2,"listenEnabled":true,"streamingMode":true}"#).listen_choice, None);
+        assert_eq!(
+            settings_from(r#"{"version":2,"listenChoice":false,"listenEnabled":false,"streamingMode":true}"#)
+                .listen_choice,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_malformed_file_gives_the_defaults() {
         let dir = fresh_dir("malformed");
         std::fs::write(dir.join(TORRENT_PREFS_FILE), b"{ not valid json").unwrap();
-        assert!(!read_listen_pref(&dir));
+        assert_eq!(read_torrent_settings(&dir), TorrentSettings::default());
+    }
+
+    #[test]
+    fn the_one_rule_a_proxy_beats_a_choice_beats_activity() {
+        use super::{incoming_wanted, IncomingOff};
+        assert_eq!(incoming_wanted(true, false, true), Ok(()));
+        assert_eq!(incoming_wanted(true, false, false), Err(IncomingOff::Idle));
+        assert_eq!(incoming_wanted(false, false, true), Err(IncomingOff::Refused));
+        assert_eq!(incoming_wanted(true, true, true), Err(IncomingOff::Proxy));
+        assert_eq!(incoming_wanted(false, true, true), Err(IncomingOff::Proxy));
     }
 
     // -----------------------------------------------------------------------
