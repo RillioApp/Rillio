@@ -12,17 +12,21 @@ mod error_chain;
 pub mod mpv;
 pub mod platform;
 #[cfg(not(target_os = "android"))]
+mod asr;
+#[cfg(not(target_os = "android"))]
+mod download;
+#[cfg(not(target_os = "android"))]
 mod transcribe;
-/// Generated subtitles are desktop-only (whisper.cpp is not built for the
-/// Android port, which has no CPU budget for it either); the commands exist so
-/// the invoke surface is identical and the web layer gets a clean refusal.
+/// AI subtitles are desktop-only (the GPU recognizer, crates/neuraweave, is
+/// not built for the Android port); the commands exist so the invoke surface
+/// is identical and the web layer gets a clean refusal.
 #[cfg(target_os = "android")]
 mod transcribe {
     #[derive(Default)]
     pub struct TranscribeState;
 
     #[tauri::command]
-    pub async fn subtitles_generate_start(_url: String) -> Result<(), String> {
+    pub async fn subtitles_generate_start(_url: String, _download: Option<bool>) -> Result<(), String> {
         Err("generated subtitles are not available on this device".into())
     }
 

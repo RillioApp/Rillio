@@ -37,12 +37,13 @@ use webrtc_vad::{SampleRate, Vad, VadMode};
 
 use crate::mpv::{self, Mpv, MpvEvent};
 
-/// Decode target. 16 kHz is what the VAD (and whisper) want; mono s16 keeps
-/// the WAV tiny. Shared with transcribe.rs.
+/// Decode target. 16 kHz is what the VAD (and the speech recognizer) want;
+/// mono s16 keeps the WAV tiny. Shared with transcribe.rs.
 pub(crate) const SAMPLE_RATE: u32 = 16_000;
 /// Correlation grid. 10 ms is finer than anyone can perceive and keeps the
-/// search at a few thousand bins.
-const BIN_MS: i64 = 10;
+/// search at a few thousand bins. Also transcribe.rs's speech-region grid.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) const BIN_MS: i64 = 10;
 /// WebRTC VAD frame (10/20/30 ms are legal; 20 is its sweet spot).
 const VAD_FRAME_MS: i64 = 20;
 const VAD_FRAME_SAMPLES: usize = (SAMPLE_RATE as i64 * VAD_FRAME_MS / 1000) as usize;

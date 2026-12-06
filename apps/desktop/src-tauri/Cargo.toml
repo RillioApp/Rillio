@@ -31,6 +31,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 # check() does. tokio `net` is for the loopback sockets they stand up.
 reqwest-updater = { package = "reqwest", version = "0.13", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# The model download tests (src/download.rs) stand up a local range-capable
+# HTTP server. Same axum line the streaming server pulls in.
+axum = "0.8"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -91,22 +94,37 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 # navigates. Schemes + installer registration are configured in tauri.conf.json;
 # we forward each opened URL to the web client (see lib::queue_or_emit_deep_link).
 tauri-plugin-deep-link = "2"
-# Generated subtitles (src/transcribe.rs): whisper.cpp through whisper-rs,
-# built from source by cmake at compile time (CPU inference; the model file is
-# downloaded on first use, never bundled). Desktop-only: the Android port has
-# no cmake toolchain wired up and no CPU budget for it anyway.
-whisper-rs = { version = "0.16", features = ["tracing_backend"] }
-# Fetches the whisper model from Hugging Face on first use, streaming to disk
-# with progress. rustls so no system TLS surprises; same 0.12 line the updater
-# already pulls in.
+# AI subtitles (src/transcribe.rs, src/asr.rs): NeuraWeave's Qwen3-ASR-0.6B
+# recognizer, GPU inference on CubeCL over wgpu (Vulkan), copied into
+# crates/neuraweave (README there). The model is downloaded on the viewer's
+# yes, never bundled. Desktop-only: the Android port is not wired for it.
+qwen3-asr-gpu = { path = "../../../crates/neuraweave/qwen3-asr-gpu" }
+qwen3-asr = { path = "../../../crates/neuraweave/qwen3-asr" }
+qwen3-tts-gpu = { path = "../../../crates/neuraweave/qwen3-tts-gpu" }
+# The recognizer's crates speak anyhow; the shell turns it into its strings.
+anyhow = "1"
+# The model download (src/download.rs): parallel ranged fetches, streamed to
+# disk with progress. rustls so no system TLS surprises; same 0.12 line the
+# updater already pulls in.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 # Streams the download body chunk by chunk (reqwest's `bytes_stream`).
 futures-util = "0.3"
+# Verifies every downloaded model file against its pinned sha256
+# (src/download.rs). Already in the tree via the torrent engine.
+sha2 = "0.10"
 
-# whisper.cpp is compiled by cmake at the Rust profile's opt-level; unoptimised
-# inference is ~10x slower, which would make a dev shell's "Generate" useless
-# and its timings meaningless. Always build it optimised.
-[profile.dev.package.whisper-rs-sys]
+# The recognizer's host side (mel features, tokenizer, the decode loop that
+# launches the GPU work) is numeric Rust: unoptimised it would make a dev
+# shell's AI subtitles slow and its timings meaningless. Always optimised.
+[profile.dev.package.qwen3-asr]
+opt-level = 3
+[profile.dev.package.qwen3-asr-gpu]
+opt-level = 3
+[profile.dev.package.qwen3-tts-gpu]
+opt-level = 3
+# The model's 853 MB are hashed on install and on a dev shell's first start;
+# unoptimised that took 17 s, optimised 0.6 s (measured 2026-12-06).
+[profile.dev.package.sha2]
 opt-level = 3
 
 # librqbit 8.1.1 with one deadlock fix, vendored beside the streaming server
@@ -116,6 +134,10 @@ opt-level = 3
 # unpatched crate and the deadlock back.
 [patch.crates-io]
 librqbit = { path = "../../../crates/streaming-server/vendor/librqbit" }
+# NeuraWeave's patched cubecl-wgpu 0.11.4 (crates/neuraweave/vendor/README.md),
+# which its recognizer crates are built and measured against. Same reason as
+# above: their own `[patch]` does not apply from this workspace.
+cubecl-wgpu = { path = "../../../crates/neuraweave/vendor/cubecl-wgpu" }
 
 [target.'cfg(windows)'.dependencies]
 # Win32 HWND for mpv `wid` embedding + child-window z-order (S3/S4). Already in

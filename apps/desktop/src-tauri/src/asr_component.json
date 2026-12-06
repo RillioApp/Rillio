@@ -1,0 +1,10 @@
+{
+  "name": "voice-input",
+  "version": 1,
+  "recipe": "all-q8",
+  "files": [
+    { "path": "model/config.json", "bytes": 6193, "sha256": "76d3ae4601ce939830b2517f4a6cadb86cc51316c3900af6b020b051c21a478c" },
+    { "path": "model/model.safetensors", "bytes": 842049008, "sha256": "191de4efdae9942b27b2efefd0df6bb1496ab0f72dca970a0ef0f88374182b7c" },
+    { "path": "tokenizer.json", "bytes": 11429499, "sha256": "0499602714160467f2d68b910651d6216020689f1e016be87a2d0019ee3baeab" }
+  ]
+}
