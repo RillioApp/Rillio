@@ -36,9 +36,19 @@ const { parseEpisode } = require('../../../common/releaseParse');
 
 const lower = (value) => (typeof value === 'string' ? value.toLowerCase() : null);
 
+/**
+ * Whether an addon stream points at this torrent (infoHashes compare
+ * case-insensitively: addons spell them either way). Also the stream
+ * ranking's continuity term (streamQuality: a stream from the torrent the
+ * viewer is watching from).
+ */
+const isSameTorrent = (stream, infoHash) => Boolean(stream) &&
+    typeof infoHash === 'string' && infoHash.length > 0 &&
+    lower(stream.infoHash) === lower(infoHash);
+
 // The addon streams on this page that point at this torrent.
 const streamsFor = (addonStreams, infoHash) =>
-    addonStreams.filter((stream) => stream && lower(stream.infoHash) === lower(infoHash));
+    addonStreams.filter((stream) => isSameTorrent(stream, infoHash));
 
 const metaIsTitle = (entry, metaId) => Boolean(entry.meta) && entry.meta.metaId === metaId;
 
@@ -202,4 +212,4 @@ const matchCachedEpisode = ({ entries, filesByHash, metaId, videoId, season, epi
         .filter((offer) => offer !== null);
 };
 
-module.exports = { matchCachedEpisode, tiedEntries, isViewedEpisode };
+module.exports = { matchCachedEpisode, tiedEntries, isViewedEpisode, isSameTorrent };

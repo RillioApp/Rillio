@@ -19,6 +19,7 @@
 // { hdr, resolutionHeight }.
 
 const { resolveColour, streamText, colourKey } = require('../../../common/colourKind');
+const { isSameTorrent } = require('./cachedEpisodeMatch');
 
 const SIZE_UNITS = { tb: 1099511627776, tib: 1099511627776, gb: 1073741824, gib: 1073741824, mb: 1048576, mib: 1048576 };
 
@@ -105,13 +106,14 @@ const parseLanguages = (text) => {
     return { flags, langs };
 };
 
-// Returns { resolution, hdr, colour, size, seeders, flags, langs } for one
-// stream. `colour` is THE colour answer (common/colourKind: measured, probed,
-// named or none) and `hdr` its yes / no / null-for-unknown. `remembered` is the
-// colour store's record for this stream's file, when there is one; the
-// resolution, like the colour, is the file's when mpv read it, the name's
-// otherwise.
-const parseStream = (stream, remembered) => {
+// Returns { resolution, hdr, colour, size, seeders, flags, langs, sameTorrent }
+// for one stream. `colour` is THE colour answer (common/colourKind: measured,
+// probed, named or none) and `hdr` its yes / no / null-for-unknown.
+// `remembered` is the colour store's record for this stream's file, when there
+// is one; the resolution, like the colour, is the file's when mpv read it, the
+// name's otherwise. `sameTorrent`: the stream comes from `watchingInfoHash`,
+// the torrent the viewer last played this title from (see `continuity`).
+const parseStream = (stream, remembered, watchingInfoHash) => {
     const text = `${stream.name || ''} ${stream.description || ''}`;
     const { flags, langs } = parseLanguages(text);
     const colour = resolveColour({ remembered, text: streamText(stream) });
@@ -124,8 +126,18 @@ const parseStream = (stream, remembered) => {
         seeders: parseSeeders(text),
         flags,
         langs,
+        sameTorrent: isSameTorrent(stream, watchingInfoHash),
     };
 };
+
+// The continuity term of every ranking below: a stream from the torrent the
+// viewer is already watching this title from (a season pack holding the next
+// episode) needs no new swarm, its peers are connected and its pieces often
+// partly on disk, so it outranks an otherwise acceptable rival. It is the
+// FIRST key of each ordering, applied only within what that ordering already
+// accepts (the wanted language, a tier), never a way around them.
+const continuity = (entry) => (entry.quality.sameTorrent ? 1 : 0);
+const byContinuity = (a, b) => continuity(b) - continuity(a);
 
 // Language preference score for a stream. Explicit match (or MULTi) beats all;
 // releases with NO language markers are assumed English (Torrentio only flags
@@ -152,6 +164,8 @@ const TIERS = [
 
 const bySizeDesc = (a, b) => (b.quality.size || 0) - (a.quality.size || 0);
 const bySeedersDesc = (a, b) => (b.quality.seeders || 0) - (a.quality.seeders || 0);
+// Within a tier: the torrent being watched first, then the biggest file.
+const byTierPreference = (a, b) => byContinuity(a, b) || bySizeDesc(a, b);
 
 // Curate in two passes. Pass 1: the best stream of each tier IN the wanted
 // language (explicit flag or MULTi; unmarked releases count as English). Pass 2:
@@ -162,12 +176,14 @@ const bySeedersDesc = (a, b) => (b.quality.seeders || 0) - (a.quality.seeders ||
 // the one pick so the user always has a curated option.
 // `colourOf(stream)` is the colour store's record for a stream (undefined when
 // none is known); absent, every stream is judged by its name alone.
-const curateStreams = (streams, lang, colourOf) => {
+// `watchingInfoHash`: the torrent this title was last played from (the
+// core's lastStream), for the continuity term; absent, no stream has it.
+const curateStreams = (streams, lang, colourOf, watchingInfoHash) => {
     const withQuality = streams.map((stream) => ({
         stream,
-        quality: parseStream(stream, typeof colourOf === 'function' ? colourOf(stream) : undefined),
+        quality: parseStream(stream, typeof colourOf === 'function' ? colourOf(stream) : undefined, watchingInfoHash),
     }));
-    const byLangThenSize = (a, b) => (langScore(b.quality, lang) - langScore(a.quality, lang)) || bySizeDesc(a, b);
+    const byLangThenSize = (a, b) => (langScore(b.quality, lang) - langScore(a.quality, lang)) || byTierPreference(a, b);
     const used = new Set();
     const picks = [];
 
@@ -175,7 +191,7 @@ const curateStreams = (streams, lang, colourOf) => {
     for (const tier of TIERS) {
         const candidates = withQuality
             .filter((s) => !used.has(s.stream) && tier.match(s.quality) && langScore(s.quality, lang) === 2)
-            .sort(bySizeDesc);
+            .sort(byTierPreference);
         if (candidates.length) {
             used.add(candidates[0].stream);
             picks.push({ tierKey: `${tier.key}-lang`, label: tier.label, entry: candidates[0], candidates });
@@ -186,7 +202,7 @@ const curateStreams = (streams, lang, colourOf) => {
     // genuinely the top stream regardless of language); skipped when it already
     // appears as a language pick (dedup).
     for (const tier of TIERS) {
-        const candidates = withQuality.filter((s) => tier.match(s.quality)).sort(bySizeDesc);
+        const candidates = withQuality.filter((s) => tier.match(s.quality)).sort(byTierPreference);
         if (candidates.length && !used.has(candidates[0].stream)) {
             used.add(candidates[0].stream);
             picks.push({ tierKey: tier.key, label: tier.label, entry: candidates[0], candidates });
@@ -213,6 +229,8 @@ const curateStreams = (streams, lang, colourOf) => {
 //            highest-quality pick (at or above the screen downscales cleanly).
 //            An HDR screen wants a stream KNOWN to be HDR; an SDR screen takes
 //            SDR or unknown (the player tone maps either way).
+// Every preset puts continuity first: within what it accepts, a stream from
+// the torrent the viewer is watching from wins (see `continuity`).
 // Returns { entry, label, tierKey, pickIndex } where pickIndex is the index into
 // picks when the recommendation is one of them, or -1 (speed can recommend a
 // stream outside the curated picks).
@@ -228,6 +246,9 @@ const recommendStream = ({ picks, rest }, preset, screen, lang) => {
         const withLang = lang ? all.filter((e) => langScore(e.quality, lang) === 2) : all;
         const pool = withLang.length ? withLang : all;
         const bySpeed = (a, b) => {
+            // A connected swarm beats any seeder count on paper.
+            const continued = byContinuity(a, b);
+            if (continued !== 0) return continued;
             const seeders = (b.quality.seeders || 0) - (a.quality.seeders || 0);
             if (seeders !== 0) return seeders;
             const sizeA = a.quality.size || Infinity, sizeB = b.quality.size || Infinity;
@@ -247,21 +268,30 @@ const recommendStream = ({ picks, rest }, preset, screen, lang) => {
     const langPicks = lang ? picks.filter((p) => langScore(p.entry.quality, lang) === 2) : picks;
     const pool = langPicks.length ? langPicks : picks;
 
+    // Both remaining presets rank the pool by continuity first (a pick from
+    // the torrent being watched), then by their own preference; the sort is
+    // stable, so ties keep the pool's tier order.
+    const head = (ranking) => {
+        const chosen = pool.slice().sort((a, b) => byContinuity(a.entry, b.entry) || ranking(a, b))[0];
+        return { entry: chosen.entry, label: chosen.label, tierKey: chosen.tierKey, pickIndex: picks.indexOf(chosen) };
+    };
+
     if (preset === 'auto' && screen) {
         const wantHdr = !!screen.hdr;
         const wantRes = screen.resolutionHeight >= 2160 ? 2160 : 1080;
-        const ideal = pool.find((p) => {
+        // The tier the screen can show; when it is absent the tier order
+        // (highest first) decides, which downscales cleanly.
+        const fitsScreen = (p) => {
             const q = p.entry.quality;
             const res = (q.resolution ?? 0) >= 2160 ? 2160 : (q.resolution === 1080 ? 1080 : q.resolution);
-            return res === wantRes && (wantHdr ? q.hdr === true : q.hdr !== true);
-        });
-        const chosen = ideal || pool[0];
-        return { entry: chosen.entry, label: chosen.label, tierKey: chosen.tierKey, pickIndex: picks.indexOf(chosen) };
+            return res === wantRes && (wantHdr ? q.hdr === true : q.hdr !== true) ? 1 : 0;
+        };
+        return head((a, b) => fitsScreen(b) - fitsScreen(a));
     }
 
     // quality (default): the pool is tier-ordered, so its head is the highest
     // tier available in the chosen language.
-    return { entry: pool[0].entry, label: pool[0].label, tierKey: pool[0].tierKey, pickIndex: picks.indexOf(pool[0]) };
+    return head(() => 0);
 };
 
 // How many probes one title may spend. A probe can only move a stream out of

@@ -115,3 +115,35 @@ describe('probeCandidates: only what can change a decision', () => {
         expect(PROBES_PER_TITLE).toBe(4);
     });
 });
+
+describe('continuity: the torrent being watched ranks first when acceptable', () => {
+    const SDR_1080_SCREEN = { hdr: false, resolutionHeight: 1080 };
+    test('a season pack beats a bigger single-episode file in the same tier', () => {
+        const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 4 });
+        const single = torrent('Show.S01E03.1080p.BluRay.x264-GRP', { gb: 9 });
+        const curated = curateStreams([single, pack], 'eng', undefined, pack.infoHash.toUpperCase());
+        const rec = recommendStream(curated, 'auto', SDR_1080_SCREEN, 'eng');
+        expect(rec.entry.stream).toBe(pack);
+        expect(curated.picks[0].entry.stream).toBe(pack);
+    });
+    test('it beats the screen-ideal tier too (no new swarm)', () => {
+        const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 4 });
+        const ideal = torrent('Show.S01E03.2160p.WEB-DL.H.265-GRP', { gb: 14 });
+        const curated = curateStreams([ideal, pack], 'eng', undefined, pack.infoHash);
+        expect(recommendStream(curated, 'auto', SDR_SCREEN, 'eng').entry.stream).toBe(pack);
+        expect(recommendStream(curated, 'quality', SDR_SCREEN, 'eng').entry.stream).toBe(pack);
+        expect(recommendStream(curated, 'speed', SDR_SCREEN, 'eng').entry.stream).toBe(pack);
+    });
+    test('but never outside the wanted language', () => {
+        const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP 🇮🇹', { gb: 4 });
+        const english = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 3 });
+        const curated = curateStreams([pack, english], 'eng', undefined, pack.infoHash);
+        expect(recommendStream(curated, 'auto', SDR_1080_SCREEN, 'eng').entry.stream).toBe(english);
+    });
+    test('without a watched torrent the ranking is unchanged', () => {
+        const small = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 2 });
+        const big = torrent('Show.S01E03.1080p.BluRay.x264-GRP', { gb: 9 });
+        const curated = curateStreams([small, big], 'eng');
+        expect(recommendStream(curated, 'auto', SDR_1080_SCREEN, 'eng').entry.stream).toBe(big);
+    });
+});

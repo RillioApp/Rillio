@@ -25,4 +25,8 @@ type MetaDetails = {
     }[],
     title: string | null,
     ratingInfo: Loadable<RatingInfo> | null,
+    // The stream this title was last played from, at or before the selected
+    // video (core StreamsBucket.last_stream_item); its infoHash feeds the
+    // stream ranking's continuity term.
+    lastStream: Stream | null,
 };

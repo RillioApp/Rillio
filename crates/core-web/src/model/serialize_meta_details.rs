@@ -98,6 +98,12 @@ mod model {
         pub meta_extensions: Vec<MetaExtension<'a>>,
         pub title: Option<String>,
         pub rating_info: &'a Option<Loadable<RatingInfo, EnvError>>,
+        /// The stream this title was last played from, at or before the
+        /// selected video (the StreamsBucket's `last_stream_item`: for an
+        /// episode, the nearest earlier episode the viewer played). The web
+        /// stream ranking prefers streams from the same torrent (a season
+        /// pack needs no new swarm). `None` when nothing was played yet.
+        pub last_stream: Option<&'a rillio_core::types::resource::Stream>,
     }
 }
 
@@ -398,6 +404,21 @@ pub fn serialize_meta_details<E: Env + 'static>(
                     .unwrap_or_else(|| meta_item.preview.name.to_owned())
             }),
         rating_info: &meta_details.rating_info,
+        last_stream: meta_item
+            .and_then(|meta_item| match &meta_item.content {
+                Some(Loadable::Ready(meta_item)) => Some(meta_item),
+                _ => None,
+            })
+            .zip(
+                meta_details
+                    .selected
+                    .as_ref()
+                    .and_then(|selected| selected.stream_path.as_ref()),
+            )
+            .and_then(|(meta_item, stream_path)| {
+                ctx.streams.last_stream_item(&stream_path.id, meta_item)
+            })
+            .map(|item| &item.stream),
     })
     .expect("JsValue from model::MetaDetails")
 }
