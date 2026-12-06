@@ -380,38 +380,68 @@ fn worker(job: Job) {
     }
 }
 
-/// Decides whether a run whose chunks will not decode should end (review 1
-/// P2-2). A chunk ahead of the playhead may simply not be here yet (a
-/// torrent region), so its failures only wait. A chunk the player has
-/// already played past has its data, so when such chunks fail
-/// `DECODE_GIVE_UP` times in a row and nothing has decoded in this run, the
-/// stream's audio cannot be decoded at all: the run ends with the error and
-/// the engine gives the card back, instead of retrying forever.
+/// Decides whether a run whose chunks will not decode should end (reviews 1
+/// P2-2 and 2 R2-P2). Judged on played time, not on which chunk failed (the
+/// worker only ever hands out chunks at or ahead of the playhead): when
+/// nothing has decoded in this run, at least `DECODE_GIVE_UP` decodes have
+/// failed, and the player has played more than a whole chunk window
+/// (`DECODE_GIVE_UP_PLAYED_MS`) since the first failure, the player decoded
+/// audio the shadow could not, so this stream's audio never will: the run
+/// ends with the error and the engine gives the card back. A region that is
+/// not here yet (a torrent) stalls the player too, and a paused player does
+/// not move, so neither ever ends the run.
 #[derive(Default)]
 struct DecodeWatch {
     decoded_any: bool,
-    played_failures: u32,
+    failures: u32,
+    /// The playhead at the last failure, and the time played since the
+    /// first one.
+    last_playhead_ms: Option<i64>,
+    played_ms: i64,
 }
 
+/// A seek is not playing: a jump forward by more than this between two
+/// failures (a decode attempt takes at most about 25 s) adds no played time.
+const DECODE_MAX_PLAY_STEP_MS: i64 = 30_000;
+
 const DECODE_GIVE_UP: u32 = 3;
+/// How far the player must play past the first failure: more than one
+/// chunk's whole decode window (14.5 s), so the stretch the shadow could
+/// not decode has certainly been decoded by the player.
+const DECODE_GIVE_UP_PLAYED_MS: i64 = CHUNK_MS + EDGE_SEARCH_MS + VAD_LEAD_MS + DECODE_SLACK_MS;
 
 impl DecodeWatch {
-    /// A chunk failed to decode, with the playhead at `playhead_ms`. True
-    /// when the run should end.
-    fn failed(&mut self, chunk: u32, playhead_ms: i64) -> bool {
+    /// A decode failed, with the playhead at `playhead_ms`. True when the
+    /// run should end.
+    fn failed(&mut self, playhead_ms: i64) -> bool {
         if self.decoded_any {
             return false;
         }
-        if ChunkWindow::of(chunk).to_ms <= playhead_ms {
-            self.played_failures += 1;
+        self.failures += 1;
+        if let Some(last) = self.last_playhead_ms {
+            let step = playhead_ms - last;
+            if step > 0 && step <= DECODE_MAX_PLAY_STEP_MS {
+                self.played_ms += step;
+            }
         }
-        self.played_failures >= DECODE_GIVE_UP
+        self.last_playhead_ms = Some(playhead_ms);
+        self.failures >= DECODE_GIVE_UP && self.played_ms > DECODE_GIVE_UP_PLAYED_MS
     }
 
     fn decoded(&mut self) {
         self.decoded_any = true;
-        self.played_failures = 0;
     }
+}
+
+/// A chunk failed to decode with the playhead at `playhead_ms`: it waits
+/// `RETRY_AFTER` before `next_chunk` hands it out again. True when the run
+/// should end instead ([`DecodeWatch`]).
+fn decode_failed(inner: &mut Inner, watch: &mut DecodeWatch, chunk: u32, playhead_ms: i64) -> bool {
+    if watch.failed(playhead_ms) {
+        return true;
+    }
+    inner.retry_after.insert(chunk, Instant::now() + RETRY_AFTER);
+    false
 }
 
 /// A worker's hold on its stream's slot (`Inner::worker_alive`). Freed by
@@ -600,15 +630,16 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         Err(e) => {
             // Typically a torrent region that is not downloaded yet; the
             // player itself will stall there too, so waiting is right. But
-            // audio the player has already played that still will not
-            // decode means this stream's audio never will (DecodeWatch).
+            // failures while the player plays on mean this stream's audio
+            // never decodes (DecodeWatch).
             tracing::debug!("transcribe: chunk {chunk} decode: {e}");
             let playhead_ms = crate::shell::player_time_pos(app).map_or(0, |s| (s * 1000.0) as i64);
-            if stats.decodes.failed(chunk, playhead_ms) {
+            let give_up = match arc.lock() {
+                Ok(mut inner) => decode_failed(&mut inner, &mut stats.decodes, chunk, playhead_ms),
+                Err(_) => return Err("transcribe: poisoned".into()),
+            };
+            if give_up {
                 return Err(format!("The audio of this video could not be decoded: {e}"));
-            }
-            if let Ok(mut inner) = arc.lock() {
-                inner.retry_after.insert(chunk, Instant::now() + RETRY_AFTER);
             }
             std::thread::sleep(Duration::from_millis(500));
             return Ok(true);
@@ -1042,26 +1073,49 @@ mod tests {
     /// already played fail three times in a row; chunks ahead of the
     /// playhead (a torrent region not here yet) never end it, and neither
     /// does anything once one chunk has decoded.
-    #[test]
-    fn undecodable_audio_ends_the_run_but_a_missing_torrent_region_waits() {
-        // Chunk 1's window ends at 23.5 s.
-        let behind = ChunkWindow::of(1).to_ms + 1;
+    /// The worker's loop with a decode that always fails: each step reads the
+    /// playhead (`playhead_ms(step)`), asks `next_chunk` for work the way
+    /// `run` does, and reports the failure the way `transcribe_chunk` does.
+    /// `decoded_once`: one chunk decoded before the failures began. Returns
+    /// the step the run gave up at, if it did.
+    fn drive_undecodable(steps: u32, playhead_ms: impl Fn(u32) -> i64, decoded_once: bool) -> Option<u32> {
+        let mut inner = Inner { end_chunk: Some(60), ..Inner::default() };
         let mut watch = DecodeWatch::default();
-        assert!(!watch.failed(1, behind));
-        assert!(!watch.failed(0, behind));
-        assert!(!watch.failed(5, behind), "ahead of the playhead: not counted");
-        assert!(watch.failed(1, behind), "the third played chunk to fail ends the run");
-
-        let mut torrent = DecodeWatch::default();
-        for _ in 0..50 {
-            assert!(!torrent.failed(3, ChunkWindow::of(3).to_ms - 1), "not yet played: keeps waiting");
+        if decoded_once {
+            watch.decoded();
         }
-
-        let mut decoded = DecodeWatch::default();
-        decoded.decoded();
-        for _ in 0..10 {
-            assert!(!decoded.failed(0, behind), "this stream has decoded: a failure is a gap, not the format");
+        for step in 0..steps {
+            let playhead = playhead_ms(step);
+            let first = (playhead / CHUNK_MS) as u32;
+            if let Some(chunk) = inner.next_chunk(first) {
+                if decode_failed(&mut inner, &mut watch, chunk, playhead) {
+                    return Some(step);
+                }
+            }
         }
+        None
+    }
+
+    /// Review 2 R2-P2, through the scheduler: audio that never decodes while
+    /// the player plays on (one second per step) ends the run once the
+    /// player has played more than a chunk window past the first failure.
+    #[test]
+    fn undecodable_audio_ends_the_run_while_the_player_plays_on() {
+        let gave_up = drive_undecodable(120, |step| step as i64 * 1000, false);
+        let step = gave_up.expect("the run ends");
+        assert!(step as i64 * 1000 > DECODE_GIVE_UP_PLAYED_MS, "not before a window has played: step {step}");
+        assert!(step <= 20, "soon after it: step {step}");
+    }
+
+    /// Review 2 R2-P2: a paused or stalled player (a torrent region not here
+    /// yet stalls the player too) never ends the run, and neither does a
+    /// stream that has decoded once.
+    #[test]
+    fn a_frozen_playhead_or_a_stream_that_decoded_keeps_waiting() {
+        assert_eq!(drive_undecodable(500, |_| 42_000, false), None, "frozen playhead");
+        let seek_then_stall = |step: u32| if step < 10 { 0 } else { 600_000 };
+        assert_eq!(drive_undecodable(500, seek_then_stall, false), None, "a seek is not playing");
+        assert_eq!(drive_undecodable(120, |step| step as i64 * 1000, true), None, "decoded once");
     }
 
     /// Review 1 P3-1: a worker that dies by a panic still frees its slot, so
