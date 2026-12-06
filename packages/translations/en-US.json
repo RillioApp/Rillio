@@ -2039,7 +2039,7 @@
 	"AUTO_PICK_NO_SOURCE": "No source could be picked for you. Choose one below.",
 	"AUTO_PICK_STARTING_FAST": "Starting with the fastest source",
 	"SETTINGS_AUTO_PICK": "When you pick an episode, play",
-	"SETTINGS_AUTO_PICK_DESCRIPTION": "Fastest start prefers files already on this device, well-seeded torrents and smaller files.",
+	"SETTINGS_AUTO_PICK_DESCRIPTION": "Fastest start prefers direct links, files already on this device, well-seeded torrents and smaller files.",
 	"SETTINGS_AUTO_PICK_QUALITY": "Best quality",
 	"SETTINGS_AUTO_PICK_SPEED": "Fastest start",
 	"PRELOAD_EPISODE_LABEL": "Episode {{number}}",

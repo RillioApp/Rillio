@@ -259,6 +259,33 @@ describe('the auto-pick preference: Best quality and Fastest start, one comparat
         expect(pick(curated, 'quality')).toBe(fhd);
     });
 
+    test('a direct link needs no swarm: Fastest start takes it over a 500-seeder torrent, Best quality does not', () => {
+        const direct = { name: 'Debrid', description: 'Show.S01E03.1080p.WEB-DL.H.264-GRP 💾 3 GB', url: 'https://debrid.example/dl/abc.mkv' };
+        const torrent500 = torrent('Show.S01E03.2160p.WEB-DL.H.265-GRP', { gb: 12, seeders: 500 });
+        const curated = curateStreams([torrent500, direct], 'eng');
+        expect(pick(curated, 'speed')).toBe(direct);
+        expect(pick(curated, 'quality')).toBe(torrent500);
+    });
+
+    test('a direct link still ranks after the torrent being watched', () => {
+        const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 40, seeders: 3 });
+        const direct = { name: 'Debrid', description: 'Show.S01E03.1080p.WEB-DL.H.264-GRP 💾 3 GB', url: 'https://debrid.example/dl/abc.mkv' };
+        const curated = curateStreams([direct, pack], 'eng', undefined, watching(pack.infoHash));
+        expect(pick(curated, 'speed')).toBe(pack);
+        expect(pick(curated, 'quality')).toBe(pack);
+    });
+
+    test('YouTube and external-player streams are not direct links: they never outrank a swarm', () => {
+        const youtube = { name: 'Trailers', description: 'Show.S01E03.1080p', ytId: 'dQw4w9WgXcQ' };
+        const external = { name: 'Web', description: 'Show.S01E03.1080p', externalUrl: 'https://example.com/watch/s01e03' };
+        const notHttp = { name: 'Odd', description: 'Show.S01E03.1080p', url: 'magnet:?xt=urn:btih:' + 'ab'.repeat(20) };
+        const lonely = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 9, seeders: 1 });
+        const curated = curateStreams([youtube, external, notHttp, lonely], 'eng');
+        const fast = recommendStream(curated, presetForPreference('speed'), SDR_SCREEN, 'eng');
+        expect(fast.entry.stream).toBe(lonely);
+        expect(pick(curated, 'quality')).toBe(lonely);
+    });
+
     test('onDeviceShare credits a file only by torrent AND file index', () => {
         const share = onDeviceShare([
             { infoHash: 'AA'.repeat(20), fileIdx: 2, downloaded: 30, total: 120 },

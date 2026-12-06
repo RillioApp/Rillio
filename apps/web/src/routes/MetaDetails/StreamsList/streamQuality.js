@@ -261,6 +261,14 @@ const swarmMagnitude = (seeders) => (
     typeof seeders === 'number' && seeders >= 0 ? Math.floor(Math.log10(seeders + 1)) : -1
 );
 
+// A stream the player fetches straight from an http(s) server (a debrid
+// link, a plain file host): no torrent, so no swarm to find. YouTube
+// (`ytId`) and external-player (`externalUrl`) streams carry no `url` and
+// are never one.
+const isDirectLink = (stream) => (
+    typeof stream.infoHash !== 'string' && typeof stream.url === 'string' && /^https?:\/\//i.test(stream.url)
+);
+
 // The keys every ranking is built from, each higher-is-better, read from an
 // entry and the ranking's context { screen, picks, onDevice }.
 const RANK_KEYS = {
@@ -284,8 +292,13 @@ const RANK_KEYS = {
         const index = picks.findIndex((p) => p.entry === entry);
         return index === -1 ? -Infinity : -index;
     },
-    // How much of this very file is already on this device (0 to 1).
-    onDevice: (entry, { onDevice }) => (typeof onDevice === 'function' ? onDevice(entry.stream) : 0),
+    // How much of the file needs no swarm, 0 to 1: a direct link needs none
+    // at all (it starts as fast as its server answers), a torrent file
+    // counts the share already on this device. A direct link has no seeder
+    // count by nature, so this key, not the swarm's, is where it ranks.
+    noSwarm: (entry, { onDevice }) => (
+        isDirectLink(entry.stream) ? 1 : (typeof onDevice === 'function' ? onDevice(entry.stream) : 0)
+    ),
     swarm: (entry) => swarmMagnitude(entry.quality.seeders),
     // Smaller file first; an unknown size counts as the heaviest.
     lighter: (entry) => -(entry.quality.size || Infinity),
@@ -301,13 +314,13 @@ const RANK_KEYS = {
 //   quality: the highest tier present.
 //   auto:    the tier the screen can show; when it is absent, the highest
 //            (at or above the screen downscales cleanly).
-//   speed:   what starts soonest, deliberately ignoring quality: bytes
-//            already here, then the swarm's magnitude, then the lighter file,
-//            then the raw seeder count.
+//   speed:   what starts soonest, deliberately ignoring quality: what needs
+//            no swarm (a direct link, bytes already here), then the swarm's
+//            magnitude, then the lighter file, then the raw seeder count.
 const PRESET_RANKING = {
     quality: { pool: 'picks', keys: ['continuity', 'tierOrder'] },
     auto: { pool: 'picks', keys: ['continuity', 'fitsScreen', 'tierOrder'] },
-    speed: { pool: 'all', keys: ['continuity', 'onDevice', 'swarm', 'lighter', 'seeders'] },
+    speed: { pool: 'all', keys: ['continuity', 'noSwarm', 'swarm', 'lighter', 'seeders'] },
 };
 
 // THE comparator: the preset picks the keys, the context feeds them.
