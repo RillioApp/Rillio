@@ -45,12 +45,19 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      # This action normally reads the toolchain from its ref name; pinning to a
-      # SHA loses that, so the toolchain input below is required.
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-        with:
-          toolchain: stable
-          targets: wasm32-unknown-unknown
+      # Rust is PINNED by rust-toolchain.toml (wasm32 comes with it). The same
+      # step as ci.yml's desktop job, so this job computes the same rust-cache
+      # key and restores main's warm cache; the runner image's `stable` is
+      # removed because rust-cache hashes every installed toolchain into the
+      # key (see ci.yml's test job).
+      - name: Install the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed" }
+          rustup toolchain uninstall stable
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain uninstall stable failed" }
+          rustup toolchain list
 
       # Cache the cargo registry + each workspace's target dir so a release does
       # not recompile librqbit/tauri/reqwest from scratch every run (that is the

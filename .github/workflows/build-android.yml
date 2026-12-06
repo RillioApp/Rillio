@@ -39,16 +39,28 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      # cache: gradle keeps the Gradle distribution (8.14.3) and the AGP/Kotlin
+      # dependency jars between runs instead of downloading them every build.
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            apps/desktop/src-tauri/gen/android/**/*.gradle*
+            apps/desktop/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties
 
-      # One Rust target per packaged ABI, plus wasm32 for the core.
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-        with:
-          toolchain: stable
-          targets: wasm32-unknown-unknown, aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+      # Rust is PINNED by rust-toolchain.toml (wasm32 comes with it); add one
+      # target per packaged ABI to THAT toolchain. The runner image's
+      # preinstalled `stable` is removed because nothing builds with it and
+      # rust-cache hashes every installed toolchain into its key: each stable
+      # or patch release on the image threw the warm cache away.
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          rustup toolchain uninstall stable
+          rustup toolchain list
 
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
@@ -95,10 +107,27 @@ jobs:
           cargo tauri --version
           wasm-pack --version
 
+      # Same wasm-core cache as ci.yml's desktop job (see the comment there),
+      # keyed on the core's inputs. Skipped on a tag: a release always builds
+      # its wasm from source.
+      - name: Restore the wasm core
+        id: wasm
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            crates/core-web/rillio_core_web_bg.wasm
+            crates/core-web/rillio_core_web.js
+            crates/core-web/bridge.js
+            crates/core-web/worker.js
+            crates/core-web/wasm_build
+          key: wasm-core-${{ runner.os }}-wasm-pack-0.13.1-${{ hashFiles('crates/core/**', 'crates/core-web/**', 'crates/derive/**', 'crates/watched-bitfield/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'pnpm-lock.yaml') }}
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build wasm core
+        if: steps.wasm.outputs.cache-hit != 'true'
         run: pnpm build:wasm
 
       - name: Build web app
