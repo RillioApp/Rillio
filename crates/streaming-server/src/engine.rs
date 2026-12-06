@@ -2,10 +2,15 @@
 //! the whole server: DHT + injected trackers for peer discovery and batched
 //! disk writes.
 //!
-//! Incoming connections (owner decision 2026-12-04): accepted by default,
-//! but only while someone wants a torrent's bytes (a player reading it, an
-//! add in progress, an explicit "download to cache"; [`Engine::wanted_now`])
-//! and only for those torrents. A listener (and a UPnP request to the router)
+//! Incoming connections: OFF by default (owner 2026-12-06,
+//! [`crate::types::INCOMING_DEFAULT`]), offered on the player's
+//! slow-download screen and in Settings. Why off: the gain is unmeasured on
+//! the owner's network; Windows Firewall prompts on first use; anyone in the
+//! swarm can then connect and download from this machine, with upload
+//! uncapped. Once the user turns them on, they are accepted only while
+//! someone wants a torrent's bytes (a player reading it, an add in progress,
+//! an explicit "download to cache"; [`Engine::wanted_now`]) and only for
+//! those torrents. A listener (and a UPnP request to the router)
 //! exists from the moment a stream starts until shortly after nothing is
 //! wanted, so an idle Rillio has no open port. While it is open, the address
 //! and port are listed in tracker, DHT and peer-exchange answers for the

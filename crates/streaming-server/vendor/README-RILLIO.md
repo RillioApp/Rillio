@@ -21,6 +21,13 @@ needs both directions on a running session and a per-torrent scope. Those
 two options are now refused at construction (an error naming
 `set_incoming`), rather than half-honoured.
 
+Default (owner 2026-12-06): OFF for a user who never chose
+(`INCOMING_DEFAULT` in the server's types.rs), offered on the player's
+slow-download screen and in Settings. Why: the gain is unmeasured on the
+owner's network; Windows Firewall prompts on first use; anyone in the
+swarm can connect and download, with upload uncapped. The mechanism below
+is unchanged; it runs once the user turns incoming on.
+
 `Session::set_incoming(Some(IncomingConfig) | None, open_for)` moves the
 session between two states:
 
