@@ -1,0 +1,36 @@
+[package]
+name = "qwen3-tts-gpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Qwen3-TTS 0.6B on CubeCL over wgpu (Vulkan/DX12/Metal), f16 weights: replayed frame graph, stateful codec decoder, a cpu|gpu-wgpu engine."
+
+# Its own workspace: cubecl/wgpu stay out of the desktop app's lock until the integration slice.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1"
+candle-core = "0.11.1"
+cubecl = { version = "=0.11.4", features = ["wgpu"] }
+# The vendored crate's upload counters (gpu.rs device_writes; NEURAWEAVE PATCH in compute/stream.rs): the same crate
+# cubecl's `wgpu` feature links, named directly for its counters.
+# `vk-priority`: NEURAWEAVE_VK_QUEUE_PRIORITY (vendor backend/wgsl.rs), off unless that variable is set.
+cubecl-wgpu = { version = "=0.11.4", features = ["vk-priority"] }
+half = { version = "2", features = ["bytemuck"] }
+hound = "3.5"
+memmap2 = "0.9"
+qwen3-tts = { path = "../qwen3-tts" }
+safetensors = "0.7"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = 3
+
+# THE GENERATED-SHADER CACHE's hook (crates/vendor/README.md): cubecl-wgpu 0.11.4 with one patched file. The vendored
+# crate must be the version the lock resolves; qwen3-tts-gpu kernel_cache.rs tests hold it (an upgrade fails there).
+[patch.crates-io]
+cubecl-wgpu = { path = "../vendor/cubecl-wgpu" }

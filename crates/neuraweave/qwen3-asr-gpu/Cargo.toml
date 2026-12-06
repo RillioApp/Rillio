@@ -1,0 +1,33 @@
+[package]
+name = "qwen3-asr-gpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Qwen3-ASR-0.6B on CubeCL over wgpu (Vulkan/DX12), f16 weights: the audio encoder and the text decoder on the TTS core's kernels, one recorded decode step replayed per token."
+
+# Its own workspace, as qwen3-tts-gpu: cubecl/wgpu stay out of the desktop app's lock until the
+# integration slice.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.11.1"
+cubecl = { version = "=0.11.4", features = ["wgpu"] }
+half = { version = "2", features = ["bytemuck"] }
+hound = "3.5"
+qwen3-asr = { path = "../qwen3-asr" }
+# The shared GPU layer: device buffers, checkpoint mapping, the Qwen3 decode kernels, the tiled GEMM.
+qwen3-tts-gpu = { path = "../qwen3-tts-gpu" }
+safetensors = "0.7"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = 3
+
+# THE GENERATED-SHADER CACHE's hook (crates/vendor/README.md): cubecl-wgpu 0.11.4 with one patched file. The vendored
+# crate must be the version the lock resolves; qwen3-tts-gpu kernel_cache.rs tests hold it (an upgrade fails there).
+[patch.crates-io]
+cubecl-wgpu = { path = "../vendor/cubecl-wgpu" }
