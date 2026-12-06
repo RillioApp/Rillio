@@ -2,12 +2,13 @@
 
 /**
  * "Up next" card (poster + dual CTA). Restyled onto Tailwind tokens + the kit Button;
- * the countdown trigger lives in Player, and the animationEnd -> focus("Watch now")
- * handoff, the hideSpoilers poster blur and the icon fallback are preserved. Kept as a
- * bespoke card (not a toast): it needs a poster, two actions and autofocus.
+ * the countdown trigger lives in Player, and the hideSpoilers poster blur and the icon
+ * fallback are preserved. Kept as a bespoke card (not a toast): it needs a poster, two
+ * actions and autofocus. It lives in the player's prompt region (PromptStack), which
+ * places it and animates it in; "Watch now" takes focus when it appears.
  */
 
-import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X, Play } from 'lucide-react';
 import { useProfile } from 'rillio/common';
@@ -29,7 +30,6 @@ const NextVideoPopup = ({ className, metaItem, nextVideo, onDismiss, onNextVideo
     const profile = useProfile();
     const blurPosterImage = profile.settings.hideSpoilers && metaItem.type === 'series';
     const watchNowButtonRef = useRef<HTMLElement>(null);
-    const [animationEnded, setAnimationEnded] = useState(false);
     const videoName = useMemo(() => {
         const title = (nextVideo && nextVideo.title) || (metaItem && metaItem.title);
         return nextVideo !== null &&
@@ -39,9 +39,6 @@ const NextVideoPopup = ({ className, metaItem, nextVideo, onDismiss, onNextVideo
             :
             title;
     }, [metaItem, nextVideo]);
-    const onAnimationEnd = useCallback(() => {
-        setAnimationEnded(true);
-    }, []);
     const renderPosterFallback = useCallback(() => {
         if (metaItem === null || typeof metaItem.type !== 'string') {
             return null;
@@ -61,16 +58,13 @@ const NextVideoPopup = ({ className, metaItem, nextVideo, onDismiss, onNextVideo
             onNextVideoRequested();
         }
     }, [onNextVideoRequested]);
+    // preventScroll: the region is still sliding in; focusing must not move
+    // anything to bring the button into view.
     useLayoutEffect(() => {
-        if (animationEnded === true && watchNowButtonRef.current !== null) {
-            watchNowButtonRef.current.focus();
-        }
-    }, [animationEnded]);
+        watchNowButtonRef.current?.focus({ preventScroll: true });
+    }, []);
     return (
-        <div
-            className={cn('flex min-h-[13rem] w-[38rem] flex-row overflow-hidden animate-in fade-in-0 slide-in-from-right-[42rem] duration-500 ease-in', className)}
-            onAnimationEnd={onAnimationEnd}
-        >
+        <div className={cn('flex min-h-[13rem] w-[38rem] max-w-full flex-row overflow-hidden', className)}>
             <div className={'flex flex-[1_1_25%] items-center justify-center bg-(--overlay-color)'}>
                 <Image
                     className={cn('h-full w-full flex-none object-cover object-center', blurPosterImage && 'blur-[0.5rem]')}

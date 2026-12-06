@@ -38,6 +38,7 @@ import useCacheMetadata from './useCacheMetadata';
 import NextEpisodePreloadPrompt from './NextEpisodePreloadPrompt';
 import { useSkipSegments, activeSegment } from './skipIntro';
 import SkipPill from './SkipPill/SkipPill';
+import PromptStack, { PromptSlot, PROMPT_PANEL } from './PromptStack/PromptStack';
 import { pickAudioTrack } from './smartTracks';
 import useVideo from './useVideo';
 import useSubtitles from './useSubtitles';
@@ -73,12 +74,6 @@ const INDICATOR_LAYER = 'absolute bottom-40 left-0 right-0 z-0';
 // The house floating-panel material (identical to every app menu/dialog): glass-panel
 // fill + a border-line hairline + shadow-elevated + the glass blur token, plus this
 // layer's fixed bottom-right placement.
-// Whether an event target sits inside the body-portalled sonner toaster. Used by
-// the immersion handlers: the toaster is OUTSIDE the player container, so pointer
-// moves onto/off toasts look like leaving/entering the player.
-const isInToaster = (node: EventTarget | null): boolean =>
-    node instanceof Element && node.closest('[data-sonner-toaster]') !== null;
-
 const MENU_LAYER = 'player-immersion-fade absolute bottom-(--player-chrome-clearance) left-auto right-16 top-auto z-0 max-h-[calc(100%-13rem)] max-w-[calc(100%-4rem)] overflow-auto rounded-card border border-line bg-glass-panel shadow-elevated backdrop-blur-(--glass-blur) [@media(orientation:portrait)_and_(max-width:640px)]:bottom-44 [@media(orientation:portrait)_and_(max-width:640px)]:right-10';
 
 // Replaced by smartTracks.pickAudioTrack: find-first took whatever the muxer
@@ -154,6 +149,9 @@ const Player = () => {
     const menusOpen = React.useMemo(() => {
         return optionsMenuOpen || subtitlesMenuOpen || audioMenuOpen || speedMenuOpen || statisticsMenuOpen || sideDrawerOpen || nextVideoPopupOpen;
     }, [optionsMenuOpen, subtitlesMenuOpen, audioMenuOpen, speedMenuOpen, statisticsMenuOpen, sideDrawerOpen, nextVideoPopupOpen]);
+    // The panels that occupy the prompt region's corner. The up-next card is
+    // not one of them: it is a prompt in that region itself.
+    const cornerPanelOpen = optionsMenuOpen || subtitlesMenuOpen || audioMenuOpen || speedMenuOpen || statisticsMenuOpen || sideDrawerOpen;
 
     // Real blurred video behind the open panels: mpv renders in a native window
     // the WebView's backdrop-filter cannot see, so the shell snapshots the frame
@@ -300,17 +298,6 @@ const Player = () => {
         shadowStreamUrl,
         selectedExtraSubtitleTrackUrl,
     );
-
-    // Mirror the chrome's visibility onto <html>, the same way WindowControls
-    // publishes `window-fullscreen`. The toast layer is portalled to <body>, so
-    // the `.player-container[data-immersed]` cascade cannot reach it; this is the
-    // only signal it can see to lift clear of the control bar. Cleared on unmount
-    // so leaving the player never strands the class (the toaster outlives it).
-    React.useEffect(() => {
-        const root = document.documentElement;
-        root.classList.toggle('player-chrome-visible', !overlayHidden);
-        return () => root.classList.remove('player-chrome-visible');
-    }, [overlayHidden]);
 
     const nextVideoPopupDismissed = React.useRef(false);
     const defaultAudioTrackSelected = React.useRef(false);
@@ -555,56 +542,42 @@ const Player = () => {
         setImmersedDebounced(true);
     }, []);
 
-    const onContainerMouseMove = React.useCallback(() => {
-        // Unconditional restart: the old immersePrevented hover-keepalive is gone,
-        // the countdown always runs (see the 4s debounce note above).
+    // While the pointer rests ON a prompt, HOLD the chrome visible (cancel the
+    // 4s idle countdown outright, do not just restart it). The prompt region
+    // settles down when the chrome hides, so a running countdown would drop
+    // the prompt out from under a resting cursor; the move that follows would
+    // wake the chrome and lift it back, over and over. The countdown restarts
+    // the moment the pointer leaves the region.
+    const promptHold = React.useRef(false);
+    const onPromptHoldChange = React.useCallback((holding: boolean) => {
+        promptHold.current = holding;
         setImmersed(false);
-        setImmersedDebounced(true);
+        if (holding) {
+            setImmersedDebounced.cancel();
+        } else {
+            setImmersedDebounced(true);
+        }
     }, []);
 
-    const onContainerMouseLeave = React.useCallback((event: React.MouseEvent) => {
-        // Moving onto a toast is NOT leaving the player. The toaster is portalled
-        // to <body>, so the pointer entering it fires this leave handler; immersing
-        // here drops the toast out from under the cursor (the chrome-clearance
-        // offset animates away), the container underneath gets boundary/move
-        // events, the chrome comes back, the toast lifts back under the cursor -
-        // an infinite 200ms flicker. Treat it as ordinary activity instead; the
-        // toaster hover-hold effect below keeps the chrome up from there.
-        if (isInToaster(event.relatedTarget)) {
-            setImmersed(false);
-            setImmersedDebounced(true);
-            return;
+    const onContainerMouseMove = React.useCallback((event: React.MouseEvent) => {
+        // Unconditional restart: the old immersePrevented hover-keepalive is gone,
+        // the countdown always runs (see the 4s debounce note above), except
+        // while the pointer rests on a prompt (see onPromptHoldChange). A prompt
+        // that leaves from under the pointer sends no pointerleave, so a move
+        // outside the region ends a hold too.
+        if (promptHold.current && !(event.target instanceof Element && event.target.closest('[data-prompt]') !== null)) {
+            promptHold.current = false;
         }
+        setImmersed(false);
+        if (!promptHold.current) {
+            setImmersedDebounced(true);
+        }
+    }, []);
+
+    const onContainerMouseLeave = React.useCallback(() => {
+        promptHold.current = false;
         setImmersedDebounced.cancel();
         setImmersed(true);
-    }, []);
-
-    // While the pointer rests ON a toast, HOLD the chrome visible (cancel the 4s
-    // idle countdown outright, do not just restart it): a stationary cursor gets
-    // no further events, so a running countdown would expire, drop the toast out
-    // from under it and start the same flicker loop the mouseleave guard above
-    // prevents. The countdown restarts the moment the pointer leaves the toaster.
-    // Document-level delegation because the toaster lives outside this tree and
-    // outlives it.
-    React.useEffect(() => {
-        const onOver = (event: MouseEvent) => {
-            if (isInToaster(event.target) && !isInToaster(event.relatedTarget)) {
-                setImmersedDebounced.cancel();
-                setImmersed(false);
-            }
-        };
-        const onOut = (event: MouseEvent) => {
-            if (isInToaster(event.target) && !isInToaster(event.relatedTarget)) {
-                setImmersed(false);
-                setImmersedDebounced(true);
-            }
-        };
-        document.addEventListener('mouseover', onOver);
-        document.addEventListener('mouseout', onOut);
-        return () => {
-            document.removeEventListener('mouseover', onOver);
-            document.removeEventListener('mouseout', onOut);
-        };
     }, []);
 
     // Keyboard input is user activity too: any key while the route is focused
@@ -1283,41 +1256,49 @@ const Player = () => {
                 videoState={video.state}
                 disabled={subtitlesMenuOpen}
             />
-            {
-                // Not gated on the chrome: the pill exists precisely for the
-                // faded-out mid-intro moment. Menus take priority over it (they
-                // occupy its corner), and casting has no local seek to serve.
-                skipTarget !== null && !menusOpen && !casting ?
-                    <SkipPill
-                        segment={skipTarget}
-                        onSkip={(segment) => onSeekRequested(Math.round(segment.endSec * 1000))}
-                    />
-                    :
-                    null
-            }
-            {
-                nextVideoPopupOpen ?
+            {/*
+              * One region for every prompt in the bottom-right corner (see
+              * PromptStack): it places them, orders them by urgency, lifts them
+              * above the control bar with the chrome, and takes the toasts raised
+              * while the player is open. It steps aside while a corner menu or
+              * the episode drawer is open (they occupy the same corner).
+              */}
+            <PromptStack
+                raised={!overlayHidden}
+                hidden={cornerPanelOpen}
+                onHoldChange={onPromptHoldChange}
+            >
+                {/* Not gated on the chrome: the pill exists precisely for the
+                  * faded-out mid-intro moment. Casting has no local seek to serve. */}
+                <PromptSlot id={'skip'} urgency={'timeBound'} when={skipTarget !== null && !casting}>
+                    {
+                        skipTarget !== null ?
+                            <SkipPill
+                                segment={skipTarget}
+                                onSkip={(segment) => onSeekRequested(Math.round(segment.endSec * 1000))}
+                            />
+                            :
+                            null
+                    }
+                </PromptSlot>
+                <PromptSlot id={'up-next'} urgency={'timeBound'} when={nextVideoPopupOpen}>
                     <NextVideoPopup
-                        className={MENU_LAYER}
+                        className={PROMPT_PANEL}
                         metaItem={player.metaItem !== null && player.metaItem.type === 'Ready' ? player.metaItem.content : null}
                         nextVideo={player.nextVideo}
                         onDismiss={onDismissNextVideoPopup}
                         onNextVideoRequested={onNextVideoRequested}
                     />
-                    :
-                    null
-            }
-            {
-                nextEpisodePreload.promptVisible && !menusOpen && error === null ?
+                </PromptSlot>
+                {/* Only with the chrome: an offer with minutes left on it should
+                  * not sit over the film the whole time. */}
+                <PromptSlot id={'preload'} urgency={'offer'} when={nextEpisodePreload.promptVisible && !overlayHidden && error === null}>
                     <NextEpisodePreloadPrompt
                         onAccept={nextEpisodePreload.accept}
                         onDismiss={nextEpisodePreload.dismiss}
-                        onMouseMove={onBarMouseMove}
-                        onMouseOver={onBarMouseMove}
                     />
-                    :
-                    null
-            }
+                </PromptSlot>
+            </PromptStack>
             {/*
               * The five player menu-layers below (Statistics / Subtitles / Audio / Speed /
               * Options) stay hand-rolled state-driven <div> panels rather than a menu/popover

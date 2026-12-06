@@ -524,23 +524,6 @@ svg {
     overflow: visible;
 }
 
-/* Lift the toast clear of the player's control bar while the chrome is up.
- * The toast layer is portalled to <body> (it has to be - see ToastProvider), so
- * the player's immersion cascade below cannot reach it and it would sit right on
- * the control bar's right-hand icon cluster. The Player mirrors its chrome state
- * onto <html> for exactly this reason; when the chrome fades out the toast drops
- * back to sonner's own offset, timed with the same 200ms fade.
- * Sonner sets `bottom: var(--offset-bottom)` from its stylesheet but writes
- * --offset-bottom INLINE, so overriding the variable would lose to the inline
- * style: override `bottom` itself. This selector is (0,3,1), which beats both
- * sonner's (0,2,0) rule and its (0,2,0) mobile-offset media query. */
-html.player-chrome-visible [data-sonner-toaster][data-y-position='bottom'] {
-    bottom: var(--player-chrome-clearance);
-}
-[data-sonner-toaster][data-y-position='bottom'] {
-    transition: bottom 200ms var(--ease-smooth);
-}
-
 /* Root document sizing + behavior (ported from App/styles.less html/body/#app,
  * re-expressed on semantic tokens). The html font stack keeps its EXACT original
  * ordering on purpose: TwemojiFlags must precede the generic `sans-serif` (a

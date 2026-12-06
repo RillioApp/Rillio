@@ -17,6 +17,8 @@
  *    default (checkmark / close / about / warning).
  *  - action { label, onSelect } -> Sonner { label, onClick }.
  *  - onClose fires on dismiss/auto-close with the legacy {type,dataset,...} payload.
+ *  - while the player is open its prompt region draws the toasts instead of
+ *    sonner (claimToastSink below); callers cannot tell the difference.
  */
 
 import React, { createElement, type ReactNode } from 'react';
@@ -61,6 +63,33 @@ const TOAST_ICON: Record<string, LucideIcon> = {
 // Module-level filters, mirroring the closure array in the legacy provider.
 const filters: ToastFilter[] = [];
 
+const { createCloseOnce } = require('./toastLifecycle');
+
+type ToastLifecycle = { isClosed: () => boolean; close: () => boolean };
+
+// A toast handed to the sink (see claimToastSink).
+export type SinkToast = {
+    id: string;
+    item: ToastItem;
+    durationMs: number;
+    lifecycle: ToastLifecycle;
+};
+
+export type ToastSink = {
+    add: (toast: SinkToast) => void;
+    has: (id: string) => boolean;
+    // Closes the toast (its onClose fires) and takes it down.
+    remove: (id: string) => void;
+    clear: () => void;
+    // Gives up every open toast with the time it has left.
+    drain: () => { toast: SinkToast; remainingMs: number }[];
+};
+
+let sink: ToastSink | null = null;
+let sinkSeq = 0;
+// Sink toast id -> sonner id, for toasts moved to sonner on release.
+const forwarded = new Map<string | number, string | number>();
+
 function iconFor(item: ToastItem): ReactNode {
     const name = typeof item.icon === 'string' && item.icon.length > 0
         ? item.icon
@@ -88,84 +117,133 @@ const toastApi = {
             return null;
         }
         const duration = typeof item.timeout === 'number' && !isNaN(item.timeout) ? item.timeout : DEFAULT_TIMEOUT;
-        const kind = item.type === 'alert' ? 'warning' : (item.type ?? 'success');
-        const emitter: (message: ReactNode, data?: Record<string, unknown>) => string | number =
-            kind === 'warning' ? sonnerToast.warning
-                : kind === 'error' ? sonnerToast.error
-                    : kind === 'info' ? sonnerToast.info
-                        : sonnerToast.success;
-
-        // The legacy contract's item.onSelect makes the WHOLE toast a click target
-        // (the shell's "update available - click to install" rides on it). Sonner
-        // has no toast-level onClick, so a full-bleed overlay goes in with the
-        // title: the toast <li> is positioned, so inset-0 covers all of it. This
-        // was declared in the type and then never wired - the update toast shipped
-        // as a dead click the first release toasts were visible at all.
-        // The overlay's handler needs the toast id to dismiss it, but the id only
-        // exists once the emitter returns - a holder bridges the cycle.
-        const handle: { id?: string | number } = {};
-        const activate = () => {
-            invoke('select', item, item.onSelect);
-            if (handle.id !== undefined) sonnerToast.dismiss(handle.id);
-        };
-        const title: ReactNode = typeof item.onSelect === 'function'
-            ? createElement(
-                React.Fragment,
-                null,
-                item.title ?? '',
-                // A real <button>, not an aria-hidden div: this is the ONLY control
-                // on a click-anywhere toast (the update toast has no action button),
-                // so it must be focusable and Enter/Space-activatable or a keyboard/
-                // screen-reader user cannot take the update at all. aria-label names
-                // it from the title since the visible label sits behind it.
-                createElement('button', {
-                    type: 'button',
-                    className: 'absolute inset-0 cursor-pointer appearance-none border-0 bg-transparent p-0',
-                    'aria-label': typeof item.title === 'string' && item.title.length > 0 ? item.title : 'Activate',
-                    onClick: activate,
-                }),
-            )
-            : (item.title ?? '');
-
-        // onClose fires exactly once, however the toast goes (its action, auto-
-        // close, a dismiss or clear, a swipe), and once it has fired the action
-        // is dead. Sonner keeps a closing toast in the DOM, still clickable,
-        // for its exit animation, so without this an action could run AFTER
-        // the close its caller acted on (the next-episode preload starts its
-        // download on close, and its action is Cancel).
-        let closed = false;
-        const close = () => {
-            if (closed) return;
-            closed = true;
-            invoke('close', item, item.onClose);
-        };
-        handle.id = emitter(title, {
-            description: item.message,
-            duration,
-            icon: iconFor(item),
-            // An explicit action button must stay clickable above the overlay.
-            action: item.action
-                ? {
-                    label: item.action.label,
-                    onClick: () => {
-                        if (closed) return;
-                        item.action!.onSelect();
-                        close();
-                    },
-                }
-                : undefined,
-            onDismiss: close,
-            onAutoClose: close,
-        });
-        return handle.id;
+        // Shared by both destinations: see toastLifecycle.js.
+        const lifecycle: ToastLifecycle = createCloseOnce(() => invoke('close', item, item.onClose));
+        if (sink !== null) {
+            const id = `player-toast-${++sinkSeq}`;
+            sink.add({ id, item, durationMs: duration, lifecycle });
+            return id;
+        }
+        return emitToSonner(item, duration, lifecycle);
     },
     remove(id: string | number) {
+        if (sink !== null && typeof id === 'string' && sink.has(id)) {
+            sink.remove(id);
+            return;
+        }
+        const forwardedId = forwarded.get(id);
+        if (forwardedId !== undefined) {
+            forwarded.delete(id);
+            sonnerToast.dismiss(forwardedId);
+            return;
+        }
         sonnerToast.dismiss(id);
     },
     clear() {
+        sink?.clear();
+        forwarded.clear();
         sonnerToast.dismiss();
     },
 };
+
+// A toast's controls, the same whoever draws it. The action and the
+// click-anywhere select are dead once the toast has closed.
+export function runToastAction(toast: SinkToast) {
+    if (toast.lifecycle.isClosed() || toast.item.action === undefined) return;
+    toast.item.action.onSelect();
+    toast.lifecycle.close();
+}
+export function selectToast(toast: SinkToast) {
+    if (toast.lifecycle.isClosed()) return;
+    invoke('select', toast.item, toast.item.onSelect);
+    toast.lifecycle.close();
+}
+export { iconFor as toastIcon };
+
+function emitToSonner(item: ToastItem, duration: number, lifecycle: ToastLifecycle): string | number {
+    const kind = item.type === 'alert' ? 'warning' : (item.type ?? 'success');
+    const emitter: (message: ReactNode, data?: Record<string, unknown>) => string | number =
+        kind === 'warning' ? sonnerToast.warning
+            : kind === 'error' ? sonnerToast.error
+                : kind === 'info' ? sonnerToast.info
+                    : sonnerToast.success;
+
+    // The legacy contract's item.onSelect makes the WHOLE toast a click target
+    // (the shell's "update available - click to install" rides on it). Sonner
+    // has no toast-level onClick, so a full-bleed overlay goes in with the
+    // title: the toast <li> is positioned, so inset-0 covers all of it. This
+    // was declared in the type and then never wired - the update toast shipped
+    // as a dead click the first release toasts were visible at all.
+    // The overlay's handler needs the toast id to dismiss it, but the id only
+    // exists once the emitter returns - a holder bridges the cycle.
+    const handle: { id?: string | number } = {};
+    const activate = () => {
+        if (lifecycle.isClosed()) return;
+        invoke('select', item, item.onSelect);
+        if (handle.id !== undefined) sonnerToast.dismiss(handle.id);
+    };
+    const title: ReactNode = typeof item.onSelect === 'function'
+        ? createElement(
+            React.Fragment,
+            null,
+            item.title ?? '',
+            // A real <button>, not an aria-hidden div: this is the ONLY control
+            // on a click-anywhere toast (the update toast has no action button),
+            // so it must be focusable and Enter/Space-activatable or a keyboard/
+            // screen-reader user cannot take the update at all. aria-label names
+            // it from the title since the visible label sits behind it.
+            createElement('button', {
+                type: 'button',
+                className: 'absolute inset-0 cursor-pointer appearance-none border-0 bg-transparent p-0',
+                'aria-label': typeof item.title === 'string' && item.title.length > 0 ? item.title : 'Activate',
+                onClick: activate,
+            }),
+        )
+        : (item.title ?? '');
+
+    handle.id = emitter(title, {
+        description: item.message,
+        duration,
+        icon: iconFor(item),
+        // An explicit action button must stay clickable above the overlay.
+        action: item.action
+            ? {
+                label: item.action.label,
+                onClick: () => {
+                    if (lifecycle.isClosed()) return;
+                    item.action!.onSelect();
+                    lifecycle.close();
+                },
+            }
+            : undefined,
+        onDismiss: lifecycle.close,
+        onAutoClose: lifecycle.close,
+    });
+    return handle.id;
+}
+
+/**
+ * The player's prompt region claims the toasts while it is mounted, so they
+ * stack with its other prompts instead of overlapping them in the same corner
+ * (PromptStack). One owner at a time: a second claim fails loud. On release
+ * the toasts still open move to sonner with the time they have left, and
+ * their ids keep working for remove().
+ */
+export function claimToastSink(next: ToastSink): () => void {
+    if (sink !== null) {
+        throw new Error('claimToastSink: the toasts already have an owner');
+    }
+    sink = next;
+    return () => {
+        if (sink !== next) return;
+        const live = next.drain();
+        sink = null;
+        for (const { toast, remainingMs } of live) {
+            if (toast.lifecycle.isClosed() || remainingMs <= 0) continue;
+            forwarded.set(toast.id, emitToSonner(toast.item, remainingMs, toast.lifecycle));
+        }
+    };
+}
 
 export type ToastApi = typeof toastApi;
 
