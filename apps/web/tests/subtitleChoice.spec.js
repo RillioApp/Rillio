@@ -201,3 +201,40 @@ describe('mayAutoGenerate (AI subtitles starting on their own)', () => {
         expect(mayAutoGenerate({ hasTracks: false, globalLang: null, choice: null })).toBe(false);
     });
 });
+
+describe('the AI choice (AI subtitles from one audio track, remembered per series)', () => {
+    it('reads back, with or without an audio language', () => {
+        expect(readChoice({ kind: 'ai', audioLanguage: 'eng' })).toEqual({ choice: { kind: 'ai', audioLanguage: 'eng' }, problem: null });
+        expect(readChoice({ kind: 'ai' })).toEqual({ choice: { kind: 'ai', audioLanguage: null }, problem: null });
+    });
+
+    it('outranks the tracks the next episode offers, like Off does', () => {
+        const decision = decideDefault({
+            savedTrack: null,
+            choice: { kind: 'ai', audioLanguage: 'eng' },
+            globalLang: 'eng',
+            embeddedTracks: [embedded('EMBEDDED_1', 'eng')],
+            extraTracks: [],
+            langEquals,
+            pickByLanguage,
+        });
+        expect(decision).toEqual({ action: 'ai', audioLanguage: 'eng', final: true });
+    });
+
+    it('the same source keeps its own saved track first', () => {
+        const decision = decideDefault({
+            savedTrack: { id: 'EMBEDDED_1', embedded: true },
+            choice: { kind: 'ai', audioLanguage: 'eng' },
+            globalLang: null,
+            embeddedTracks: [embedded('EMBEDDED_1', 'eng')],
+            extraTracks: [],
+            langEquals,
+            pickByLanguage,
+        });
+        expect(decision).toMatchObject({ action: 'select', id: 'EMBEDDED_1' });
+    });
+
+    it('starts through the default, not the no-tracks auto-start as well', () => {
+        expect(mayAutoGenerate({ hasTracks: false, globalLang: 'eng', choice: { kind: 'ai', audioLanguage: null } })).toBe(false);
+    });
+});

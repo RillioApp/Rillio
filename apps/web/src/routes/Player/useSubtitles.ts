@@ -28,15 +28,21 @@ type AutoSyncOutcome =
 
 const formatDelaySeconds = (ms: number) => `${ms >= 0 ? '+' : ''}${(ms / 1000).toFixed(2)}`;
 
-// What the shell's AI subtitles worker sends on `subtitles-generate` (src-tauri transcribe.rs).
+// What the shell's AI subtitles worker sends on `subtitles-generate` (src-tauri
+// transcribe.rs). `audioTrack`: the audio track (mpv aid) the transcript is of.
 type GeneratedSegment = { startMs: number, endMs: number, text: string };
 type GenerateEvent =
-    | { kind: 'status', url: string, state: 'downloading' | 'loading' | 'running' | 'done' | 'idle' | 'error', detail: string | null, progress: number | null }
-    | { kind: 'segments', url: string, language: string | null, segments: GeneratedSegment[] };
+    | { kind: 'status', url: string, audioTrack: number, state: 'downloading' | 'loading' | 'running' | 'done' | 'idle' | 'error', detail: string | null, progress: number | null }
+    | { kind: 'segments', url: string, audioTrack: number, language: string | null, segments: GeneratedSegment[] };
 
 // The start's refusal while the speech model is not installed (jest-covered
 // in tests/modelMissing.spec.js).
 const { modelMissingBytes, noGpuMessage } = require('./modelMissing');
+
+// AI subtitles' variants, one transcript per audio track, chosen apart from
+// the track heard (jest-covered in tests/aiVariants.spec.js).
+const { audioTrackAid, reduceVariants, variantRows, addableTracks, aiChoice, variantForChoice, EMPTY_VARIANTS } = require('./aiVariants');
+type AiVariants = { variants: number[], selected: number | null };
 
 const GENERATED_TRACK_ID = 'GENERATED';
 
@@ -139,8 +145,21 @@ const useSubtitles = ({
     }));
     const generateRef = useRef(generate);
     generateRef.current = generate;
-    const generatedSegments = useRef<Map<number, GeneratedSegment>>(new Map());
-    const generatedLang = useRef<string | null>(null);
+    // The variants (audio tracks transcribed) and the one shown, which is
+    // also the one generating; each variant's lines and spoken language are
+    // kept here so switching back shows them at once.
+    const [aiVariants, setAiVariants] = useState<AiVariants>(EMPTY_VARIANTS);
+    const aiVariantsRef = useRef<AiVariants>(aiVariants);
+    const variantSegments = useRef<Map<number, Map<number, GeneratedSegment>>>(new Map());
+    const variantLang = useRef<Map<number, string>>(new Map());
+    const updateVariants = useCallback((action: object): AiVariants => {
+        const next: AiVariants = reduceVariants(aiVariantsRef.current, action);
+        if (next !== aiVariantsRef.current) {
+            aiVariantsRef.current = next;
+            setAiVariants(next);
+        }
+        return next;
+    }, []);
     // Set by a fresh Generate press: select the track as soon as it has lines
     // (it does not exist before the first batch). `pendingFrom` remembers what
     // was selected at the press, so a viewer picking a different track while
@@ -305,9 +324,16 @@ const useSubtitles = ({
             cues === null || cues.trackId !== trackId || typeof current.state.time !== 'number') {
             return;
         }
+        // The speech is the track being HEARD: the one the lines must match.
+        const audioTrack = audioTrackAid(current.state.selectedAudioTrackId);
+        if (audioTrack === null) {
+            toast.show({ type: 'error', title: t('SUBTITLES_AUTO_SYNC_FAILED'), message: t('PLAYER_NO_AUDIO_TRACK'), timeout: 5000 });
+            return;
+        }
         setAutoSyncRunning(true);
         (tauri.core.invoke('subtitles_autosync', {
             url: streamUrl,
+            audioTrack,
             positionMs: current.state.time,
             cues: cues.cues,
         }) as Promise<AutoSyncOutcome>)
@@ -360,10 +386,13 @@ const useSubtitles = ({
             .finally(() => setAutoSyncRunning(false));
     }, [changeDelay, t, toast]);
 
+    // The renderer has one generated track; it shows the selected variant.
     const pushGenerated = useCallback(() => {
+        const aid = aiVariantsRef.current.selected;
+        const segments = aid === null ? undefined : variantSegments.current.get(aid);
         videoRef.current.setGeneratedSubtitles(
-            toVtt(generatedSegments.current.values()),
-            generatedLang.current,
+            toVtt(segments ? segments.values() : []),
+            aid === null ? null : variantLang.current.get(aid) ?? null,
             t('SUBTITLES_GENERATED_LABEL'),
         );
     }, [t]);
@@ -382,27 +411,29 @@ const useSubtitles = ({
         setGenerate((current) => ({ ...current, state: 'idle', progress: null, detail: null }));
     }, []);
 
-    // `manual`: the viewer picked the AI row (an auto-start never asks about
-    // the download, it just does not start). `download`: the viewer said yes
-    // to the model download.
+    // Generates the SELECTED variant (the shell runs one engine at a time: a
+    // start for another track supersedes the running one, saving its lines).
+    // `manual`: the viewer picked AI (an auto-start never asks about the
+    // download, it just does not start). `download`: the viewer said yes to
+    // the model download.
     const startGenerate = useCallback(({ manual, download = false }: { manual: boolean, download?: boolean }) => {
         const tauri = getTauri();
         const url = videoRef.current.state.stream?.url;
-        if (!tauri?.core?.invoke || typeof url !== 'string') return;
-        // Selection is pending until the player REPORTS the generated track
-        // selected (see the stop-on-other-track effect); when the track
-        // already exists (resuming) it is selected right away.
+        const audioTrack = aiVariantsRef.current.selected;
+        if (!tauri?.core?.invoke || typeof url !== 'string' || audioTrack === null) return;
+        // The generated track (the selected variant's lines, possibly none
+        // yet) is shown at once. Selection is pending until the player
+        // REPORTS it selected (see the stop-on-other-track effect).
         selectGeneratedWhenReady.current = true;
         pendingFrom.current = {
             embedded: videoRef.current.state.selectedSubtitlesTrackId,
             extra: videoRef.current.state.selectedExtraSubtitlesTrackId,
         };
-        if (generatedSegments.current.size > 0) {
-            defaultTrackSelected.current = true;
-            videoRef.current.setExtraSubtitlesTrack(GENERATED_TRACK_ID);
-        }
+        pushGenerated();
+        defaultTrackSelected.current = true;
+        videoRef.current.setExtraSubtitlesTrack(GENERATED_TRACK_ID);
         setGenerate((current) => ({ ...current, state: 'loading', progress: null, detail: null }));
-        tauri.core.invoke('subtitles_generate_start', { url, download }).catch((error: unknown) => {
+        tauri.core.invoke('subtitles_generate_start', { url, audioTrack, download }).catch((error: unknown) => {
             const message = String(error);
             const missing = modelMissingBytes(message);
             if (missing !== null) {
@@ -428,12 +459,70 @@ const useSubtitles = ({
             setModelRequest((current) => current === null ? null : { ...current, installing: false, error: shown });
             toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: shown, timeout: 5000 });
         });
-    }, [t, toast]);
+    }, [pushGenerated, t, toast]);
 
     const downloadModel = useCallback(() => {
         setModelRequest((current) => current === null ? null : { ...current, installing: true, progress: 0, error: null });
         startGenerate({ manual: true, download: true });
     }, [startGenerate]);
+
+    // An explicit AI pick is remembered for the series: "AI" and the audio
+    // language of the variant (an automatic start records nothing).
+    const rememberAi = useCallback((aid: number) => {
+        streamStateChanged({ subtitleTrack: null, subtitleChoice: aiChoice(videoRef.current.state.audioTracks, aid) });
+    }, [streamStateChanged]);
+
+    // Shows and generates variant `aid` after the variants changed (`from`
+    // is the variant shown before). Never touches the audio heard.
+    const showVariant = useCallback((from: number | null, manual: boolean) => {
+        const { selected } = aiVariantsRef.current;
+        if (selected === null) return;
+        if (manual) rememberAi(selected);
+        const running = ['downloading', 'loading', 'running'].includes(generateRef.current.state);
+        if (selected === from && running) {
+            // Already the one generating: just show it again.
+            pushGenerated();
+            selectGeneratedWhenReady.current = true;
+            pendingFrom.current = {
+                embedded: videoRef.current.state.selectedSubtitlesTrackId,
+                extra: videoRef.current.state.selectedExtraSubtitlesTrackId,
+            };
+            defaultTrackSelected.current = true;
+            videoRef.current.setExtraSubtitlesTrack(GENERATED_TRACK_ID);
+            return;
+        }
+        startGenerate({ manual, download: generateRef.current.state === 'downloading' });
+    }, [pushGenerated, rememberAi, startGenerate]);
+
+    // A variant row in the menu.
+    const selectAiVariant = useCallback((aid: number) => {
+        const from = aiVariantsRef.current.selected;
+        updateVariants({ type: 'select', aid });
+        showVariant(from, true);
+    }, [showVariant, updateVariants]);
+
+    // A track from the "+" picker: added, selected and started. Also the
+    // series' AI default (`manual` false: started, not recorded).
+    const addAiVariant = useCallback((aid: number, manual = true) => {
+        const from = aiVariantsRef.current.selected;
+        updateVariants({ type: 'add', aid });
+        showVariant(from, manual);
+    }, [showVariant, updateVariants]);
+
+    // The AI language row (or an automatic start): the selected variant, or
+    // the playing track's when there is none yet.
+    const startAi = useCallback((manual: boolean) => {
+        const from = aiVariantsRef.current.selected;
+        const playing = audioTrackAid(videoRef.current.state.selectedAudioTrackId);
+        const next = updateVariants({ type: 'pick-ai', playing });
+        if (next.selected === null) {
+            if (manual) {
+                toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: t('PLAYER_NO_AUDIO_TRACK'), timeout: 5000 });
+            }
+            return;
+        }
+        showVariant(from === next.selected ? from : null, manual);
+    }, [showVariant, t, toast, updateVariants]);
 
     const closeModelRequest = useCallback(() => setModelRequest(null), []);
 
@@ -469,28 +558,17 @@ const useSubtitles = ({
         if (autoStarted.current || !generate.supported || generate.state !== 'idle') return;
         if (!mayAutoGenerate({ hasTracks, globalLang: settings.subtitlesLanguage, choice: storedChoice.choice })) return;
         if (video.state.time - loadTime.current < 3000) return;
+        // The track to transcribe must be known (mpv reports it on load).
+        if (audioTrackAid(video.state.selectedAudioTrackId) === null) return;
         autoStarted.current = true;
-        startGenerate({ manual: false });
-    }, [generate.supported, generate.state, hasTracks, settings.subtitlesLanguage, storedChoice.choice, startGenerate, video.state.stream, video.state.time]);
+        startAi(false);
+    }, [generate.supported, generate.state, hasTracks, settings.subtitlesLanguage, storedChoice.choice, startAi, video.state.selectedAudioTrackId, video.state.stream, video.state.time]);
 
-    // The "Generate with AI" row behaves like a language: pick it to start
-    // (or, while a run is in flight, to come back to its track). Stopping is
-    // picking any other language, handled below.
-    const selectGenerate = useCallback(() => {
-        const { state } = generateRef.current;
-        if (state === 'idle' || state === 'error' || state === 'done') {
-            startGenerate({ manual: true });
-        } else if (generatedSegments.current.size > 0 &&
-            videoRef.current.state.selectedExtraSubtitlesTrackId !== GENERATED_TRACK_ID) {
-            selectGeneratedWhenReady.current = true;
-            pendingFrom.current = {
-                embedded: videoRef.current.state.selectedSubtitlesTrackId,
-                extra: videoRef.current.state.selectedExtraSubtitlesTrackId,
-            };
-            defaultTrackSelected.current = true;
-            videoRef.current.setExtraSubtitlesTrack(GENERATED_TRACK_ID);
-        }
-    }, [startGenerate]);
+    // The AI row behaves like a language: pick it to start (or, while a run
+    // is in flight, to come back to its track). Stopping is picking any
+    // other language, handled below. Which audio track it transcribes is
+    // its variant (selectAiVariant / addAiVariant).
+    const selectGenerate = useCallback(() => startAi(true), [startAi]);
 
     // The shell's status / line batches for the CURRENT stream.
     useEffect(() => {
@@ -502,7 +580,11 @@ const useSubtitles = ({
             const payload = event.payload;
             const url = videoRef.current.state.stream?.url;
             if (typeof url !== 'string' || payload.url !== url) return;
+            const { variants, selected } = aiVariantsRef.current;
             if (payload.kind === 'status') {
+                // The run's phase is the selected variant's; a late status
+                // of a run superseded by a switch is not.
+                if (payload.audioTrack !== selected) return;
                 setGenerate((current) => ({ ...current, state: payload.state, progress: payload.progress, detail: payload.detail }));
                 // The download's dialog follows the run: its progress while
                 // downloading, closed once the model is in, the error kept.
@@ -517,12 +599,20 @@ const useSubtitles = ({
                 }
                 return;
             }
+            // Lines belong to their own variant, whichever is shown.
+            if (!variants.includes(payload.audioTrack)) return;
+            let segments = variantSegments.current.get(payload.audioTrack);
+            if (!segments) {
+                segments = new Map();
+                variantSegments.current.set(payload.audioTrack, segments);
+            }
             for (const segment of payload.segments) {
-                generatedSegments.current.set(segment.startMs, segment);
+                segments.set(segment.startMs, segment);
             }
             if (typeof payload.language === 'string') {
-                generatedLang.current = payload.language;
+                variantLang.current.set(payload.audioTrack, payload.language);
             }
+            if (payload.audioTrack !== selected) return;
             pushGenerated();
             if (selectGeneratedWhenReady.current &&
                 videoRef.current.state.selectedExtraSubtitlesTrackId !== GENERATED_TRACK_ID) {
@@ -543,14 +633,15 @@ const useSubtitles = ({
     // A new stream: forget the old transcript and stop the worker. Also the
     // unmount path (leaving the player must not leave the recognizer running).
     useEffect(() => {
-        generatedSegments.current = new Map();
-        generatedLang.current = null;
+        variantSegments.current = new Map();
+        variantLang.current = new Map();
+        updateVariants({ type: 'reset' });
         selectGeneratedWhenReady.current = false;
         // The dialog belongs to the stream it was opened on: the stop below
         // ends its download, which sends no further status to close it.
         setModelRequest(null);
         return () => stopGenerate();
-    }, [video.state.stream, stopGenerate]);
+    }, [video.state.stream, stopGenerate, updateVariants]);
 
     // Picking another track (or OFF) while generating stops the worker: the
     // CPU is not worth a track nobody is reading. Not before the generated
@@ -606,6 +697,22 @@ const useSubtitles = ({
             pickByLanguage: pickSubtitlesTrack,
         });
 
+        if (decision.action === 'ai') {
+            // The series' AI choice: generate from this episode's track in the
+            // remembered audio language (or the playing one), once the audio
+            // tracks are known. Nothing is recorded: it is the default, not a pick.
+            if (!generate.supported) return;
+            const aid = variantForChoice({
+                audioTracks: video.state.audioTracks,
+                audioLanguage: decision.audioLanguage,
+                playing: audioTrackAid(video.state.selectedAudioTrackId),
+                langEquals: langMatches,
+            });
+            if (aid === null) return;
+            defaultTrackSelected.current = true;
+            addAiVariant(aid, false);
+            return;
+        }
         if (decision.action === 'off') {
             if (video.state.selectedSubtitlesTrackId !== null || video.state.selectedExtraSubtitlesTrackId !== null) {
                 video.setSubtitlesTrack(null);
@@ -627,9 +734,13 @@ const useSubtitles = ({
             defaultTrackSelected.current = true;
         }
     }, [
+        addAiVariant,
+        generate.supported,
         player.streamState,
         storedChoice,
         settings.subtitlesLanguage,
+        video.state.audioTracks,
+        video.state.selectedAudioTrackId,
         video.state.extraSubtitlesTracks,
         video.state.selectedExtraSubtitlesTrackId,
         video.state.selectedSubtitlesTrackId,
@@ -808,7 +919,16 @@ const useSubtitles = ({
         onSubtitlesAutoSync: autoSync,
         subtitlesGenerate: generate,
         onSubtitlesGenerateSelect: selectGenerate,
+        aiVariants: variantRows(video.state.audioTracks, aiVariants.variants),
+        aiAddableTracks: addableTracks(video.state.audioTracks, aiVariants.variants),
+        selectedAiVariant: aiVariants.selected,
+        onAiVariantSelect: selectAiVariant,
+        onAiVariantAdd: addAiVariant,
     }), [
+        addAiVariant,
+        aiVariants,
+        selectAiVariant,
+        video.state.audioTracks,
         autoSync,
         generate,
         selectGenerate,

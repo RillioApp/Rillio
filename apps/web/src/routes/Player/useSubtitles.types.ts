@@ -25,9 +25,26 @@ export type SelectedSubtitleTrack = {
     embedded: boolean,
 };
 
+// An audio track as the player reports it (ShellVideo: id `EMBEDDED_<aid>`).
+export type AudioTrack = {
+    id: string,
+    lang: string,
+    label?: string | null,
+};
+
+// An AI variant (aiVariants.js): the audio track `aid` its transcript is of,
+// its language (null when the track carries none) and its position.
+export type AiVariantRow = {
+    aid: number,
+    language: string | null,
+    number: number,
+};
+
 export type VideoSubtitleState = {
     stream: { url?: unknown } | null,
     time: number | null,
+    audioTracks: AudioTrack[],
+    selectedAudioTrackId: string | null,
     subtitlesDelay: number | null,
     subtitlesTracks: SubtitleTrack[],
     selectedSubtitlesTrackId: string | null,
@@ -104,6 +121,14 @@ export type SubtitlesMenuProps = {
     // AI subtitles (the shell's GPU recognizer): shell-only; the row shows the phase.
     subtitlesGenerate: SubtitlesGenerateState,
     onSubtitlesGenerateSelect: () => void,
+    // AI variants: one per audio track transcribed; the "+" picker offers
+    // the rest. Picking one shows (and generates) its transcript; the audio
+    // heard does not change.
+    aiVariants: AiVariantRow[],
+    aiAddableTracks: AiVariantRow[],
+    selectedAiVariant: number | null,
+    onAiVariantSelect: (aid: number) => void,
+    onAiVariantAdd: (aid: number) => void,
     onSubtitlesTrackSelected: (track: SubtitleTrack | null) => void,
     onExtraSubtitlesTrackSelected: (track: SubtitleTrack | null) => void,
     onSubtitlesOffsetChanged: (offset: number) => void,
