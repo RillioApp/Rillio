@@ -27,6 +27,7 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
         nextVideoPopupDurationSelect,
         bingeWatchingToggle,
         nextEpisodePreloadToggle,
+        autoPickSelect,
         playInBackgroundToggle,
         hardwareDecodingToggle,
         gpuVideoProcessingToggle,
@@ -92,6 +93,11 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
                 </Option>
             </Category>
             <Category icon={Play} label={'SETTINGS_SECTION_AUTO_PLAY'}>
+                <Option label={'SETTINGS_AUTO_PICK'} description={'SETTINGS_AUTO_PICK_DESCRIPTION'}>
+                    <SettingsSelect
+                        {...autoPickSelect}
+                    />
+                </Option>
                 <Option label={'AUTO_PLAY'}>
                     <SettingsSwitch
                         {...bingeWatchingToggle}

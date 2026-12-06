@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useCore } from 'rillio/core';
 import { CONSTANTS, languageNames, useLanguageSorting, usePlatform } from 'rillio/common';
 import { getPreloadPromptEnabled, setPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
+import { getAutoPickPreference, setAutoPickPreference, type AutoPickPreference } from 'rillio/common/autoPickPrefs';
 
 const LANGUAGES_NAMES: Record<string, string> = languageNames;
 
@@ -267,6 +268,20 @@ const usePlayerOptions = (profile: Profile) => {
         }
     }), [nextEpisodePreloadEnabled]);
 
+    // What an episode pick plays on its own: web-only too (common/autoPickPrefs).
+    const [autoPickPreference, setAutoPickPreferenceState] = useState<AutoPickPreference>(getAutoPickPreference);
+    const autoPickSelect = useMemo(() => ({
+        options: [
+            { value: 'quality', label: t('SETTINGS_AUTO_PICK_QUALITY') },
+            { value: 'speed', label: t('SETTINGS_AUTO_PICK_SPEED') },
+        ],
+        value: autoPickPreference,
+        onSelect: (value: AutoPickPreference) => {
+            setAutoPickPreference(value);
+            setAutoPickPreferenceState(value);
+        }
+    }), [autoPickPreference, t]);
+
     const playInBackgroundToggle = useMemo(() => ({
         checked: profile.settings.playInBackground,
         onClick: () => {
@@ -377,6 +392,7 @@ const usePlayerOptions = (profile: Profile) => {
         nextVideoPopupDurationSelect,
         bingeWatchingToggle,
         nextEpisodePreloadToggle,
+        autoPickSelect,
         playInBackgroundToggle,
         hardwareDecodingToggle,
         gpuVideoProcessingToggle,

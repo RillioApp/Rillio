@@ -20,6 +20,7 @@ import { ChevronLeft, Puzzle } from 'lucide-react';
 import { Image } from 'rillio/components';
 import { usePlatform, useProfile, useToast } from 'rillio/common';
 import { openModal } from 'rillio/common/modalEvents';
+import { getAutoPickPreference } from 'rillio/common/autoPickPrefs';
 import { Button } from 'rillio/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from 'rillio/components/ui/select';
 import { cn } from 'rillio/components/ui/cn';
@@ -72,6 +73,10 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
     // An episode pick lands here asking to play on its own (see
     // common/episodeAutoPlay); dropping the flag leaves the list, as before.
     const autoPlay = wantsAutoPlay(searchParams);
+    // The viewer's auto-pick preference (Settings), read once per visit of
+    // the page: the preset the streams open on, and so what a pick plays.
+    const [autoPickPreference] = React.useState(getAutoPickPreference);
+    const preset: string = autoPickRules.presetForPreference(autoPickPreference);
     const showList = React.useCallback(() => {
         navigate(location.pathname, { replace: true, state: carryHistoryState(location.state) });
     }, [navigate, location.pathname, location.state]);
@@ -254,7 +259,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                 autoPlay ?
                     <div role="status" className="mx-4 mt-3 flex items-center justify-center gap-3 text-sm text-fg-muted">
                         <span className="size-2 shrink-0 animate-pulse rounded-full bg-accent" />
-                        <span>{t('AUTO_PICK_STARTING')}</span>
+                        <span>{t(autoPickPreference === 'speed' ? 'AUTO_PICK_STARTING_FAST' : 'AUTO_PICK_STARTING')}</span>
                         <Button
                             variant="ghost"
                             onClick={showList}
@@ -330,6 +335,8 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                                         streams={filteredStreams}
                                         watching={watching}
                                         autoPick={autoPick}
+                                        preset={preset}
+                                        cached={cachedStreams}
                                         leading={
                                             <CachedStreams
                                                 streams={cachedStreams}

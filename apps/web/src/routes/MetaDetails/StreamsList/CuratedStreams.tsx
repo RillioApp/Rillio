@@ -27,7 +27,8 @@ import { ModalRoute } from 'rillio/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from 'rillio/components/ui/popover';
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from 'rillio/components/ui/command';
 import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
-import { curateStreams, recommendStream, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
+import { curateStreams, recommendStream, onDeviceShare, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
+import type { CachedStream } from './useCachedStreams';
 import { StreamInfoButton } from './StreamInfo';
 import { useRememberedColours, useProbingEnabled, useColourProbes, type Colours, type ColourRecord } from './useStreamColours';
 
@@ -400,18 +401,26 @@ const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
     }, [autoPick, bestKey, recheck]);
 };
 
-const CuratedStreams = ({ streams, leading, watching = null, autoPick = null }: {
+const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, preset: initialPreset, cached = [] }: {
     streams: any[];
     leading?: React.ReactNode;
     // The torrent this title was last played from (the core's lastStream)
     // and the episode on this page: the ranking's continuity term.
     watching?: { infoHash: string, season: number | null, episode: number | null } | null;
     autoPick?: AutoPick | null;
+    // The preset the page opens on: the viewer's auto-pick preference
+    // (autoPick.presetForPreference), so the highlighted stream is the one an
+    // episode pick plays.
+    preset: string;
+    // Files of this title already on this device (useCachedStreams): the
+    // Speed ranking's onDevice key.
+    cached?: CachedStream[];
 }) => {
     const core = useCore();
     const profile = useProfile();
     const screen = useScreenCapability();
-    const [preset, setPreset] = React.useState('auto');
+    const [preset, setPreset] = React.useState(initialPreset);
+    const onDevice = React.useMemo(() => onDeviceShare(cached), [cached]);
     const [allOpen, setAllOpen] = React.useState(false);
 
     // The wanted language IS the core subtitles-language setting (one source of
@@ -497,7 +506,7 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null }: 
     const infoHooks = React.useMemo<InfoHooks>(() => ({ onRead: remember, onOpenChange: setInfoOpen, serverUrl: serverUrl || null }), [remember, serverUrl]);
 
     const curated = React.useMemo(() => curateStreams(streams, lang, colourOf, watching), [streams, lang, colourOf, watching]);
-    const rec = React.useMemo(() => recommendStream(curated, preset, screen, lang), [curated, preset, screen, lang]);
+    const rec = React.useMemo(() => recommendStream(curated, preset, screen, lang, onDevice), [curated, preset, screen, lang, onDevice]);
     const { picks, rest } = curated;
     useAutoPick(autoPick, rec !== null && playHref(rec.entry.stream) !== null ? rec.entry.stream : null);
 

@@ -24,7 +24,7 @@ const PROFILE_KEYS = [
     'schema_version', 'profile', 'library', 'library_recent', 'streams',
     'search_history', 'streaming_server_urls', 'notifications', 'calendar',
     'dismissed_events', 'rillio.displayName', 'rillio.syncLog',
-    'rillio.preloadPrompt.enabled',
+    'rillio.preloadPrompt.enabled', 'rillio.autoPick.preference',
 ];
 
 type Props = {
