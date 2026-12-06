@@ -102,3 +102,19 @@ describe('auto-pick session (wrong-episode guard)', () => {
         expect(pickRequestKey(route('A', 'A', 'k'))).toBe('A@k');
     });
 });
+
+describe('the auto-pick preference', () => {
+    const { presetForPreference, DEFAULT_AUTO_PICK_PREFERENCE } = require('../src/routes/MetaDetails/StreamsList/autoPick');
+    test('Best quality is the default and ranks as Auto (what auto-pick always did)', () => {
+        expect(DEFAULT_AUTO_PICK_PREFERENCE).toBe('quality');
+        expect(presetForPreference('quality')).toBe('auto');
+    });
+    test('Fastest start ranks as Speed', () => {
+        expect(presetForPreference('speed')).toBe('speed');
+    });
+    test('anything else fails loud', () => {
+        expect(() => presetForPreference('fast')).toThrow(/unknown preference/);
+        expect(() => presetForPreference(undefined)).toThrow(/unknown preference/);
+        expect(() => presetForPreference('toString')).toThrow(/unknown preference/);
+    });
+});

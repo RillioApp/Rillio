@@ -162,3 +162,119 @@ describe('continuity: the torrent being watched ranks first when acceptable', ()
         expect(recommendStream(curateStreams([single, other], 'eng', undefined, watching(other.infoHash)), 'auto', SDR_1080_SCREEN, 'eng').entry.stream).toBe(single);
     });
 });
+
+describe('the auto-pick preference: Best quality and Fastest start, one comparator', () => {
+    const { presetForPreference } = require('../src/routes/MetaDetails/StreamsList/autoPick');
+    const { onDeviceShare } = require(modulePath);
+    const pick = (curated, preference, screen = SDR_SCREEN, onDevice) =>
+        recommendStream(curated, presetForPreference(preference), screen, 'eng', onDevice).entry.stream;
+    const watching = (infoHash) => ({ infoHash, season: 1, episode: 3 });
+
+    test('the two modes disagree: quality takes the screen-fit 4K, speed the busier lighter 1080p', () => {
+        const uhd = torrent('Show.S01E03.2160p.WEB-DL.H.265-GRP', { gb: 14, seeders: 12 });
+        const fhd = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 3, seeders: 240 });
+        const curated = curateStreams([uhd, fhd], 'eng');
+        expect(pick(curated, 'quality')).toBe(uhd);
+        expect(pick(curated, 'speed')).toBe(fhd);
+    });
+
+    test('Best quality is exactly the Auto preset (what auto-pick always played)', () => {
+        const uhd = torrent('Show.S01E03.2160p.WEB-DL.H.265-GRP', { gb: 14 });
+        const fhd = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 3, seeders: 900 });
+        const curated = curateStreams([uhd, fhd], 'eng');
+        for (const screen of [SDR_SCREEN, HDR_SCREEN, { hdr: false, resolutionHeight: 1080 }, null]) {
+            expect(recommendStream(curated, presetForPreference('quality'), screen, 'eng'))
+                .toEqual(recommendStream(curated, 'auto', screen, 'eng'));
+        }
+    });
+
+    test('speed: an order of magnitude more seeders beats a lighter file', () => {
+        const lonely = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 1, seeders: 5 });
+        const busy = torrent('Show.S01E03.1080p.BluRay.x264-GRP', { gb: 4, seeders: 80 });
+        expect(pick(curateStreams([lonely, busy], 'eng'), 'speed')).toBe(busy);
+    });
+
+    test('speed: within one magnitude the lighter file wins over a few more seeders', () => {
+        const remux = torrent('Show.S01E03.2160p.REMUX.HEVC-GRP', { gb: 60, seeders: 500 });
+        const web = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 2, seeders: 400 });
+        const curated = curateStreams([remux, web], 'eng');
+        expect(pick(curated, 'speed')).toBe(web);
+        expect(pick(curated, 'quality')).toBe(remux);
+    });
+
+    test('speed: the raw seeder count breaks a tie of magnitude and size', () => {
+        const a = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRPA', { gb: 2, seeders: 30 });
+        const b = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRPB', { gb: 2, seeders: 60 });
+        expect(pick(curateStreams([a, b], 'eng'), 'speed')).toBe(b);
+    });
+
+    test('speed: an unknown seeder count ranks after any known swarm', () => {
+        const unknown = { name: 'Other', description: 'Show.S01E03.1080p.WEB-DL.H.264-GRP 💾 1 GB', infoHash: 'ab'.repeat(20), fileIdx: 0 };
+        const known = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 3, seeders: 1 });
+        expect(pick(curateStreams([unknown, known], 'eng'), 'speed')).toBe(known);
+    });
+
+    test('speed: bytes already on this device beat a bigger swarm; more of the file beats less', () => {
+        const cachedHalf = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 3, seeders: 4 });
+        const cachedMost = torrent('Show.S01E03.720p.WEB-DL.H.264-GRP', { gb: 1, seeders: 2 });
+        const swarm = torrent('Show.S01E03.1080p.BluRay.x264-GRP', { gb: 2, seeders: 900 });
+        const curated = curateStreams([cachedHalf, cachedMost, swarm], 'eng');
+        const onDevice = onDeviceShare([
+            { infoHash: cachedHalf.infoHash.toUpperCase(), fileIdx: 0, downloaded: 50, total: 100 },
+            { infoHash: cachedMost.infoHash, fileIdx: 0, downloaded: 90, total: 100 },
+        ]);
+        expect(pick(curated, 'speed', SDR_SCREEN, onDevice)).toBe(cachedMost);
+        expect(pick(curated, 'speed', SDR_SCREEN, onDeviceShare([]))).toBe(swarm);
+        // Best quality does not read the device: the 1080p tier's biggest
+        // file, as always (the 720p file on device is not even a candidate).
+        const fhdScreen = { hdr: false, resolutionHeight: 1080 };
+        expect(pick(curated, 'quality', fhdScreen, onDevice)).toBe(cachedHalf);
+        expect(pick(curated, 'quality', fhdScreen, onDevice)).toBe(pick(curated, 'quality', fhdScreen));
+    });
+
+    test('continuity leads both modes, ahead of bytes on device and of any swarm', () => {
+        const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 40, seeders: 3 });
+        const cached = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 1, seeders: 5 });
+        const busy = torrent('Show.S01E03.2160p.WEB-DL.H.265-GRP', { gb: 2, seeders: 2000 });
+        const curated = curateStreams([pack, cached, busy], 'eng', undefined, watching(pack.infoHash));
+        const onDevice = onDeviceShare([{ infoHash: cached.infoHash, fileIdx: 0, downloaded: 100, total: 100 }]);
+        expect(pick(curated, 'quality', SDR_SCREEN, onDevice)).toBe(pack);
+        expect(pick(curated, 'speed', SDR_SCREEN, onDevice)).toBe(pack);
+    });
+
+    test('speed stays inside the wanted language', () => {
+        const italian = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP 🇮🇹', { gb: 1, seeders: 3000 });
+        const english = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 3, seeders: 20 });
+        expect(pick(curateStreams([italian, english], 'eng'), 'speed')).toBe(english);
+    });
+
+    test('a stream outside the tiers can be the fastest (its own tile), never the best quality', () => {
+        const sd = torrent('Show.S01E03.480p.WEB-DL.x264-GRP', { gb: 0.3, seeders: 300 });
+        const fhd = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 3, seeders: 250 });
+        const curated = curateStreams([sd, fhd], 'eng');
+        const fast = recommendStream(curated, presetForPreference('speed'), SDR_SCREEN, 'eng');
+        expect(fast.entry.stream).toBe(sd);
+        expect(fast.pickIndex).toBe(-1);
+        expect(fast.candidates.map((c) => c.stream)).toEqual([sd, fhd]);
+        expect(pick(curated, 'quality')).toBe(fhd);
+    });
+
+    test('onDeviceShare credits a file only by torrent AND file index', () => {
+        const share = onDeviceShare([
+            { infoHash: 'AA'.repeat(20), fileIdx: 2, downloaded: 30, total: 120 },
+            { infoHash: 'bb'.repeat(20), fileIdx: undefined, downloaded: 10, total: 10 },
+            { infoHash: 'cc'.repeat(20), fileIdx: 0, downloaded: 0, total: 10 },
+        ]);
+        expect(share({ infoHash: 'aa'.repeat(20), fileIdx: 2 })).toBe(0.25);
+        expect(share({ infoHash: 'aa'.repeat(20), fileIdx: 1 })).toBe(0);
+        expect(share({ infoHash: 'aa'.repeat(20) })).toBe(0);
+        expect(share({ infoHash: 'bb'.repeat(20), fileIdx: 0 })).toBe(0);
+        expect(share({ infoHash: 'cc'.repeat(20), fileIdx: 0 })).toBe(0);
+        expect(share({ url: 'https://example.com/a.mkv' })).toBe(0);
+    });
+
+    test('an unknown preset fails loud', () => {
+        const curated = curateStreams([torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP')], 'eng');
+        expect(() => recommendStream(curated, 'fastest', SDR_SCREEN, 'eng')).toThrow(/unknown preset/);
+    });
+});

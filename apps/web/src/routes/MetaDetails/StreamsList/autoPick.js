@@ -96,4 +96,32 @@ const step = (session, { request, bestKey, now }) => {
     return { session: { ...next, state, finished: true }, action: verdict.verdict, recheckAt: null };
 };
 
-module.exports = { observe, decide, step, pickRequestKey, IDLE, SESSION, AUTO_PICK_SETTLE_MS, AUTO_PICK_MAX_WAIT_MS };
+// The viewer's auto-pick preference (Settings, common/autoPickPrefs) and the
+// streams preset it ranks with (streamQuality.recommendStream, the one
+// comparator). 'quality' is what auto-pick always did (Auto: the best tier the
+// screen can show); 'speed' is the Speed preset (what starts soonest). The
+// streams page opens on the same preset, so what it highlights is what an
+// episode pick plays.
+const AUTO_PICK_PREFERENCES = Object.freeze({ quality: 'auto', speed: 'speed' });
+const DEFAULT_AUTO_PICK_PREFERENCE = 'quality';
+
+const presetForPreference = (preference) => {
+    if (!Object.prototype.hasOwnProperty.call(AUTO_PICK_PREFERENCES, preference)) {
+        throw new Error(`autoPick: unknown preference ${JSON.stringify(preference)}`);
+    }
+    return AUTO_PICK_PREFERENCES[preference];
+};
+
+module.exports = {
+    observe,
+    decide,
+    step,
+    pickRequestKey,
+    presetForPreference,
+    AUTO_PICK_PREFERENCES,
+    DEFAULT_AUTO_PICK_PREFERENCE,
+    IDLE,
+    SESSION,
+    AUTO_PICK_SETTLE_MS,
+    AUTO_PICK_MAX_WAIT_MS,
+};

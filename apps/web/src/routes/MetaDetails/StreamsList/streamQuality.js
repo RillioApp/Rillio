@@ -250,78 +250,128 @@ const curateStreams = (streams, lang, colourOf, watching) => {
     return { picks, rest };
 };
 
-// Choose what a preset recommends (highlighted + what "Watch" plays).
-//   quality: the highest tier present (picks are tier-ordered), pure quality.
-//   speed:   the most-seeded stream of the WHOLE list (picks + rest), pure speed,
-//            deliberately ignoring quality; ties broken by smaller file (lighter
-//            downloads start faster).
-//   auto:    the tier the screen can show; if the exact tier is absent, take the
-//            highest-quality pick (at or above the screen downscales cleanly).
-//            An HDR screen wants a stream KNOWN to be HDR; an SDR screen takes
-//            SDR or unknown (the player tone maps either way).
-// Every preset puts continuity first: within what it accepts, a stream from
-// the torrent the viewer is watching from wins (see `continuity`).
-// Returns { entry, label, tierKey, pickIndex } where pickIndex is the index into
-// picks when the recommendation is one of them, or -1 (speed can recommend a
-// stream outside the curated picks).
-const recommendStream = ({ picks, rest }, preset, screen, lang) => {
-    if (!picks.length && !rest.length) return null;
+// The speed keys read the swarm by its order of magnitude. Measured on this
+// engine (.claude/journal-read/stream-speed/STATUS.md, 2026-12-04): a healthy
+// swarm already fills the download cap most of the time, while a one-seeder
+// swarm may never start. So ten times the seeders is a real difference and
+// 400 against 500 is not; within one magnitude the lighter file wins (the
+// same title at a lower bitrate has fewer bytes to fetch before playback).
+// The base (powers of ten) is chosen, not measured.
+const swarmMagnitude = (seeders) => (
+    typeof seeders === 'number' && seeders >= 0 ? Math.floor(Math.log10(seeders + 1)) : -1
+);
 
-    if (preset === 'speed') {
-        // Fastest within the wanted language when possible; pure seeders otherwise.
-        // The whole pool is speed-ranked (seeders desc, ties broken by the smaller
-        // file - lighter downloads start faster); the head is the recommendation
-        // and the ranked tail feeds the Fastest tile's switch-source control.
-        const all = picks.map((p) => p.entry).concat(rest);
-        const withLang = lang ? all.filter((e) => langScore(e.quality, lang) === 2) : all;
-        const pool = withLang.length ? withLang : all;
-        const bySpeed = (a, b) => {
-            // A connected swarm beats any seeder count on paper.
-            const continued = byContinuity(a, b);
-            if (continued !== 0) return continued;
-            const seeders = (b.quality.seeders || 0) - (a.quality.seeders || 0);
-            if (seeders !== 0) return seeders;
-            const sizeA = a.quality.size || Infinity, sizeB = b.quality.size || Infinity;
-            return sizeA === sizeB ? 0 : sizeA - sizeB;
-        };
-        const ranked = pool.slice().sort(bySpeed);
-        const best = ranked[0];
-        const pickIndex = picks.findIndex((p) => p.entry === best);
-        return { entry: best, label: 'Fastest', tierKey: 'fastest', pickIndex, candidates: ranked };
-    }
-
-    if (!picks.length) return null;
-
-    // The chosen language outranks EVERYTHING: every preset recommends within
-    // the language-matching picks when any exist, and only falls back to the
-    // full pick list when the language simply is not available.
-    const langPicks = lang ? picks.filter((p) => langScore(p.entry.quality, lang) === 2) : picks;
-    const pool = langPicks.length ? langPicks : picks;
-
-    // Both remaining presets rank the pool by continuity first (a pick from
-    // the torrent being watched), then by their own preference; the sort is
-    // stable, so ties keep the pool's tier order.
-    const head = (ranking) => {
-        const chosen = pool.slice().sort((a, b) => byContinuity(a.entry, b.entry) || ranking(a, b))[0];
-        return { entry: chosen.entry, label: chosen.label, tierKey: chosen.tierKey, pickIndex: picks.indexOf(chosen) };
-    };
-
-    if (preset === 'auto' && screen) {
+// The keys every ranking is built from, each higher-is-better, read from an
+// entry and the ranking's context { screen, picks, onDevice }.
+const RANK_KEYS = {
+    // A stream from the torrent being watched (see `continuity`).
+    continuity: (entry) => continuity(entry),
+    // The tier the screen can show (resolution class and colour). An HDR
+    // screen wants a stream KNOWN to be HDR; an SDR screen takes SDR or
+    // unknown (the player tone maps either way). No screen read: no stream
+    // fits, and the tier order decides.
+    fitsScreen: (entry, { screen }) => {
+        if (!screen) return 0;
         const wantHdr = !!screen.hdr;
         const wantRes = screen.resolutionHeight >= 2160 ? 2160 : 1080;
-        // The tier the screen can show; when it is absent the tier order
-        // (highest first) decides, which downscales cleanly.
-        const fitsScreen = (p) => {
-            const q = p.entry.quality;
-            const res = (q.resolution ?? 0) >= 2160 ? 2160 : (q.resolution === 1080 ? 1080 : q.resolution);
-            return res === wantRes && (wantHdr ? q.hdr === true : q.hdr !== true) ? 1 : 0;
-        };
-        return head((a, b) => fitsScreen(b) - fitsScreen(a));
-    }
+        const q = entry.quality;
+        const res = (q.resolution ?? 0) >= 2160 ? 2160 : (q.resolution === 1080 ? 1080 : q.resolution);
+        return res === wantRes && (wantHdr ? q.hdr === true : q.hdr !== true) ? 1 : 0;
+    },
+    // Highest tier first (picks are tier-ordered); a stream outside the
+    // picks comes after every pick.
+    tierOrder: (entry, { picks }) => {
+        const index = picks.findIndex((p) => p.entry === entry);
+        return index === -1 ? -Infinity : -index;
+    },
+    // How much of this very file is already on this device (0 to 1).
+    onDevice: (entry, { onDevice }) => (typeof onDevice === 'function' ? onDevice(entry.stream) : 0),
+    swarm: (entry) => swarmMagnitude(entry.quality.seeders),
+    // Smaller file first; an unknown size counts as the heaviest.
+    lighter: (entry) => -(entry.quality.size || Infinity),
+    seeders: (entry) => entry.quality.seeders || 0,
+};
 
-    // quality (default): the pool is tier-ordered, so its head is the highest
-    // tier available in the chosen language.
-    return head(() => 0);
+// What each preset ranks, and by which keys, in order. Continuity leads every
+// one: a connected swarm with pieces often on disk is both the fastest start
+// and the same release the viewer is already watching, so neither preference
+// has a reason to leave it (it is still only ranked inside the pool, so it
+// never overrides the wanted language). `pool`: 'picks' ranks the tier heads
+// only (the best stream of each tier), 'all' every stream of the title.
+//   quality: the highest tier present.
+//   auto:    the tier the screen can show; when it is absent, the highest
+//            (at or above the screen downscales cleanly).
+//   speed:   what starts soonest, deliberately ignoring quality: bytes
+//            already here, then the swarm's magnitude, then the lighter file,
+//            then the raw seeder count.
+const PRESET_RANKING = {
+    quality: { pool: 'picks', keys: ['continuity', 'tierOrder'] },
+    auto: { pool: 'picks', keys: ['continuity', 'fitsScreen', 'tierOrder'] },
+    speed: { pool: 'all', keys: ['continuity', 'onDevice', 'swarm', 'lighter', 'seeders'] },
+};
+
+// THE comparator: the preset picks the keys, the context feeds them.
+const rankingComparator = (preset, context) => {
+    const ranking = PRESET_RANKING[preset];
+    if (!ranking) throw new Error(`streamQuality: unknown preset ${JSON.stringify(preset)}`);
+    const keys = ranking.keys.map((name) => RANK_KEYS[name]);
+    return (a, b) => {
+        for (const key of keys) {
+            const ka = key(a, context);
+            const kb = key(b, context);
+            if (ka !== kb) return kb > ka ? 1 : -1;
+        }
+        return 0;
+    };
+};
+
+// Choose what a preset recommends (highlighted, what "Watch" plays, and what
+// an episode pick plays on its own): the head of the preset's pool ranked by
+// rankingComparator. The chosen language outranks EVERYTHING: every preset
+// ranks within the language-matching part of its pool when there is one, and
+// only falls back to the whole pool when the language is not available.
+// `onDevice(stream)` (optional) says how much of a stream's file is already
+// on this device, 0 to 1 (see onDeviceShare).
+// Returns { entry, label, tierKey, pickIndex, candidates } where pickIndex is
+// the index into picks when the recommendation is one of them, or -1 (speed
+// can recommend a stream outside the curated picks), and candidates is the
+// ranked pool (the Fastest tile's switch-source list).
+const recommendStream = ({ picks, rest }, preset, screen, lang, onDevice) => {
+    const ranking = PRESET_RANKING[preset];
+    if (!ranking) throw new Error(`streamQuality: unknown preset ${JSON.stringify(preset)}`);
+    const all = ranking.pool === 'all' ? picks.map((p) => p.entry).concat(rest) : picks.map((p) => p.entry);
+    if (!all.length) return null;
+    const withLang = lang ? all.filter((e) => langScore(e.quality, lang) === 2) : all;
+    const pool = withLang.length ? withLang : all;
+    const ranked = pool.slice().sort(rankingComparator(preset, { screen, picks, onDevice }));
+    const best = ranked[0];
+    const pickIndex = picks.findIndex((p) => p.entry === best);
+    if (ranking.pool === 'all') {
+        return { entry: best, label: 'Fastest', tierKey: 'fastest', pickIndex, candidates: ranked };
+    }
+    const pick = picks[pickIndex];
+    return { entry: best, label: pick.label, tierKey: pick.tierKey, pickIndex, candidates: ranked };
+};
+
+// How much of each cached FILE is on this device, as the ranking's onDevice
+// input: `cached` is useCachedStreams' list ({ infoHash, fileIdx, downloaded,
+// total }; entries the server reports an issue on are already left out
+// there). A stream matches only on its torrent AND its file: a stream that
+// leaves the file to the engine's guess is not credited with bytes of a file
+// it might not play.
+const onDeviceShare = (cached) => {
+    const shares = new Map();
+    for (const file of Array.isArray(cached) ? cached : []) {
+        if (typeof file.infoHash !== 'string' || typeof file.fileIdx !== 'number') continue;
+        if (!(file.total > 0) || !(file.downloaded > 0)) continue;
+        shares.set(`${file.infoHash.toLowerCase()}:${file.fileIdx}`, Math.min(1, file.downloaded / file.total));
+    }
+    return (stream) => (
+        typeof stream.infoHash === 'string' && typeof stream.fileIdx === 'number' ?
+            shares.get(`${stream.infoHash.toLowerCase()}:${stream.fileIdx}`) ?? 0
+            :
+            0
+    );
 };
 
 // How many probes one title may spend. A probe can only move a stream out of
@@ -426,6 +476,8 @@ module.exports = {
     fileResolution,
     curateStreams,
     recommendStream,
+    onDeviceShare,
+    PRESET_RANKING,
     probeCandidates,
     PROBES_PER_TITLE,
     flagFor,
