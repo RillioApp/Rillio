@@ -366,6 +366,30 @@ const recommendStream = ({ picks, rest }, preset, screen, lang, onDevice) => {
     return { entry: best, label: pick.label, tierKey: pick.tierKey, pickIndex, candidates: ranked };
 };
 
+// Whether Rillio's own player plays a stream: a torrent, or a direct http(s)
+// link. YouTube (`ytId`), external-player (`externalUrl`) and any other url
+// scheme open elsewhere, or not at all.
+const playsInApp = (stream) => typeof stream.infoHash === 'string' || isDirectLink(stream);
+
+// What auto-pick (an episode pick, binge mode's fallback) plays: the same
+// recommendation as recommendStream, over the same ranking, but chosen only
+// among streams that play inside Rillio's player. This is the ONE place that
+// rule lives. Each tier keeps its own ranked candidates minus the rest (so a
+// tier whose head opens elsewhere falls to its next source); a tier left
+// empty is gone. null when nothing qualifies: the caller opens the list.
+const autoPickStream = ({ picks, rest }, preset, screen, lang, onDevice) => {
+    const playable = {
+        picks: picks
+            .map((p) => {
+                const candidates = p.candidates.filter((c) => playsInApp(c.stream));
+                return candidates.length ? { ...p, entry: candidates[0], candidates } : null;
+            })
+            .filter((p) => p !== null),
+        rest: rest.filter((e) => playsInApp(e.stream)),
+    };
+    return recommendStream(playable, preset, screen, lang, onDevice);
+};
+
 // How much of each cached FILE is on this device, as the ranking's onDevice
 // input: `cached` is useCachedStreams' list ({ infoHash, fileIdx, downloaded,
 // total }; entries the server reports an issue on are already left out
@@ -489,6 +513,8 @@ module.exports = {
     fileResolution,
     curateStreams,
     recommendStream,
+    autoPickStream,
+    playsInApp,
     onDeviceShare,
     PRESET_RANKING,
     probeCandidates,

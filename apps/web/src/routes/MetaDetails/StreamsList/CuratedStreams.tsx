@@ -27,7 +27,7 @@ import { ModalRoute } from 'rillio/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from 'rillio/components/ui/popover';
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from 'rillio/components/ui/command';
 import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
-import { curateStreams, recommendStream, onDeviceShare, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
+import { curateStreams, recommendStream, autoPickStream, onDeviceShare, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
 import type { CachedStream } from './useCachedStreams';
 import { StreamInfoButton } from './StreamInfo';
 import { useRememberedColours, useProbingEnabled, useColourProbes, type Colours, type ColourRecord } from './useStreamColours';
@@ -508,7 +508,10 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, pr
     const curated = React.useMemo(() => curateStreams(streams, lang, colourOf, watching), [streams, lang, colourOf, watching]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, lang, onDevice), [curated, preset, screen, lang, onDevice]);
     const { picks, rest } = curated;
-    useAutoPick(autoPick, rec !== null && playHref(rec.entry.stream) !== null ? rec.entry.stream : null);
+    // Auto-pick plays only what Rillio's own player plays (streamQuality
+    // autoPickStream); with nothing like that it opens the list.
+    const autoRec = React.useMemo(() => autoPickStream(curated, preset, screen, lang, onDevice), [curated, preset, screen, lang, onDevice]);
+    useAutoPick(autoPick, autoRec !== null && playHref(autoRec.entry.stream) !== null ? autoRec.entry.stream : null);
 
     // The automatic probes (the viewer's "Check HDR before playing"): the
     // unknown streams whose answer can change a pick, one at a time.

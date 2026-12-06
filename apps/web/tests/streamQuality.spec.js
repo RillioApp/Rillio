@@ -286,6 +286,38 @@ describe('the auto-pick preference: Best quality and Fastest start, one comparat
         expect(pick(curated, 'quality')).toBe(lonely);
     });
 
+    describe('auto-pick plays only what plays inside Rillio', () => {
+        const { autoPickStream, playsInApp } = require(modulePath);
+        const external = { name: 'Web', description: 'Show.S01E03.1080p.WEB-DL 💾 30 GB', externalUrl: 'https://example.com/watch/s01e03' };
+        const youtube = { name: 'Trailers', description: 'Show.S01E03.1080p', ytId: 'dQw4w9WgXcQ' };
+        const autoPicked = (streams, preference) => {
+            const rec = autoPickStream(curateStreams(streams, 'eng'), presetForPreference(preference), SDR_SCREEN, 'eng');
+            return rec === null ? null : rec.entry.stream;
+        };
+        test.each(['quality', 'speed'])('a lone external stream: nothing is auto-played (%s)', (preference) => {
+            expect(autoPicked([external], preference)).toBeNull();
+            // The page itself still shows it.
+            expect(recommendStream(curateStreams([external], 'eng'), presetForPreference(preference), SDR_SCREEN, 'eng').entry.stream).toBe(external);
+        });
+        test.each(['quality', 'speed'])('a lone YouTube stream: nothing is auto-played (%s)', (preference) => {
+            expect(autoPicked([youtube], preference)).toBeNull();
+        });
+        test.each(['quality', 'speed'])('an external stream next to a 1-seeder torrent: the torrent plays (%s)', (preference) => {
+            const lonely = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 2, seeders: 1 });
+            // The external stream is the bigger file, so it heads the 1080p tier on the page.
+            expect(recommendStream(curateStreams([external, lonely], 'eng'), presetForPreference(preference), SDR_SCREEN, 'eng').entry.stream)
+                .toBe(preference === 'quality' ? external : lonely);
+            expect(autoPicked([external, lonely], preference)).toBe(lonely);
+        });
+        test('a direct link plays; a non-http url does not', () => {
+            expect(playsInApp({ url: 'https://debrid.example/a.mkv' })).toBe(true);
+            expect(playsInApp(torrent('Show.S01E03.1080p'))).toBe(true);
+            expect(playsInApp({ url: 'magnet:?xt=urn:btih:' + 'ab'.repeat(20) })).toBe(false);
+            expect(playsInApp(youtube)).toBe(false);
+            expect(playsInApp(external)).toBe(false);
+        });
+    });
+
     test('onDeviceShare credits a file only by torrent AND file index', () => {
         const share = onDeviceShare([
             { infoHash: 'AA'.repeat(20), fileIdx: 2, downloaded: 30, total: 120 },
