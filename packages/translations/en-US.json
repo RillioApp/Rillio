@@ -2049,5 +2049,10 @@
 	"PRELOAD_STATUS_PAUSED": "Paused at {{percent}}%",
 	"PRELOAD_STATUS_READY": "Ready to play",
 	"PRELOAD_STATUS_FAILED": "Failed",
-	"PRELOAD_READY_MEANS": "Ready means the whole episode is downloaded."
+	"PRELOAD_READY_MEANS": "Ready means the whole episode is downloaded.",
+	"PRELOAD_NOT_A_TORRENT": "This source is not a torrent.",
+	"PRELOAD_GONE": "It is no longer in the cache.",
+	"PLAYER_PROMPT_DISMISS": "Dismiss",
+	"PLAYER_TRY_DIFFERENT_SOURCE": "Try a different source",
+	"PLAYER_SLOW_SOURCE_EXPLAIN": "This source is downloading slowly, playback will start once enough has buffered."
 }

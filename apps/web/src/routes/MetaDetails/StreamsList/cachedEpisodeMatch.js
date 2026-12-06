@@ -46,6 +46,21 @@ const isSameTorrent = (stream, infoHash) => Boolean(stream) &&
     typeof infoHash === 'string' && infoHash.length > 0 &&
     lower(stream.infoHash) === lower(infoHash);
 
+/**
+ * Whether a stream says WHICH file of its torrent it plays for this episode:
+ * a file index (the addon resolved it), or a filename that is this episode
+ * (parsed like the cached files below). Without either the engine plays its
+ * guess (`/{ih}/-1`, the largest video), which in a season pack can be
+ * another episode, so such a stream earns no continuity bonus.
+ */
+const namesEpisodeFile = (stream, season, episode) => {
+    if (!stream) return false;
+    if (Number.isInteger(stream.fileIdx) && stream.fileIdx >= 0) return true;
+    const filename = stream.behaviorHints ? stream.behaviorHints.filename : null;
+    return typeof filename === 'string' && filename.length > 0 &&
+        isViewedEpisode(parseEpisode(filename), season, episode);
+};
+
 // The addon streams on this page that point at this torrent.
 const streamsFor = (addonStreams, infoHash) =>
     addonStreams.filter((stream) => isSameTorrent(stream, infoHash));
@@ -212,4 +227,4 @@ const matchCachedEpisode = ({ entries, filesByHash, metaId, videoId, season, epi
         .filter((offer) => offer !== null);
 };
 
-module.exports = { matchCachedEpisode, tiedEntries, isViewedEpisode, isSameTorrent };
+module.exports = { matchCachedEpisode, tiedEntries, isViewedEpisode, isSameTorrent, namesEpisodeFile };

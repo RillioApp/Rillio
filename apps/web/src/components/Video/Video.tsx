@@ -264,7 +264,7 @@ const Video: VideoType = ({
                         variant="ghost"
                         onClick={chooseSource}
                         title={t('EPISODE_CHOOSE_SOURCE')}
-                        className="absolute right-3 top-3 h-7 rounded-full bg-white/5 px-3 text-xs font-medium text-fg-muted opacity-0 transition hover:bg-white/10 hover:text-fg focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+                        className="absolute right-3 top-3 h-7 rounded-full bg-surface px-3 text-xs font-medium text-fg-muted opacity-0 transition hover:bg-surface-hover hover:text-fg focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
                     >
                         {t('EPISODE_CHOOSE_SOURCE')}
                     </Button>

@@ -19,7 +19,7 @@
 // { hdr, resolutionHeight }.
 
 const { resolveColour, streamText, colourKey } = require('../../../common/colourKind');
-const { isSameTorrent } = require('./cachedEpisodeMatch');
+const { isSameTorrent, namesEpisodeFile } = require('./cachedEpisodeMatch');
 
 const SIZE_UNITS = { tb: 1099511627776, tib: 1099511627776, gb: 1073741824, gib: 1073741824, mb: 1048576, mib: 1048576 };
 
@@ -111,9 +111,11 @@ const parseLanguages = (text) => {
 // probed, named or none) and `hdr` its yes / no / null-for-unknown.
 // `remembered` is the colour store's record for this stream's file, when there
 // is one; the resolution, like the colour, is the file's when mpv read it, the
-// name's otherwise. `sameTorrent`: the stream comes from `watchingInfoHash`,
-// the torrent the viewer last played this title from (see `continuity`).
-const parseStream = (stream, remembered, watchingInfoHash) => {
+// name's otherwise. `sameTorrent`: the stream comes from the torrent the
+// viewer last played this title from (`watching`, see `continuity`) AND names
+// this episode's file in it (namesEpisodeFile): a pack stream that leaves the
+// file to the engine's guess could play another episode.
+const parseStream = (stream, remembered, watching) => {
     const text = `${stream.name || ''} ${stream.description || ''}`;
     const { flags, langs } = parseLanguages(text);
     const colour = resolveColour({ remembered, text: streamText(stream) });
@@ -126,7 +128,9 @@ const parseStream = (stream, remembered, watchingInfoHash) => {
         seeders: parseSeeders(text),
         flags,
         langs,
-        sameTorrent: isSameTorrent(stream, watchingInfoHash),
+        sameTorrent: watching !== null && watching !== undefined &&
+            isSameTorrent(stream, watching.infoHash) &&
+            namesEpisodeFile(stream, watching.season, watching.episode),
     };
 };
 
@@ -176,12 +180,13 @@ const byTierPreference = (a, b) => byContinuity(a, b) || bySizeDesc(a, b);
 // the one pick so the user always has a curated option.
 // `colourOf(stream)` is the colour store's record for a stream (undefined when
 // none is known); absent, every stream is judged by its name alone.
-// `watchingInfoHash`: the torrent this title was last played from (the
-// core's lastStream), for the continuity term; absent, no stream has it.
-const curateStreams = (streams, lang, colourOf, watchingInfoHash) => {
+// `watching`: { infoHash, season, episode }, the torrent this title was last
+// played from (the core's lastStream) and the episode being picked, for the
+// continuity term; absent, no stream has it.
+const curateStreams = (streams, lang, colourOf, watching) => {
     const withQuality = streams.map((stream) => ({
         stream,
-        quality: parseStream(stream, typeof colourOf === 'function' ? colourOf(stream) : undefined, watchingInfoHash),
+        quality: parseStream(stream, typeof colourOf === 'function' ? colourOf(stream) : undefined, watching),
     }));
     const byLangThenSize = (a, b) => (langScore(b.quality, lang) - langScore(a.quality, lang)) || byTierPreference(a, b);
     const used = new Set();

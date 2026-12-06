@@ -371,47 +371,41 @@ export type AutoPick = {
     onFallback: () => void,
 };
 
+// The session logic is autoPick.step (jest-covered, including a pick of
+// another episode while one waits); this only feeds it and acts on it.
 const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
-    const state = React.useRef(autoPickRules.IDLE);
-    const finished = React.useRef(false);
-    const forRequest = React.useRef<string | null>(null);
+    const session = React.useRef(autoPickRules.SESSION);
     const [recheck, setRecheck] = React.useState(0);
     // Only a stream with a player route can be played from here.
     const bestKey = stream !== null ? playHref(stream) : null;
     const streamRef = React.useRef(stream);
     streamRef.current = stream;
     React.useEffect(() => {
-        const requestKey = autoPick !== null ? autoPick.requestKey : null;
-        if (requestKey !== forRequest.current) {
-            // Off, or another request: its wait starts from nothing.
-            forRequest.current = requestKey;
-            state.current = autoPickRules.IDLE;
-            finished.current = false;
-        }
-        if (autoPick === null || finished.current) return;
         const now = Date.now();
-        state.current = autoPickRules.observe(state.current, { now, bestKey });
-        const step = autoPickRules.decide(state.current, { now, loadingAddons: autoPick.loadingAddons });
-        if (step.verdict === 'pick') {
-            finished.current = true;
-            autoPick.onPick(streamRef.current);
-        } else if (step.verdict === 'fallback') {
-            finished.current = true;
-            autoPick.onFallback();
-        } else if (step.recheckAt !== null) {
-            const timer = setTimeout(() => setRecheck((n) => n + 1), Math.max(0, step.recheckAt - now));
+        const result = autoPickRules.step(session.current, {
+            request: autoPick !== null ? { requestKey: autoPick.requestKey, loadingAddons: autoPick.loadingAddons } : null,
+            bestKey,
+            now,
+        });
+        session.current = result.session;
+        if (result.action === 'pick') {
+            autoPick?.onPick(streamRef.current);
+        } else if (result.action === 'fallback') {
+            autoPick?.onFallback();
+        } else if (result.action === 'wait' && result.recheckAt !== null) {
+            const timer = setTimeout(() => setRecheck((n) => n + 1), Math.max(0, result.recheckAt - now));
             return () => clearTimeout(timer);
         }
         return undefined;
     }, [autoPick, bestKey, recheck]);
 };
 
-const CuratedStreams = ({ streams, leading, watchingInfoHash = null, autoPick = null }: {
+const CuratedStreams = ({ streams, leading, watching = null, autoPick = null }: {
     streams: any[];
     leading?: React.ReactNode;
-    // The torrent this title was last played from (the core's lastStream):
-    // the ranking's continuity term.
-    watchingInfoHash?: string | null;
+    // The torrent this title was last played from (the core's lastStream)
+    // and the episode on this page: the ranking's continuity term.
+    watching?: { infoHash: string, season: number | null, episode: number | null } | null;
     autoPick?: AutoPick | null;
 }) => {
     const core = useCore();
@@ -502,7 +496,7 @@ const CuratedStreams = ({ streams, leading, watchingInfoHash = null, autoPick = 
     }, [shown]);
     const infoHooks = React.useMemo<InfoHooks>(() => ({ onRead: remember, onOpenChange: setInfoOpen, serverUrl: serverUrl || null }), [remember, serverUrl]);
 
-    const curated = React.useMemo(() => curateStreams(streams, lang, colourOf, watchingInfoHash), [streams, lang, colourOf, watchingInfoHash]);
+    const curated = React.useMemo(() => curateStreams(streams, lang, colourOf, watching), [streams, lang, colourOf, watching]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, lang), [curated, preset, screen, lang]);
     const { picks, rest } = curated;
     useAutoPick(autoPick, rec !== null && playHref(rec.entry.stream) !== null ? rec.entry.stream : null);

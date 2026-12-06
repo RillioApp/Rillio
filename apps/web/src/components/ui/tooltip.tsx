@@ -45,6 +45,8 @@ export type TooltipProps = {
     side?: 'top' | 'right' | 'bottom' | 'left';
     align?: 'start' | 'center' | 'end';
     sideOffset?: number;
+    /** Minimum distance kept from the window edges (Radix collision avoidance). */
+    collisionPadding?: number;
     delayDuration?: number;
     contentClassName?: string;
 };
@@ -54,14 +56,14 @@ export type TooltipProps = {
  * it attaches to that element (TooltipTrigger asChild). Expects a TooltipProvider
  * somewhere above (mounted once at app root).
  */
-export function Tooltip({ label, children, side = 'top', align = 'center', sideOffset, delayDuration, contentClassName }: TooltipProps) {
+export function Tooltip({ label, children, side = 'top', align = 'center', sideOffset, collisionPadding, delayDuration, contentClassName }: TooltipProps) {
     if (label == null || label === '') {
         return <>{children}</>;
     }
     return (
         <TooltipRoot delayDuration={delayDuration}>
             <TooltipTrigger asChild>{children}</TooltipTrigger>
-            <TooltipContent side={side} align={align} sideOffset={sideOffset} className={contentClassName}>
+            <TooltipContent side={side} align={align} sideOffset={sideOffset} collisionPadding={collisionPadding} className={contentClassName}>
                 {label}
             </TooltipContent>
         </TooltipRoot>

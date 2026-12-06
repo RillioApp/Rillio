@@ -55,4 +55,45 @@ const decide = (state, { now, loadingAddons }) => {
     return { verdict: 'wait', recheckAt: Math.min(settledAt, deadline) };
 };
 
-module.exports = { observe, decide, IDLE, AUTO_PICK_SETTLE_MS, AUTO_PICK_MAX_WAIT_MS };
+/**
+ * The pick request for the streams route, or null when no pick may happen:
+ * the route must ask for auto-play AND the core's model must already be on
+ * the route's video. Until the model has taken the route's load its streams
+ * are the previous episode's (or none), and picking from them would play the
+ * wrong episode. One request per navigation (`locationKey`): picking the same
+ * episode again is a new request.
+ */
+const pickRequestKey = ({ autoPlay, routeVideoId, modelVideoId, locationKey }) => (
+    autoPlay && typeof routeVideoId === 'string' && routeVideoId === modelVideoId ?
+        `${routeVideoId}@${locationKey}`
+        :
+        null
+);
+
+const SESSION = Object.freeze({ forRequest: null, state: IDLE, finished: false });
+
+/**
+ * One step of an auto-pick session (CuratedStreams useAutoPick runs it on
+ * every change): `request` is { requestKey, loadingAddons } or null (off),
+ * `bestKey` the current recommendation's key. A new or vanished request
+ * starts over; a finished request does nothing more. Returns
+ * { session, action: 'none' | 'wait' | 'pick' | 'fallback', recheckAt }.
+ */
+const step = (session, { request, bestKey, now }) => {
+    const requestKey = request !== null ? request.requestKey : null;
+    let next = session;
+    if (requestKey !== session.forRequest) {
+        next = { forRequest: requestKey, state: IDLE, finished: false };
+    }
+    if (request === null || next.finished) {
+        return { session: next, action: 'none', recheckAt: null };
+    }
+    const state = observe(next.state, { now, bestKey });
+    const verdict = decide(state, { now, loadingAddons: request.loadingAddons });
+    if (verdict.verdict === 'wait') {
+        return { session: { ...next, state }, action: 'wait', recheckAt: verdict.recheckAt };
+    }
+    return { session: { ...next, state, finished: true }, action: verdict.verdict, recheckAt: null };
+};
+
+module.exports = { observe, decide, step, pickRequestKey, IDLE, SESSION, AUTO_PICK_SETTLE_MS, AUTO_PICK_MAX_WAIT_MS };

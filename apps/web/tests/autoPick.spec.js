@@ -2,7 +2,7 @@
 // (routes/MetaDetails/StreamsList/autoPick). The clock is an argument: every
 // case states its own `now`, nothing here reads real time.
 
-const { observe, decide, IDLE, AUTO_PICK_SETTLE_MS, AUTO_PICK_MAX_WAIT_MS } = require('../src/routes/MetaDetails/StreamsList/autoPick');
+const { observe, decide, step, pickRequestKey, IDLE, SESSION, AUTO_PICK_SETTLE_MS, AUTO_PICK_MAX_WAIT_MS } = require('../src/routes/MetaDetails/StreamsList/autoPick');
 
 describe('autoPick', () => {
     test('every addon answered: play the best, or open the list when there is none', () => {
@@ -49,5 +49,56 @@ describe('autoPick', () => {
         state = observe(state, { now: 700, bestKey: 'b' });
         expect(state.firstSeenAt).toBe(500);
         expect(decide(state, { now: 700, loadingAddons: 1 }).recheckAt).toBe(Math.min(700 + AUTO_PICK_SETTLE_MS, 500 + AUTO_PICK_MAX_WAIT_MS));
+    });
+});
+
+// The wiring around the rules: StreamsList asks pickRequestKey, CuratedStreams
+// runs step on every change. The wrong-episode guard lives here.
+describe('auto-pick session (wrong-episode guard)', () => {
+    // Drives a session through changes, collecting what it decided.
+    const run = (changes) => {
+        let session = SESSION;
+        const actions = [];
+        for (const change of changes) {
+            const requestKey = pickRequestKey(change.route);
+            const result = step(session, {
+                request: requestKey !== null ? { requestKey, loadingAddons: change.loadingAddons } : null,
+                bestKey: change.bestKey,
+                now: change.now,
+            });
+            session = result.session;
+            actions.push(result.action === 'pick' ? `pick ${change.bestKey}` : result.action);
+        }
+        return actions;
+    };
+    const route = (routeVideoId, modelVideoId, locationKey) => ({ autoPlay: true, routeVideoId, modelVideoId, locationKey });
+
+    test('picking B while A waits plays B, never A', () => {
+        const actions = run([
+            // A asked for, its model loaded, one addon still out: waiting.
+            { route: route('A', 'A', 'k1'), loadingAddons: 1, bestKey: 'A-stream', now: 0 },
+            // B picked: the route says B, the model still holds A's streams.
+            { route: route('B', 'A', 'k2'), loadingAddons: 1, bestKey: 'A-stream', now: 100 },
+            // Long past A's settle window and deadline, model still on A.
+            { route: route('B', 'A', 'k2'), loadingAddons: 0, bestKey: 'A-stream', now: AUTO_PICK_MAX_WAIT_MS * 2 },
+            // The model takes B and B's addons answered.
+            { route: route('B', 'B', 'k2'), loadingAddons: 0, bestKey: 'B-stream', now: AUTO_PICK_MAX_WAIT_MS * 2 + 50 },
+        ]);
+        expect(actions).toEqual(['wait', 'none', 'none', 'pick B-stream']);
+        expect(actions.some((action) => action === 'pick A-stream')).toBe(false);
+    });
+
+    test('a finished pick does not fire again; the same episode picked again is a new request', () => {
+        expect(run([
+            { route: route('A', 'A', 'k1'), loadingAddons: 0, bestKey: 'A-stream', now: 0 },
+            { route: route('A', 'A', 'k1'), loadingAddons: 0, bestKey: 'A-stream', now: 10 },
+            { route: route('A', 'A', 'k3'), loadingAddons: 0, bestKey: 'A-stream', now: 20 },
+        ])).toEqual(['pick A-stream', 'none', 'pick A-stream']);
+    });
+
+    test('no auto-play flag, or no route video: no request at all', () => {
+        expect(pickRequestKey({ autoPlay: false, routeVideoId: 'A', modelVideoId: 'A', locationKey: 'k' })).toBe(null);
+        expect(pickRequestKey({ autoPlay: true, routeVideoId: null, modelVideoId: null, locationKey: 'k' })).toBe(null);
+        expect(pickRequestKey(route('A', 'A', 'k'))).toBe('A@k');
     });
 });

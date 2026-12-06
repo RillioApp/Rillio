@@ -9,9 +9,13 @@
  *  - Prompts register with <PromptSlot id urgency when> and render through a
  *    portal into the box the region gives them; toasts arrive through the
  *    toast adapter's sink (claimToastSink), so their call sites are unchanged.
- *  - Order comes from urgency (promptOrder.js): time-bound closest to the
- *    controls, then offers, then information; the newest closest to the
- *    corner within one urgency.
+ *  - Order comes from promptOrder.js: time-bound closest to the controls,
+ *    then offers, then information; each of the player's own prompts has a
+ *    fixed place inside its urgency (never arrival order), toasts sit beyond
+ *    them, the newest closest to the corner.
+ *  - The column never grows past the space above the control bar: when the
+ *    prompts would not fit, the oldest informational toast leaves first
+ *    (then the oldest offer toast), so nothing is cut off.
  *  - The column sits above the control bar while the chrome shows and settles
  *    down when it hides, the same way for every prompt. Entering and leaving
  *    prompts animate, and the rest slide to their new places (motion layout).
@@ -22,6 +26,7 @@
  */
 
 import React from 'react';
+import { useTranslation } from 'react-i18next';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, m } from 'motion/react';
 import { X } from 'lucide-react';
@@ -36,10 +41,8 @@ import {
     type ToastSink,
 } from 'rillio/components/ui/use-toast';
 
-const { orderPrompts, toastUrgency } = require('./promptOrder');
+const { orderPrompts, toastUrgency, toastToDrop } = require('./promptOrder');
 const { createCountdown } = require('rillio/components/ui/toastLifecycle');
-
-export type Urgency = 'timeBound' | 'offer' | 'info';
 
 // The glass the region's cards share (the player menus' material).
 export const PROMPT_PANEL = 'rounded-card border border-line bg-glass-panel shadow-elevated backdrop-blur-(--glass-blur)';
@@ -52,16 +55,19 @@ const GAP = 'gap-2';
 // clears the control bar by --player-chrome-clearance (tailwind.css).
 const RESTING_BOTTOM = 'bottom-8';
 const RAISED_BOTTOM = 'bottom-(--player-chrome-clearance)';
+// The column's top limit: below the player's nav bar row (back arrow and
+// title, 2rem inset plus its 3rem row), so a prompt never covers the title.
+const TOP_LIMIT = 'top-20';
 
 type StackApi = {
-    register: (key: string, urgency: Urgency) => void;
+    register: (key: string) => void;
     unregister: (key: string) => void;
     elements: Record<string, HTMLElement | undefined>;
 };
 
 const PromptStackContext = React.createContext<StackApi | null>(null);
 
-type SlotEntry = { key: string; urgency: Urgency; seq: number };
+type SlotEntry = { key: string };
 type ToastEntry = { toast: SinkToast; seq: number; countdown: any; held: boolean };
 
 type Props = {
@@ -86,13 +92,8 @@ const PromptStack = ({ raised, hidden, onHoldChange, children }: Props) => {
     const [slots, setSlots] = React.useState<SlotEntry[]>([]);
     const [elements, setElements] = React.useState<Record<string, HTMLElement | undefined>>({});
 
-    const register = React.useCallback((key: string, urgency: Urgency) => {
-        setSlots((prev) => {
-            const existing = prev.find((slot) => slot.key === key);
-            if (existing !== undefined && existing.urgency === urgency) return prev;
-            const rest = prev.filter((slot) => slot.key !== key);
-            return [...rest, { key, urgency, seq: existing?.seq ?? ++seq.current }];
-        });
+    const register = React.useCallback((key: string) => {
+        setSlots((prev) => prev.some((slot) => slot.key === key) ? prev : [...prev, { key }]);
     }, []);
     const unregister = React.useCallback((key: string) => {
         setSlots((prev) => prev.some((slot) => slot.key === key) ? prev.filter((slot) => slot.key !== key) : prev);
@@ -199,21 +200,51 @@ const PromptStack = ({ raised, hidden, onHoldChange, children }: Props) => {
 
     const api = React.useMemo<StackApi>(() => ({ register, unregister, elements }), [register, unregister, elements]);
 
-    const ordered: (SlotEntry & { toast?: SinkToast })[] =orderPrompts([
+    const ordered: { key: string; isToast?: boolean; urgency?: string; toast?: SinkToast }[] = orderPrompts([
         ...slots,
-        ...toastEntries.map((e) => ({ key: e.toast.id, urgency: toastUrgency(e.toast.item), seq: e.seq, toast: e.toast })),
+        ...toastEntries.map((e) => ({ key: e.toast.id, isToast: true, urgency: toastUrgency(e.toast.item), seq: e.seq, toast: e.toast })),
     ]);
+
+    // The height cap: the column spans from TOP_LIMIT to its bottom; when the
+    // prompts in it need more than that, a toast leaves (toastToDrop picks
+    // the oldest informational one first). Measured after every render and on
+    // every resize of the column (the player window, the chrome raising it).
+    const columnRef = React.useRef<HTMLDivElement>(null);
+    React.useLayoutEffect(() => {
+        const column = columnRef.current;
+        if (column === null) return;
+        // Leaving prompts are popped out of the flow (popLayout, absolute).
+        const boxes = Array.from(column.children).filter((el) => getComputedStyle(el).position !== 'absolute');
+        const gap = parseFloat(getComputedStyle(column).rowGap) || 0;
+        const needed = boxes.reduce((sum, el) => sum + el.getBoundingClientRect().height, 0) + gap * Math.max(0, boxes.length - 1);
+        if (needed <= column.clientHeight) return;
+        const drop = toastToDrop(ordered);
+        if (drop === null) {
+            console.warn('PromptStack: the player prompts do not fit above the control bar and no toast can leave');
+            return;
+        }
+        closeToast(drop.key);
+    });
+    React.useEffect(() => {
+        const column = columnRef.current;
+        if (column === null || typeof ResizeObserver !== 'function') return;
+        const observer = new ResizeObserver(() => toastsChanged());
+        observer.observe(column);
+        return () => observer.disconnect();
+    }, []);
 
     return (
         <PromptStackContext.Provider value={api}>
             {children}
             <LazyMotionProvider full>
                 <div
+                    ref={columnRef}
                     data-prompt-stack={''}
                     // inert: hidden prompts take no focus and no clicks.
                     {...(hidden ? INERT : {})}
                     className={cn(
-                        'pointer-events-none absolute right-16 z-0 flex max-w-[calc(100%-8rem)] flex-col items-end',
+                        'pointer-events-none absolute right-16 z-0 flex max-w-[calc(100%-8rem)] flex-col items-end justify-end',
+                        TOP_LIMIT,
                         GAP,
                         'transition-[bottom,opacity] duration-200 ease-(--ease-smooth)',
                         raised ? RAISED_BOTTOM : RESTING_BOTTOM,
@@ -255,7 +286,6 @@ const PromptStack = ({ raised, hidden, onHoldChange, children }: Props) => {
 
 type SlotProps = {
     id: string;
-    urgency: Urgency;
     when: boolean;
     children: React.ReactNode;
 };
@@ -263,15 +293,15 @@ type SlotProps = {
 // A prompt in the region. Renders nothing in place: its children go into the
 // box the region gives it. While the box plays its exit the last children stay
 // in it (inert), so a prompt leaves with its content instead of an empty box.
-export const PromptSlot = ({ id, urgency, when, children }: SlotProps) => {
+export const PromptSlot = ({ id, when, children }: SlotProps) => {
     const stack = React.useContext(PromptStackContext);
     if (stack === null) {
         throw new Error(`PromptSlot ${id}: rendered outside a PromptStack`);
     }
     const { register, unregister } = stack;
     React.useLayoutEffect(() => {
-        if (when) register(id, urgency); else unregister(id);
-    }, [when, id, urgency]);
+        if (when) register(id); else unregister(id);
+    }, [when, id]);
     React.useLayoutEffect(() => () => unregister(id), [id]);
 
     const last = React.useRef<React.ReactNode>(null);
@@ -294,6 +324,7 @@ type ToastCardProps = {
 // A toast in the region: the same content sonner shows (icon, title, message,
 // action, close), on the region's glass.
 const ToastCard = ({ toast, onHold, onClose }: ToastCardProps) => {
+    const { t } = useTranslation();
     const { item } = toast;
     const selectable = typeof item.onSelect === 'function';
     const onSelect = () => {
@@ -320,7 +351,7 @@ const ToastCard = ({ toast, onHold, onClose }: ToastCardProps) => {
                     <button
                         type={'button'}
                         tabIndex={0}
-                        aria-label={typeof item.title === 'string' && item.title.length > 0 ? item.title : 'Activate'}
+                        aria-label={typeof item.title === 'string' && item.title.length > 0 ? item.title : t('BUTTON_ACTIVATE')}
                         className={'absolute inset-0 cursor-pointer rounded-card'}
                         onClick={onSelect}
                     />
@@ -348,8 +379,8 @@ const ToastCard = ({ toast, onHold, onClose }: ToastCardProps) => {
             <button
                 type={'button'}
                 tabIndex={0}
-                aria-label={'Dismiss'}
-                title={'Dismiss'}
+                aria-label={t('PLAYER_PROMPT_DISMISS')}
+                title={t('PLAYER_PROMPT_DISMISS')}
                 onClick={onClose}
                 className={'relative z-10 inline-flex size-6 flex-none items-center justify-center rounded-full text-fg-muted transition hover:bg-surface-hover hover:text-fg'}
             >

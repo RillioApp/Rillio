@@ -217,4 +217,37 @@ const decideDefault = ({ savedTrack, choice, globalLang, embeddedTracks, extraTr
 const mayAutoGenerate = ({ hasTracks, globalLang, choice }) =>
     !hasTracks && globalLang !== null && !(choice !== null && choice.kind === 'off');
 
-module.exports = { describeTrack, readChoice, matchChoice, decideDefault, mayAutoGenerate, trackLanguage, OFF };
+// The audio side of the series memory is the picked track's language
+// (StreamItemState.audioLanguage). A track that carries no language is still
+// an explicit pick: it is recorded as ISO 639-2 "und" (undetermined), so the
+// series' older language does not come back on the next episode (the core
+// carries the newest recorded value; a missing one would let an older pick
+// win). "und" asks for nothing: the global audio language applies.
+const AUDIO_UNDETERMINED = 'und';
+
+/** What an explicit audio pick records for the series. */
+const audioLanguageRecord = (track) => trackLanguage(track) ?? AUDIO_UNDETERMINED;
+
+/**
+ * The series audio language to prefer, from the stored record: null when
+ * there is none, it is unreadable (logged by the caller via `problem`), or
+ * the last pick carried no language.
+ */
+const readAudioLanguage = (raw) => {
+    if (raw === null || raw === undefined) return { language: null, problem: null };
+    if (typeof raw !== 'string' || raw.trim().length === 0) return { language: null, problem: `not a language: ${JSON.stringify(raw)}` };
+    return { language: raw === AUDIO_UNDETERMINED ? null : raw, problem: null };
+};
+
+module.exports = {
+    describeTrack,
+    readChoice,
+    matchChoice,
+    decideDefault,
+    mayAutoGenerate,
+    trackLanguage,
+    audioLanguageRecord,
+    readAudioLanguage,
+    AUDIO_UNDETERMINED,
+    OFF,
+};

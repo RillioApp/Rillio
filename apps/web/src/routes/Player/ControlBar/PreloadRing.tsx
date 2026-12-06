@@ -25,6 +25,15 @@ const STROKE = 2;
 const RADIUS = (BOX - STROKE) / 2;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 
+// The details box: opened above the button, starting at its left edge (it is
+// the leftmost control, a centred box ran into the window edge), kept 16px
+// (the player's 1rem edge inset) inside the window, and lifted 2.5rem so it
+// clears the seek bar row between the buttons and the box instead of covering
+// its left end (the seek bar sits ~1.4rem above the button row; 2.5rem leaves
+// the 0.25rem tooltip gap above it).
+const DETAILS_COLLISION_PADDING = 16;
+const DETAILS_SIDE_OFFSET = 40;
+
 type Props = {
     progress: PreloadProgress | null,
     // The next-episode button.
@@ -61,7 +70,7 @@ const PreloadRing = ({ progress, children }: Props) => {
     const searching = status.phase === 'starting' || status.phase === 'waitingPeers';
     return (
         <span className={'relative inline-flex'} data-preload-ring={status.phase}>
-            <Tooltip label={label} side={'top'} delayDuration={150}>
+            <Tooltip label={label} side={'top'} align={'start'} sideOffset={DETAILS_SIDE_OFFSET} collisionPadding={DETAILS_COLLISION_PADDING} delayDuration={150}>
                 {children}
             </Tooltip>
             <svg
@@ -69,7 +78,7 @@ const PreloadRing = ({ progress, children }: Props) => {
                 viewBox={`0 0 ${BOX} ${BOX}`}
                 className={cn('pointer-events-none absolute inset-0 size-full -rotate-90', searching && 'animate-pulse')}
             >
-                <circle cx={BOX / 2} cy={BOX / 2} r={RADIUS} fill={'none'} strokeWidth={STROKE} className={'stroke-white/15'} />
+                <circle cx={BOX / 2} cy={BOX / 2} r={RADIUS} fill={'none'} strokeWidth={STROKE} className={'stroke-surface-hover'} />
                 <circle
                     cx={BOX / 2}
                     cy={BOX / 2}

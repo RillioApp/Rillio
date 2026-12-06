@@ -239,7 +239,13 @@ export function claimToastSink(next: ToastSink): () => void {
         const live = next.drain();
         sink = null;
         for (const { toast, remainingMs } of live) {
-            if (toast.lifecycle.isClosed() || remainingMs <= 0) continue;
+            if (toast.lifecycle.isClosed()) continue;
+            if (remainingMs <= 0) {
+                // Ran out between its expiry and the region's timer: it is
+                // gone, and gone toasts close (onClose fires exactly once).
+                toast.lifecycle.close();
+                continue;
+            }
             forwarded.set(toast.id, emitToSonner(toast.item, remainingMs, toast.lifecycle));
         }
     };

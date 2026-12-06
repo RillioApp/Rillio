@@ -51,7 +51,7 @@ import Video from './Video';
 import Indicator from './Indicator/Indicator';
 import useMediaSession from './useMediaSession';
 
-const { trackLanguage } = require('./subtitleChoice');
+const { trackLanguage, audioLanguageRecord, readAudioLanguage } = require('./subtitleChoice');
 const { autoPlayLink, carryHistoryState } = require('rillio/common/episodeAutoPlay');
 
 // The Google Cast SDK loads globally via a script tag; it is untyped here.
@@ -448,12 +448,17 @@ const Player = () => {
         video.setAudioTrack(id);
         const track = findTrackById(video.state.audioTracks ?? [], id);
         const language = track ? trackLanguage(track) : null;
+        if (!track) {
+            console.warn('Player: picked an audio track that is not in the list', id);
+        }
         streamStateChanged({
             audioTrack: {
                 id,
                 ...(language !== null ? { language } : {}),
             },
-            ...(language !== null ? { audioLanguage: language } : {}),
+            // Always recorded: a track without a language records 'und', so
+            // an older series language cannot come back (subtitleChoice.js).
+            ...(track ? { audioLanguage: audioLanguageRecord(track) } : {}),
         });
     }, [streamStateChanged, video.state.audioTracks]);
 
@@ -748,13 +753,11 @@ const Player = () => {
     // series; otherwise the best-scoring track in the preferred audio language
     // (commentary/descriptive tracks never win - see smartTracks).
     const seriesAudioLanguage = React.useMemo(() => {
-        const raw = player.streamState?.audioLanguage;
-        if (raw === null || raw === undefined) return null;
-        if (typeof raw !== 'string' || raw.length === 0) {
-            console.warn('Player: ignoring the remembered audio language:', raw);
-            return null;
+        const { language, problem } = readAudioLanguage(player.streamState?.audioLanguage);
+        if (problem !== null) {
+            console.warn('Player: ignoring the remembered audio language:', problem);
         }
-        return raw;
+        return language;
     }, [player.streamState?.audioLanguage]);
     React.useEffect(() => {
         if (!defaultAudioTrackSelected.current) {
@@ -1277,7 +1280,7 @@ const Player = () => {
             >
                 {/* Not gated on the chrome: the pill exists precisely for the
                   * faded-out mid-intro moment. Casting has no local seek to serve. */}
-                <PromptSlot id={'skip'} urgency={'timeBound'} when={skipTarget !== null && !casting}>
+                <PromptSlot id={'skip'} when={skipTarget !== null && !casting}>
                     {
                         skipTarget !== null ?
                             <SkipPill
@@ -1288,7 +1291,7 @@ const Player = () => {
                             null
                     }
                 </PromptSlot>
-                <PromptSlot id={'up-next'} urgency={'timeBound'} when={nextVideoPopupOpen}>
+                <PromptSlot id={'up-next'} when={nextVideoPopupOpen}>
                     <NextVideoPopup
                         className={PROMPT_PANEL}
                         metaItem={player.metaItem !== null && player.metaItem.type === 'Ready' ? player.metaItem.content : null}
@@ -1299,7 +1302,7 @@ const Player = () => {
                 </PromptSlot>
                 {/* Only with the chrome: an offer with minutes left on it should
                   * not sit over the film the whole time. */}
-                <PromptSlot id={'preload'} urgency={'offer'} when={nextEpisodePreload.promptVisible && !overlayHidden && error === null}>
+                <PromptSlot id={'preload'} when={nextEpisodePreload.promptVisible && !overlayHidden && error === null}>
                     <NextEpisodePreloadPrompt
                         onAccept={nextEpisodePreload.accept}
                         onDismiss={nextEpisodePreload.dismiss}

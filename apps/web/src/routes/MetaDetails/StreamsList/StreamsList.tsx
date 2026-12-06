@@ -31,6 +31,7 @@ import SeasonEpisodePicker from '../EpisodePicker';
 
 const toPath = require('rillio-router/toPath').default;
 const { wantsAutoPlay, carryHistoryState, belowIsDetails } = require('rillio/common/episodeAutoPlay');
+const autoPickRules = require('./autoPick');
 
 const ALL_ADDONS_KEY = 'ALL';
 
@@ -53,13 +54,14 @@ type Props = {
     // The stream this title was last played from (the core's lastStream):
     // its torrent ranks first (the ranking's continuity term).
     lastStream?: any;
-    // Whether the core's model has taken this route's video yet (its streams
-    // are this video's, not the previous one's).
-    modelCurrent?: boolean;
+    // The video this ROUTE asks for. `videoId` is the one the core's model is
+    // loaded for: until the two are equal, the streams shown are the previous
+    // video's (or none).
+    routeVideoId?: string | null;
     onEpisodeSearch?: (season: number, episode: number) => void;
 };
 
-const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTransportUrl, libraryItem, lastStream, modelCurrent = false, onEpisodeSearch, ...props }: Props) => {
+const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTransportUrl, libraryItem, lastStream, routeVideoId = null, onEpisodeSearch, ...props }: Props) => {
     const { t } = useTranslation();
     const platform = usePlatform();
     const profile = useProfile();
@@ -74,6 +76,12 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
         navigate(location.pathname, { replace: true, state: carryHistoryState(location.state) });
     }, [navigate, location.pathname, location.state]);
     const watchingInfoHash = typeof lastStream?.infoHash === 'string' ? lastStream.infoHash : null;
+    const watchingSeason = typeof video?.season === 'number' ? video.season : null;
+    const watchingEpisode = typeof video?.episode === 'number' ? video.episode : null;
+    const watching = React.useMemo(() => (watchingInfoHash !== null ?
+        { infoHash: watchingInfoHash, season: watchingSeason, episode: watchingEpisode }
+        :
+        null), [watchingInfoHash, watchingSeason, watchingEpisode]);
     const streamsContainerRef = React.useRef<HTMLDivElement>(null);
     const [selectedAddon, setSelectedAddon] = React.useState(ALL_ADDONS_KEY);
     const onAddonSelected = React.useCallback((value: string) => {
@@ -179,21 +187,19 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
         toast.show({ type: 'info', title: t('AUTO_PICK_NO_SOURCE'), timeout: 5000 });
         showList();
     }, [showList, t, toast]);
-    // Only once the core's model is on THIS video: until it has taken the
-    // route's load, its streams are the previous episode's (or none yet),
-    // and picking from them would play the wrong episode.
-    const autoPickLive = autoPlay && modelCurrent && typeof videoId === 'string';
-    // One request per navigation (location.key), not per episode: picking
-    // the same episode again is a new request, even when this route stayed
-    // mounted underneath the player.
-    const autoPick = React.useMemo<AutoPick | null>(() => (autoPickLive ? {
-        requestKey: `${videoId}@${location.key}`,
+    // Only once the core's model is on THIS video, one request per navigation
+    // (autoPick.pickRequestKey, jest-covered: a pick of another episode while
+    // one waits never plays the old one).
+    const requestKey: string | null = autoPickRules.pickRequestKey({ autoPlay, routeVideoId, modelVideoId: videoId, locationKey: location.key });
+    const autoPickLive = requestKey !== null;
+    const autoPick = React.useMemo<AutoPick | null>(() => (requestKey !== null ? {
+        requestKey,
         loadingAddons: countLoadingAddons,
         onPick: (stream: any) => {
             navigate(toPath(stream.deepLinks.player), { replace: true, state: carryHistoryState(location.state, { autoPicked: true }) });
         },
         onFallback: fallBackToList,
-    } : null), [autoPickLive, videoId, location.key, location.state, countLoadingAddons, navigate, fallBackToList]);
+    } : null), [requestKey, location.state, countLoadingAddons, navigate, fallBackToList]);
     // No stream at all once every addon answered (or no addon to ask): the
     // carousel never mounts, so the fallback is decided here.
     React.useEffect(() => {
@@ -252,7 +258,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                         <Button
                             variant="ghost"
                             onClick={showList}
-                            className="h-7 rounded-full bg-white/5 px-3 text-xs font-medium text-fg-muted hover:bg-white/10 hover:text-fg"
+                            className="h-7 rounded-full bg-surface px-3 text-xs font-medium text-fg-muted hover:bg-surface-hover hover:text-fg"
                         >
                             {t('EPISODE_CHOOSE_SOURCE')}
                         </Button>
@@ -322,7 +328,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                                 <div className="mt-4 flex flex-1 flex-col self-stretch overflow-y-auto" ref={streamsContainerRef}>
                                     <CuratedStreams
                                         streams={filteredStreams}
-                                        watchingInfoHash={watchingInfoHash}
+                                        watching={watching}
                                         autoPick={autoPick}
                                         leading={
                                             <CachedStreams

@@ -64,6 +64,8 @@ pub struct StreamItemState {
     pub subtitle_choice: Option<SubtitleChoice>,
     /// The language of the viewer's last EXPLICIT audio track choice in this
     /// series, carried across episodes the same way as `subtitle_choice`.
+    /// A pick of a track without a language is recorded as "und" (ISO 639-2
+    /// undetermined), so an older language does not outlive it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

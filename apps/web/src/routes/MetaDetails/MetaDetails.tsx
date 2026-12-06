@@ -292,7 +292,7 @@ const MetaDetails = () => {
                                         metaTransportUrl={metaDetails.metaItem?.addon?.transportUrl ?? null}
                                         libraryItem={metaDetails.libraryItem}
                                         lastStream={metaDetails.lastStream ?? null}
-                                        modelCurrent={streamPath.id === urlParams.videoId}
+                                        routeVideoId={typeof urlParams.videoId === 'string' ? urlParams.videoId : null}
                                         onEpisodeSearch={handleEpisodeSearch}
                                     />
                                 </EpisodeArrows>

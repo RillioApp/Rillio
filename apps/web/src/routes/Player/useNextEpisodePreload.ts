@@ -12,7 +12,7 @@ import { getPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
 // The offer behind the toast (jest-covered in tests/preloadOffer.spec.js).
 const { offerPreload, isActive } = require('./preloadOffer');
 // What a running preload is doing (jest-covered in tests/preloadStatus.spec.js).
-const { describePreload, isSettled } = require('./preloadStatus');
+const { describePreload, isSettled, nextStats } = require('./preloadStatus');
 
 // Offers to preload the NEXT episode's torrent into the local cache while the
 // current one plays, so the binge transition starts instantly. The prompt shows
@@ -104,7 +104,10 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
     // changed and the indicator goes with it), and the engine's numbers for it.
     const [run, setRun] = React.useState<PreloadRun | null>(null);
     const [runStats, setRunStats] = React.useState<any>(null);
-    const status = React.useMemo(() => describePreload(run, runStats), [run, runStats]);
+    const status = React.useMemo(() => {
+        const described = describePreload(run, runStats);
+        return described.cause === 'gone' ? { ...described, reason: t('PRELOAD_GONE') } : described;
+    }, [run, runStats, t]);
 
     // "Episode 53: The Title", short. The episode the preload is for, held
     // with the run so a later nextVideo change cannot relabel it.
@@ -220,7 +223,9 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
                     return resp.json();
                 })
                 .then((stats) => {
-                    if (!cancelled) setRunStats(stats);
+                    // A null answer after real numbers: the torrent left the
+                    // engine. That settles the run (failed), which stops this poll.
+                    if (!cancelled) setRunStats((previous: any) => nextStats(previous, stats));
                 })
                 .catch((error) => {
                     // The last numbers stay; the next tick asks again.
@@ -378,7 +383,7 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
                     // Should be unreachable: the prompt only shows for a torrent
                     // stream. useCacheDownload raised its own error toast.
                     console.error('useNextEpisodePreload: accepted but the next stream is not downloadable', stream);
-                    setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'failed', startError: 'This source is not a torrent.' });
+                    setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'failed', startError: t('PRELOAD_NOT_A_TORRENT') });
                     return;
                 }
                 started

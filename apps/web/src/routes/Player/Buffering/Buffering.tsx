@@ -191,7 +191,7 @@ const Buffering = forwardRef<HTMLDivElement, Props>(({ className, logo, title, p
                                             onClick={onTryDifferentSource}
                                             className={PILL_PRIMARY}
                                         >
-                                            Try a different source
+                                            {t('PLAYER_TRY_DIFFERENT_SOURCE')}
                                         </button>
                                         {
                                             showIncomingButton ?
@@ -226,7 +226,7 @@ const Buffering = forwardRef<HTMLDivElement, Props>(({ className, logo, title, p
                                     {
                                         slow ?
                                             <div className="text-xs leading-relaxed text-warning">
-                                                This source is downloading slowly, playback will start once enough has buffered.
+                                                {t('PLAYER_SLOW_SOURCE_EXPLAIN')}
                                             </div>
                                             :
                                             null

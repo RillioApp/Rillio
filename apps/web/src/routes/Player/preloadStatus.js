@@ -19,13 +19,34 @@ const { torrentNumbers } = require('../../common/mediaStats');
 
 const PHASES = Object.freeze(['hidden', 'starting', 'waitingPeers', 'downloading', 'paused', 'ready', 'failed']);
 
+// The stats value once the engine stopped answering for a file it HAD
+// answered for: the torrent left the engine (deleted on the Cache page, say).
+const GONE = Object.freeze({ gone: true });
+
+// The next stats value from the previous one and a fresh answer (null = the
+// engine holds no such file). A null after real numbers means GONE, and GONE
+// stays; a null before any numbers is still "starting".
+const nextStats = (previous, answer) => {
+    if (previous !== null && previous !== undefined && previous.gone === true) return GONE;
+    if (answer === null || answer === undefined) {
+        return previous !== null && previous !== undefined ? GONE : null;
+    }
+    return answer;
+};
+
 // run: null when no preload is running for this episode, else
 //   { start: 'pending' | 'ok' | 'failed', startError?: string }
-// stats: the per-file stats answer, null while the engine has none yet.
+// stats: the per-file stats answer (see nextStats), null while the engine
+// has none yet, GONE once it lost the file.
+// A failure carries `cause`: 'start' (the download did not start), 'engine'
+// (the engine reports an error) or 'gone' (see GONE); the caller words it.
 const describePreload = (run, stats) => {
     if (run === null || run === undefined) return { phase: 'hidden' };
     if (run.start === 'failed') {
-        return { phase: 'failed', reason: run.startError || null };
+        return { phase: 'failed', cause: 'start', reason: run.startError || null };
+    }
+    if (stats !== null && stats !== undefined && stats.gone === true) {
+        return { phase: 'failed', cause: 'gone', reason: null };
     }
     if (run.start === 'pending' || stats === null || stats === undefined) {
         return { phase: 'starting' };
@@ -34,7 +55,7 @@ const describePreload = (run, stats) => {
         throw new Error(`describePreload: unknown start ${JSON.stringify(run.start)}`);
     }
     if (stats.engineState === 'error') {
-        return { phase: 'failed', reason: stats.engineError || null };
+        return { phase: 'failed', cause: 'engine', reason: stats.engineError || null };
     }
     const { peers, speed } = torrentNumbers(stats);
     const fraction = typeof stats.streamProgress === 'number' && isFinite(stats.streamProgress) ? stats.streamProgress : 0;
@@ -58,4 +79,4 @@ const describePreload = (run, stats) => {
 // Whether the numbers can still change, i.e. whether to keep asking.
 const isSettled = (status) => status.phase === 'hidden' || status.phase === 'ready' || status.phase === 'failed';
 
-module.exports = { PHASES, describePreload, isSettled };
+module.exports = { PHASES, GONE, nextStats, describePreload, isSettled };

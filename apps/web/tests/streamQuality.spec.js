@@ -118,10 +118,12 @@ describe('probeCandidates: only what can change a decision', () => {
 
 describe('continuity: the torrent being watched ranks first when acceptable', () => {
     const SDR_1080_SCREEN = { hdr: false, resolutionHeight: 1080 };
+    // Episode 3 of season 1, watched from `infoHash`.
+    const watching = (infoHash) => ({ infoHash, season: 1, episode: 3 });
     test('a season pack beats a bigger single-episode file in the same tier', () => {
         const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 4 });
         const single = torrent('Show.S01E03.1080p.BluRay.x264-GRP', { gb: 9 });
-        const curated = curateStreams([single, pack], 'eng', undefined, pack.infoHash.toUpperCase());
+        const curated = curateStreams([single, pack], 'eng', undefined, watching(pack.infoHash.toUpperCase()));
         const rec = recommendStream(curated, 'auto', SDR_1080_SCREEN, 'eng');
         expect(rec.entry.stream).toBe(pack);
         expect(curated.picks[0].entry.stream).toBe(pack);
@@ -129,7 +131,7 @@ describe('continuity: the torrent being watched ranks first when acceptable', ()
     test('it beats the screen-ideal tier too (no new swarm)', () => {
         const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 4 });
         const ideal = torrent('Show.S01E03.2160p.WEB-DL.H.265-GRP', { gb: 14 });
-        const curated = curateStreams([ideal, pack], 'eng', undefined, pack.infoHash);
+        const curated = curateStreams([ideal, pack], 'eng', undefined, watching(pack.infoHash));
         expect(recommendStream(curated, 'auto', SDR_SCREEN, 'eng').entry.stream).toBe(pack);
         expect(recommendStream(curated, 'quality', SDR_SCREEN, 'eng').entry.stream).toBe(pack);
         expect(recommendStream(curated, 'speed', SDR_SCREEN, 'eng').entry.stream).toBe(pack);
@@ -137,7 +139,7 @@ describe('continuity: the torrent being watched ranks first when acceptable', ()
     test('but never outside the wanted language', () => {
         const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP 🇮🇹', { gb: 4 });
         const english = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 3 });
-        const curated = curateStreams([pack, english], 'eng', undefined, pack.infoHash);
+        const curated = curateStreams([pack, english], 'eng', undefined, watching(pack.infoHash));
         expect(recommendStream(curated, 'auto', SDR_1080_SCREEN, 'eng').entry.stream).toBe(english);
     });
     test('without a watched torrent the ranking is unchanged', () => {
@@ -145,5 +147,18 @@ describe('continuity: the torrent being watched ranks first when acceptable', ()
         const big = torrent('Show.S01E03.1080p.BluRay.x264-GRP', { gb: 9 });
         const curated = curateStreams([small, big], 'eng');
         expect(recommendStream(curated, 'auto', SDR_1080_SCREEN, 'eng').entry.stream).toBe(big);
+    });
+    test('a pack stream that does not name the file gets no bonus (the engine would guess, maybe another episode)', () => {
+        const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 4, stream: { fileIdx: undefined } });
+        const single = torrent('Show.S01E03.1080p.BluRay.x264-GRP', { gb: 9 });
+        const curated = curateStreams([single, pack], 'eng', undefined, watching(pack.infoHash));
+        expect(recommendStream(curated, 'auto', SDR_1080_SCREEN, 'eng').entry.stream).toBe(single);
+    });
+    test('a filename that is this episode names the file; one that is another episode does not', () => {
+        const named = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 4, stream: { fileIdx: undefined, behaviorHints: { filename: 'Show.S01E03.1080p.WEB-DL.mkv' } } });
+        const single = torrent('Show.S01E03.1080p.BluRay.x264-GRP', { gb: 9 });
+        expect(recommendStream(curateStreams([single, named], 'eng', undefined, watching(named.infoHash)), 'auto', SDR_1080_SCREEN, 'eng').entry.stream).toBe(named);
+        const other = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 4, stream: { fileIdx: undefined, behaviorHints: { filename: 'Show.S01E05.1080p.WEB-DL.mkv' } } });
+        expect(recommendStream(curateStreams([single, other], 'eng', undefined, watching(other.infoHash)), 'auto', SDR_1080_SCREEN, 'eng').entry.stream).toBe(single);
     });
 });

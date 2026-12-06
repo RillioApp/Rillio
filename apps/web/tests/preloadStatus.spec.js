@@ -1,6 +1,6 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-const { describePreload, isSettled } = require('../src/routes/Player/preloadStatus');
+const { describePreload, isSettled, nextStats, GONE } = require('../src/routes/Player/preloadStatus');
 
 const MB = 1000 * 1000;
 const stats = (over) => ({
@@ -53,13 +53,37 @@ describe('describePreload', () => {
 
     it('fails with the reason from the request or the engine', () => {
         expect(describePreload({ start: 'failed', startError: 'cache/download responded 500' }, null))
-            .toEqual({ phase: 'failed', reason: 'cache/download responded 500' });
+            .toEqual({ phase: 'failed', cause: 'start', reason: 'cache/download responded 500' });
         expect(describePreload({ start: 'ok' }, stats({ engineState: 'error', engineError: 'disk full' })))
-            .toEqual({ phase: 'failed', reason: 'disk full' });
+            .toEqual({ phase: 'failed', cause: 'engine', reason: 'disk full' });
+    });
+
+    it('fails (and so stops polling) once the torrent left the engine', () => {
+        const status = describePreload({ start: 'ok' }, GONE);
+        expect(status).toEqual({ phase: 'failed', cause: 'gone', reason: null });
+        expect(isSettled(status)).toBe(true);
     });
 
     it('fails loud on an unknown start state', () => {
         expect(() => describePreload({ start: 'maybe' }, stats({}))).toThrow(/unknown start/);
+    });
+});
+
+describe('nextStats', () => {
+    const live = stats({ streamProgress: 0.2 });
+
+    it('no answer before any numbers is still starting', () => {
+        expect(nextStats(null, null)).toBe(null);
+    });
+
+    it('no answer after real numbers means the torrent is gone, and it stays gone', () => {
+        expect(nextStats(live, null)).toBe(GONE);
+        expect(nextStats(GONE, live)).toBe(GONE);
+    });
+
+    it('a fresh answer replaces the last', () => {
+        expect(nextStats(null, live)).toBe(live);
+        expect(nextStats(stats({}), live)).toBe(live);
     });
 });
 

@@ -4,7 +4,7 @@
 // default-selection order (same-source track, series choice, global
 // language).
 
-const { describeTrack, readChoice, matchChoice, decideDefault, mayAutoGenerate } = require('../src/routes/Player/subtitleChoice');
+const { describeTrack, readChoice, matchChoice, decideDefault, mayAutoGenerate, audioLanguageRecord, readAudioLanguage } = require('../src/routes/Player/subtitleChoice');
 
 // The app injects smartTracks.langMatches; this stand-in knows the spellings
 // the cases use.
@@ -165,6 +165,22 @@ describe('decideDefault', () => {
 
     it('nothing yet: wait', () => {
         expect(decideDefault(base)).toEqual({ action: 'wait', final: false });
+    });
+});
+
+describe('audio language record', () => {
+    it('records the picked track language, or und for a track without one', () => {
+        expect(audioLanguageRecord({ id: '1', lang: 'jpn' })).toBe('jpn');
+        expect(audioLanguageRecord({ id: '2' })).toBe('und');
+        expect(audioLanguageRecord({ id: '3', lang: 'Track 3' })).toBe('und');
+    });
+
+    it('und asks for no series language (the global one applies), a real one is kept', () => {
+        expect(readAudioLanguage('und')).toEqual({ language: null, problem: null });
+        expect(readAudioLanguage('jpn')).toEqual({ language: 'jpn', problem: null });
+        expect(readAudioLanguage(undefined)).toEqual({ language: null, problem: null });
+        expect(readAudioLanguage(42).language).toBe(null);
+        expect(readAudioLanguage(42).problem).toMatch(/not a language/);
     });
 });
 
