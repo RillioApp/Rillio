@@ -360,8 +360,19 @@ impl ManagedTorrent {
         );
 
         debug!(stream_id = s.stream_id, file_id, "started stream");
+        // RILLIO (Change 7): someone wants this torrent's bytes now.
+        if let Some(session) = s.torrent.shared.session.upgrade() {
+            session.incoming.stream_opened();
+        }
 
         Ok(s)
+    }
+
+    /// RILLIO (Change 7): file streams open on this torrent right now (a
+    /// player reading, a seek preview, a tail prefetch). Zero unless it is
+    /// paused or live.
+    pub fn open_streams(&self) -> usize {
+        self.streams().map(|s| s.streams.len()).unwrap_or(0)
     }
 }
 

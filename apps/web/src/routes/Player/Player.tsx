@@ -31,6 +31,7 @@ import SideDrawer from './SideDrawer';
 import usePlayer from './usePlayer';
 import useStatistics from './useStatistics';
 import useSlowDownload from './useSlowDownload';
+import useFasterDownloads from 'rillio/common/useFasterDownloads';
 import useNextEpisodePreload from './useNextEpisodePreload';
 import useStreamingModeWatched from './useStreamingModeWatched';
 import useCacheMetadata from './useCacheMetadata';
@@ -179,22 +180,19 @@ const Player = () => {
         return streamingServer.statistics?.type === 'Ready' ? streamingServer.statistics.content as Statistics : null;
     }, [streamingServer.statistics]);
 
-    // Live streaming-server settings (the torrent profile lives here). Used by
-    // the slow-download escalation to offer "Fast mode" via the EXISTING profile
-    // mechanism, not a parallel flag.
-    const streamingSettings = React.useMemo(() => {
-        return streamingServer.settings?.type === 'Ready' ? streamingServer.settings.content as StreamingServerSettings : null;
-    }, [streamingServer.settings]);
-
     // Sustained-slow detection + ephemeral speed test for the Initializing panel.
     const slowDownload = useSlowDownload({
-        core,
         infoHash: statistics.infoHash,
         hasStatistics: statisticsDetails !== null,
         peers: statisticsDetails?.peers,
         speedBytesPerSec: statisticsDetails?.downloadSpeed,
-        streamingSettings,
     });
+    // The incoming-connections choice the slow-download screen offers: asked
+    // of the server only while that screen is up (Settings shares the hook).
+    const incomingChoice = useFasterDownloads(
+        typeof profile.settings.streamingServerUrl === 'string' ? profile.settings.streamingServerUrl : null,
+        slowDownload.escalated,
+    );
 
     // Next-episode preload: prompt scheduling, per-series dismissal, the
     // /cache/download trigger, and the start-next-paused handoff after ended.
@@ -1150,9 +1148,8 @@ const Player = () => {
                         completed={statistics.completed}
                         escalated={slowDownload.escalated}
                         connectionSlow={slowDownload.connectionSlow}
-                        fastModeAvailable={slowDownload.fastModeAvailable}
                         onTryDifferentSource={onTryDifferentSource}
-                        onSwitchToFastMode={slowDownload.switchToFastMode}
+                        incomingChoice={incomingChoice}
                     />
                     :
                     null

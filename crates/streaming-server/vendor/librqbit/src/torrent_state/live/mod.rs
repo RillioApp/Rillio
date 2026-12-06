@@ -173,6 +173,20 @@ impl TorrentStateLocked {
 
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Live peers per torrent (librqbit 8.1.1's own fixed limit; see
+/// vendor/README-RILLIO.md, Change 6, for what a live peer is now).
+pub(crate) const MAX_LIVE_PEERS: usize = 128;
+
+/// RILLIO (Change 6): outgoing attempts (connect + handshake) in flight per
+/// torrent. As many as there are live slots: measured 2026-12-04, 13-15% of
+/// dials ever handshake and a dead one takes 10 s (connect timeout, or the
+/// EOF of a filter that accepts every SYN), so 128 attempts in flight find
+/// about 18 live peers per 10 s, where the old model's dial budget was
+/// `128 - live` and fell to 0 while hundreds of peers sat queued. Sockets,
+/// not threads: connect() itself stays bounded by the blocking-pool dial
+/// slots (Change 2).
+const MAX_DIALS_IN_FLIGHT: usize = MAX_LIVE_PEERS;
+
 pub struct TorrentStateLive {
     peers: PeerStates,
     shared: Arc<ManagedTorrentShared>,
@@ -187,7 +201,14 @@ pub struct TorrentStateLive {
     lengths: Lengths,
 
     // Limits how many active (occupying network resources) peers there are at a moment in time.
+    // RILLIO (vendor/README-RILLIO.md, Change 6): held only by a peer that has
+    // completed the BitTorrent handshake (incoming peers arrive handshaked),
+    // never by a dial still waiting to find out whether anyone is there.
     peer_semaphore: Arc<Semaphore>,
+
+    // RILLIO (Change 6): bounds the outgoing attempts in flight (TCP connect
+    // plus handshake), separately from live peers.
+    dial_semaphore: Arc<Semaphore>,
 
     // The queue for peer manager to connect to them.
     peer_queue_tx: UnboundedSender<SocketAddr>,
@@ -275,7 +296,8 @@ impl TorrentStateLive {
                 ..Default::default()
             },
             lengths,
-            peer_semaphore: Arc::new(Semaphore::new(128)),
+            peer_semaphore: Arc::new(Semaphore::new(MAX_LIVE_PEERS)),
+            dial_semaphore: Arc::new(Semaphore::new(MAX_DIALS_IN_FLIGHT)),
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
             finished_notify: Notify::new(),
@@ -351,10 +373,14 @@ impl TorrentStateLive {
         self.shared.options.disk_write_queue.as_ref()
     }
 
+    /// RILLIO (Change 7): `Ok(true)` when the peer became a live peer,
+    /// `Ok(false)` when it was dropped at the live-peer limit (upstream
+    /// returned `Ok(())` for both, so a count of accepted peers counted the
+    /// dropped ones too).
     pub(crate) fn add_incoming_peer(
         self: &Arc<Self>,
         checked_peer: CheckedIncomingConnection,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         use dashmap::mapref::entry::Entry;
         let (tx, rx) = unbounded_channel();
         let permit = match self.peer_semaphore.clone().try_acquire_owned() {
@@ -364,10 +390,15 @@ impl TorrentStateLive {
                 self.peers.with_peer(checked_peer.addr, |p| {
                     atomic_inc(&p.stats.counters.incoming_connections);
                 });
-                return Ok(());
+                return Ok(false);
             }
         };
 
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Discovered {
+            info_hash: self.shared.info_hash,
+            addr: checked_peer.addr,
+            source: crate::rillio_probe::PeerSource::Incoming,
+        });
         let counters = match self.peers.states.entry(checked_peer.addr) {
             Entry::Occupied(mut occ) => {
                 let peer = occ.get_mut();
@@ -404,7 +435,7 @@ impl TorrentStateLive {
                 .clone()
                 .task_manage_incoming_peer(checked_peer, counters, tx, rx, permit)),
         );
-        Ok(())
+        Ok(true)
     }
 
     async fn task_upload_scheduler(
@@ -449,6 +480,8 @@ impl TorrentStateLive {
             tx,
             counters,
             first_message_received: AtomicBool::new(false),
+            dial_permit: Default::default(),
+            live_permit: Default::default(),
         };
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
@@ -494,7 +527,7 @@ impl TorrentStateLive {
     async fn task_manage_outgoing_peer(
         self: Arc<Self>,
         addr: SocketAddr,
-        permit: OwnedSemaphorePermit,
+        dial_permit: OwnedSemaphorePermit,
     ) -> anyhow::Result<()> {
         let state = self;
         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
@@ -514,6 +547,8 @@ impl TorrentStateLive {
             tx,
             counters,
             first_message_received: AtomicBool::new(false),
+            dial_permit: parking_lot::Mutex::new(Some(dial_permit)),
+            live_permit: Default::default(),
         };
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
@@ -555,7 +590,7 @@ impl TorrentStateLive {
                 handler.on_peer_died(Some(e))?;
             }
         }
-        drop(permit);
+        // The handler's dial or live permit is released when it drops, as this returns.
         Ok::<_, anyhow::Error>(())
     }
 
@@ -583,7 +618,20 @@ impl TorrentStateLive {
                 continue;
             }
 
-            let permit = state.peer_semaphore.clone().acquire_owned().await?;
+            let permit_wait_started = Instant::now();
+            // RILLIO (Change 6): dial only while a live slot is free (waits,
+            // without taking it, while 128 peers are live), and at most
+            // MAX_DIALS_IN_FLIGHT attempts at once. The live permit itself is
+            // taken at the handshake (PeerHandler::on_handshake).
+            drop(state.peer_semaphore.acquire().await?);
+            let permit = state.dial_semaphore.clone().acquire_owned().await?;
+            crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::PermitAcquired {
+                info_hash: state.shared.info_hash,
+                addr,
+                waited: permit_wait_started.elapsed(),
+                available_after: state.dial_semaphore.available_permits(),
+                live_available: state.peer_semaphore.available_permits(),
+            });
             state.spawn(
                 error_span!(parent: state.shared.span.clone(), "manage_peer", peer = addr.to_string()),
                 aframe!(state.clone().task_manage_outgoing_peer(addr, permit)),
@@ -952,10 +1000,21 @@ struct PeerHandler {
     tx: PeerTx,
 
     first_message_received: AtomicBool,
+
+    // RILLIO (Change 6): an outgoing attempt holds a dial permit until its
+    // handshake, then trades it for a live permit. Both are released when the
+    // handler (the connection) ends.
+    dial_permit: parking_lot::Mutex<Option<OwnedSemaphorePermit>>,
+    live_permit: parking_lot::Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 impl PeerConnectionHandler for &PeerHandler {
     fn on_connected(&self, connection_time: Duration) {
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::TcpConnected {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+            elapsed: connection_time,
+        });
         self.counters
             .outgoing_connections
             .fetch_add(1, Ordering::Relaxed);
@@ -1040,6 +1099,24 @@ impl PeerConnectionHandler for &PeerHandler {
     }
 
     fn on_handshake<B>(&self, handshake: Handshake<B>) -> anyhow::Result<()> {
+        // RILLIO (Change 6): an outgoing peer that answered the handshake now
+        // exists; it takes a live slot and gives its dial slot back. With all
+        // live slots taken by peers that got there first, it is not needed.
+        if !self.incoming {
+            let live = self
+                .state
+                .peer_semaphore
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| anyhow::anyhow!("the live-peer limit is reached"))?;
+            *self.live_permit.lock() = Some(live);
+            self.dial_permit.lock().take();
+        }
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Handshaked {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+            incoming: self.incoming,
+        });
         self.state.set_peer_live(self.addr, handshake);
         Ok(())
     }
@@ -1125,6 +1202,13 @@ impl PeerConnectionHandler for &PeerHandler {
 
 impl PeerHandler {
     fn on_peer_died(self, error: Option<anyhow::Error>) -> anyhow::Result<()> {
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Died {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+            incoming: self.incoming,
+            error: error.as_ref().map(|e| format!("{e:#}")),
+            fetched_bytes: self.counters.fetched_bytes.load(Ordering::Relaxed),
+        });
         let peers = &self.state.peers;
         let handle = self.addr;
         let mut pe = match peers.states.get_mut(&handle) {
@@ -1585,6 +1669,10 @@ impl PeerHandler {
     }
 
     fn on_i_am_choked(&self) {
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Choked {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+        });
         self.locked.write().i_am_choked = true;
     }
 
@@ -1595,6 +1683,10 @@ impl PeerHandler {
 
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
+        crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Unchoked {
+            info_hash: self.state.shared.info_hash,
+            addr: self.addr,
+        });
         self.locked.write().i_am_choked = false;
         self.unchoke_notify.notify_waiters();
         // 128 should be more than enough to maintain 100mbps
@@ -1875,6 +1967,11 @@ impl PeerHandler {
         msg.dropped_peers()
             .chain(msg.added_peers())
             .for_each(|peer| {
+                crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::Discovered {
+                    info_hash: self.state.shared.info_hash,
+                    addr: peer.addr,
+                    source: crate::rillio_probe::PeerSource::Pex,
+                });
                 self.state
                     .add_peer_if_not_seen(peer.addr)
                     .map_err(|error| {

@@ -431,7 +431,9 @@ pub(crate) async fn download(
         Some(idx) => FileRef::Index(idx),
         None => FileRef::Resolve(&stream_default),
     };
-    let handle = match engine.get_or_create_for_file(&info_hash, file).await {
+    // The request carries no trackers of the stream's own; a fresh add
+    // announces to the defaults (and DHT).
+    let handle = match engine.get_or_create_for_file(&info_hash, file, &[]).await {
         Ok((h, _)) => h,
         Err(e) => {
             tracing::error!("cache/download {info_hash} fileIdx={:?}: {e:#}", body.file_idx);

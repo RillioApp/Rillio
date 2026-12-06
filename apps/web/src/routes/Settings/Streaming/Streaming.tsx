@@ -6,7 +6,7 @@ import { Button } from 'rillio/components/ui/button';
 import { Section, Option, SettingsSelect, SettingsSwitch } from '../components';
 import URLsManager from './URLsManager';
 import useStreamingOptions from './useStreamingOptions';
-import useFasterDownloads from './useFasterDownloads';
+import useFasterDownloads from 'rillio/common/useFasterDownloads';
 import useTorrentSetting from './useTorrentSetting';
 import { useIsShell } from 'rillio/common/Platform/shell/isShell';
 
@@ -15,6 +15,8 @@ const PROBE_COLOUR_MESSAGES = {
     off: 'SETTINGS_PROBE_COLOUR_OFF',
     failed: 'SETTINGS_PROBE_COLOUR_FAILED',
 };
+
+const { incomingStatusText } = require('rillio/common/incoming');
 
 type Props = {
     profile: Profile,
@@ -97,14 +99,23 @@ const Streaming = forwardRef<HTMLDivElement, Props>(({ profile, streamingServer 
                     </Option>
             }
             {
-                fasterDownloads.available &&
-                    <Option label={'SETTINGS_FASTER_DOWNLOADS'}>
-                        <SettingsSwitch
-                            className="ml-auto"
-                            checked={fasterDownloads.enabled}
-                            onClick={fasterDownloads.toggle}
-                        />
-                    </Option>
+                fasterDownloads.available && fasterDownloads.enabled !== null &&
+                    <>
+                        <Option className="mb-2" label={'SETTINGS_INCOMING'}>
+                            <SettingsSwitch
+                                className="ml-auto"
+                                checked={fasterDownloads.enabled}
+                                onClick={fasterDownloads.toggle}
+                            />
+                        </Option>
+                        <div className="mb-8 text-sm leading-5 text-fg-muted">
+                            <div>{t('SETTINGS_INCOMING_EXPLAIN')}</div>
+                            {
+                                fasterDownloads.incoming !== null &&
+                                    <div className="text-fg">{incomingStatusText(t, fasterDownloads.incoming)}</div>
+                            }
+                        </div>
+                    </>
             }
             {
                 isShell && probeColour.available &&

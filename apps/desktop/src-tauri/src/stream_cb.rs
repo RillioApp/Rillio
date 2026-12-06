@@ -466,7 +466,9 @@ impl SourceFactory for EngineSources {
                 // plane never leaves a torrent pulling every file (a legacy
                 // all-files selection is narrowed here too).
                 let (handle, idx) = engine
-                    .get_or_create_for_file(&ih, FileRef::Index(idx))
+                    // No trackers: the torrent is already in the session
+                    // (checked above), so nothing is added here.
+                    .get_or_create_for_file(&ih, FileRef::Index(idx), &[])
                     .await
                     .map_err(|e| format!("rillio:// open {ih}/{idx} failed: {e:#}"))?;
                 // Mark active so the cache sweeper never evicts what is playing.

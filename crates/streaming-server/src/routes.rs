@@ -6,10 +6,10 @@ use axum::response::{IntoResponse, Redirect};
 use axum::Json;
 
 use crate::config::Config;
-use crate::engine::{self, BtProfile, Engine};
+use crate::engine::{BtProfile, Engine};
 use crate::types::{
     DeviceInfo, NetworkInfo, SettingsOption, SettingsResponse, SettingsSelection, SettingsValues,
-    Success, TorrentSettings,
+    Success, TorrentSettingsView,
 };
 use serde::Deserialize;
 
@@ -101,42 +101,26 @@ pub async fn post_settings(State(engine): State<Engine>, body: axum::body::Bytes
     Json(Success::ok())
 }
 
-/// GET `/torrent-settings` - the persisted "faster downloads" (inbound listen
-/// port + UPnP) preference. Rillio-specific; the UI reflects this toggle and
-/// notes that a change applies on the next app start.
-pub async fn get_torrent_settings(State(cfg): State<Config>) -> Json<TorrentSettings> {
-    Json(engine::read_torrent_settings(&cfg.cache_root))
+/// GET `/torrent-settings` - the torrent preferences (incoming connections,
+/// streaming mode) and what incoming connections are doing right now.
+/// Rillio-specific.
+pub async fn get_torrent_settings(State(engine): State<Engine>) -> Json<TorrentSettingsView> {
+    Json(engine.torrent_settings_view())
 }
 
-/// POST `/torrent-settings` - persist the toggle. Written to the cache root the
-/// engine reads at startup; it does NOT reconfigure the live session (librqbit
-/// fixes the listener at construction), so it takes effect on the next launch.
+/// POST `/torrent-settings` - change a preference; both apply at once.
+/// Answers with the same view as GET, after the change took effect.
 pub async fn post_torrent_settings(
-    State(cfg): State<Config>,
+    State(engine): State<Engine>,
     Json(patch): Json<crate::types::TorrentSettingsPatch>,
-) -> impl IntoResponse {
-    // Merge over the persisted settings so a one-field POST (the web posts each
-    // toggle alone) cannot reset the others. Streaming mode applies live (the
-    // ephemeral sweeper re-reads the file each sweep); the listen preference
-    // still takes effect on the next launch.
-    let mut settings = engine::read_torrent_settings(&cfg.cache_root);
-    if let Some(listen_enabled) = patch.listen_enabled {
-        settings.listen_enabled = listen_enabled;
+) -> Result<Json<TorrentSettingsView>, (StatusCode, String)> {
+    // A one-field POST (the web posts each toggle alone) leaves the others as
+    // they are: the engine merges it over what it holds.
+    if let Err(e) = engine.update_torrent_settings(patch).await {
+        tracing::error!("failed to persist torrent settings: {e:#}");
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("saving the setting failed: {e:#}")));
     }
-    if let Some(streaming_mode) = patch.streaming_mode {
-        settings.streaming_mode = streaming_mode;
-    }
-    // Colour probing applies live too (the engine reads it per probe).
-    if let Some(probe_colour) = patch.probe_colour {
-        settings.probe_colour = probe_colour;
-    }
-    match engine::write_torrent_settings(&cfg.cache_root, &settings) {
-        Ok(()) => (StatusCode::OK, Json(Success::ok())),
-        Err(e) => {
-            tracing::error!("failed to persist torrent settings: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(Success { success: false }))
-        }
-    }
+    Ok(Json(engine.torrent_settings_view()))
 }
 
 pub async fn network_info() -> Json<NetworkInfo> {

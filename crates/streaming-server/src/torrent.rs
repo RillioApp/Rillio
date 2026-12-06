@@ -109,9 +109,9 @@ pub(crate) async fn create_magnet(
     let info_hash = info_hash.to_lowercase();
     let body = body.map(|Json(b)| b).unwrap_or_default();
 
-    let magnet = build_magnet(&info_hash, body.peer_search.as_ref());
+    let trackers = own_trackers(body.peer_search.as_ref());
     let select = |files: &[types::File]| Ok(browse_selection(files, resolve_index(files, &body)));
-    let handle = match engine.add_magnet(&magnet, Pick::Decide(&select)).await {
+    let handle = match engine.add_magnet(&info_hash, &trackers, Pick::Decide(&select)).await {
         Ok(h) => h,
         Err(e) => {
             tracing::error!("add_magnet failed: {e:#}");
@@ -261,18 +261,12 @@ pub(crate) fn guess_file_idx(files: &[types::File]) -> i64 {
         .unwrap_or(-1)
 }
 
-/// Build a magnet URL, appending `tracker:` peer-search sources as `tr=`.
-fn build_magnet(info_hash: &str, peer_search: Option<&PeerSearchBody>) -> String {
-    let mut magnet = format!("magnet:?xt=urn:btih:{info_hash}");
-    if let Some(ps) = peer_search {
-        for src in &ps.sources {
-            if let Some(tr) = src.strip_prefix("tracker:") {
-                magnet.push_str("&tr=");
-                magnet.push_str(&urlencode(tr));
-            }
-        }
-    }
-    magnet
+/// The torrent's own trackers: its `tracker:` peer-search sources. The engine
+/// decides what is announced to (`magnet_with_trackers`).
+fn own_trackers(peer_search: Option<&PeerSearchBody>) -> Vec<String> {
+    peer_search
+        .map(|ps| ps.sources.iter().filter_map(|src| src.strip_prefix("tracker:")).map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn default_peer_search(handle: &crate::engine::Handle) -> PeerSearch {
@@ -289,16 +283,6 @@ pub(crate) fn cache_path(handle: &crate::engine::Handle) -> String {
     Engine::info_hash_hex(handle)
 }
 
-fn urlencode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
 
 #[cfg(test)]
 mod tests {

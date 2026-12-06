@@ -2,9 +2,249 @@
 
 ## librqbit 8.1.1 (Apache-2.0, https://github.com/ikatson/rqbit)
 
-The published crate, copied from the crates.io package as it is, with TWO
-changes. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
+The published crate, copied from the crates.io package as it is, with the
+changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
+
+### Change 7: incoming connections open and close on a live session
+
+`src/rillio_incoming.rs` (new), `src/session.rs`, `src/torrent_state/mod.rs`,
+`src/torrent_state/streaming.rs`, `src/torrent_state/live/mod.rs`,
+`src/lib.rs`. Ours, not an upstream port.
+
+8.1.1 decided incoming connections once, at `Session` construction: a
+`listen_port_range` meant a listener (and, with
+`enable_upnp_port_forwarding`, a UPnP forwarder) for the session's whole
+life and for every torrent, none meant never. The owner's rule (2026-12-04)
+is "reachable only for what is being downloaded, only while it is", which
+needs both directions on a running session and a per-torrent scope. Those
+two options are now refused at construction (an error naming
+`set_incoming`), rather than half-honoured.
+
+Default (owner 2026-12-06): OFF for a user who never chose
+(`INCOMING_DEFAULT` in the server's types.rs), offered on the player's
+slow-download screen and in Settings. Why: the gain is unmeasured on the
+owner's network; Windows Firewall prompts on first use; anyone in the
+swarm can connect and download, with upload uncapped. The mechanism below
+is unchanged; it runs once the user turns incoming on.
+
+`Session::set_incoming(Some(IncomingConfig) | None, open_for)` moves the
+session between two states:
+
+- closed: no listener, no UPnP, no torrent announces a port (trackers get
+  port 0, DHT gets no announce);
+- open: a listener on the first free port of `IncomingConfig::ports` at
+  `IncomingConfig::bind` (port 0 asks the system for any free one), a task
+  accepting on it, optionally a UPnP task, and that port announced by the
+  torrents in `open_for` only.
+
+An incoming handshake for a torrent outside `open_for` is refused
+(`check_incoming_connection`), so the rest of a cache is neither announced
+nor served. Asking for the state it is in changes nothing; with the same
+config and another `open_for`, only the set changes (no rebind). Opening
+binds first and fails with the reason (the state stays closed) if no port
+of the range is free. Closing cancels the run's token: the accept task
+ends and drops the listener (the port closes at once), the UPnP task
+deletes its mapping. Connections already accepted stay up; they end the
+usual way.
+
+Re-announce: the session publishes what the torrents hear (`Announced`:
+the port and `open_for`) on a watch channel, with `send_if_modified`, so a
+pass that changes nothing (a bind failing again every few seconds) wakes
+no one. Each torrent reads its port (`Announced::port_for`) from the same
+subscription its peer adder will watch (`PortWatch`, at add and unpause),
+and builds its peer stream with that port. The peer adder
+(`spawn_peer_adder`) wakes on a change and compares the torrent's new port
+with the one its stream was built with: equal (another torrent's change)
+costs nothing; different replaces the torrent's peer stream
+(`make_peer_rx_managed_torrent`, which now takes the port instead of
+upstream's "announce the session's port" flag): the new stream announces
+the new port to every tracker and starts a DHT search that announces it;
+dropping the old one stops its announces. So the swarm hears a new port, or
+its absence, at once rather than at the next tracker interval (often 30
+minutes), and only the torrents whose port changed re-announce.
+
+Incoming handshakes are bounded (review 2026-12-04, F9): at most
+`MAX_PENDING_INCOMING` (the live-peer limit, 128) wait at once across all
+torrents, one more is closed on accept; and each waits at most the dial
+side's connect timeout (`PeerConnectionOptions::connect_timeout`, 10 s in
+the engine and by default) instead of upstream's 60 s read/write timeout.
+`add_incoming_peer` now says whether the peer became a live peer, so the
+count of accepted peers no longer includes peers dropped at the limit.
+
+File streams: `ManagedTorrent::stream` signals the session each time a
+stream opens (`Session::subscribe_streams_opened`), and
+`ManagedTorrent::open_streams()` counts the readers librqbit already tracks
+for piece priority. The engine reads both to decide what is wanted.
+
+UPnP (`upnp_task`): librqbit-upnp 1.0.0's forwarder only logs and never
+ends, so this keeps its discovery and its numbers (a 60 s lease renewed at
+half of it, a 10 s search) and adds a status a UI can show:
+`Searching`, `Mapped { gateway }`, `NoRouter`, `Refused { reason }` (the
+router's SOAP error), `Off`. Each change is logged once; none is an error
+to the user. With no router mapped it searches again every 60 s. Every
+request to a router is bounded by `UPNP_REQUEST_TIMEOUT` (the search's
+10 s), so a router that never answers cannot keep a closed run's task
+alive. Statuses carry the run's generation, so a late answer from a closed
+run cannot describe the current one. Known edge: a closing run's
+DeletePortMapping (bounded at 3 s) can land after a new run on the same
+port has mapped it; the new run's next renewal (at most 30 s later) maps it
+again.
+
+`Session::incoming_status()` (port, UPnP status, incoming peers taken as
+live peers since start, handshakes pending now) and `subscribe_incoming()`
+are what the engine and its tests read.
+
+Who decides: the engine (`incoming_wanted`, `Engine::wanted_now` and
+`Engine::apply_incoming` in `src/engine.rs`). Tests: `tests/incoming.rs`
+(two engines on loopback: the port opens for a reader, data crosses a
+connection the engine accepted, the port closes when the torrent finishes;
+a restored download nobody reads keeps it closed, a reader or a pin opens
+it; only the wanted torrent is announced and a handshake for another is
+refused; a bind that keeps failing wakes no torrent; a user's "off", a
+damaged settings file and a proxy keep it closed; a local UDP tracker hears
+the real port, then port 0 when closed, then the new port when reopened,
+each at once) and `tests/incoming_flood.rs` (one connection past the
+pending bound is closed on accept; a silent connection is closed at the
+handshake deadline).
+
+### Change 6: a dial in flight does not hold a live-peer slot
+
+`src/torrent_state/live/mod.rs`. Ours, not an upstream port.
+
+8.1.1 took one of a torrent's 128 live-peer permits (`peer_semaphore`)
+before dialing and kept it until the attempt ended. Measured 2026-12-04
+(swarm probe, `.claude/journal-read/stream-speed`): 13-15% of dialed
+peers ever finish the handshake, and a dead one holds its permit for
+10 s (the connect timeout, or a filter that accepts every SYN and then
+says nothing until the handshake times out). On a 600-peer swarm the
+permits sat at 0 with hundreds of peers queued while live peers were
+far below 128.
+
+Now there are two stages, each with its own bound:
+
+- dial: `dial_semaphore`, `MAX_DIALS_IN_FLIGHT` (= `MAX_LIVE_PEERS`,
+  128) attempts per torrent, held from the dial to the handshake. The
+  adder waits for a free live slot first (acquire and drop), so it does
+  not dial while the torrent is full.
+- live: `peer_semaphore`, `MAX_LIVE_PEERS` (128, 8.1.1's own number),
+  taken with `try_acquire` in `on_handshake` for an outgoing peer. If
+  the slots filled while it was dialing, the connection is refused
+  ("the live-peer limit is reached") and ends like any failed handshake
+  (librqbit's usual retry backoff). The dial permit is released at the handshake.
+
+Both permits live on the `PeerHandler` and are released when it drops.
+connect() itself still runs off the async workers, bounded by Change 2's
+dial slots. An incoming peer takes a live permit when it is handed over
+(`try_acquire`, dropped when none is free; unchanged) and never a dial
+permit.
+
+Measured (3 reps each, interleaved, 3 MiB/s cap, tail read on), from
+the torrent going live: on ubuntu-26.04 (about 600 peers seen) the live
+peers peak at 128 instead of 78-104, and 40 live peers arrive in 8.1 s
+instead of 11.0 s (80 in 13.7 s instead of 31.4 s; one rep of each
+never reached 80). Time to first byte (about 1 s after live) and to
+the first 10 MiB do not change: the cap and the first unchoked peers
+bound them. On a 22-peer swarm (tos) nothing changes. Test:
+`tests/dial_permits.rs` (holds every dial, gates on the dial permits
+handed out: each finds all 128 live slots free, the 128th leaves 0).
+
+### Change 5: data files are sparse on Windows (upstream bd62a3213ddc, ced42663a422)
+
+`src/storage/filesystem/sparse.rs` (new): `FSCTL_SET_SPARSE` through
+`DeviceIoControl` (`windows-sys` 0.61, a Windows-only dependency in
+`Cargo.toml`). `opened_file.rs`: `OpenedFile::mark_sparse_once`, tried
+once per handle. `fs.rs` calls it before `set_len` in `ensure_file_length`
+and before the first `pwrite_all`. This is upstream's "windows: set files
+as sparse" (bd62a3213ddc, 2025-06-10). It includes ced42663a422's lesson:
+upstream first called the mark INSIDE a `debug!` argument, so with debug
+logging off the file was never marked. Here the call is a statement of
+its own, and a refusal (FAT32/exFAT have no sparse files) is logged once
+at warn. The mark is made under the file's write lock and the "tried" flag
+set only after it, as upstream does; claiming the flag first let a second
+writer go ahead before the file was sparse.
+
+Why: `set_len` on a non-sparse file only moves the end of file. The first
+write far into the file makes NTFS zero-fill everything below it,
+synchronously, and no piece of that file verifies until it finishes. The
+stream route's tail prefetch writes the last 8 MiB on every fresh stream.
+Measured 2026-12-04: live -> first byte 15.8-22.9 s on 2.9-3.3 GB files
+(QLC SATA) against 0.5-1.9 s without the tail write; one 16 KiB write at
+2.5 GiB took 23.6 s non-sparse, 0.04 s sparse (NVMe: 1.9-2.1 s vs 0.6 ms).
+
+Consequences checked:
+- A file from an older version (sized without the flag) is converted on
+  its next `set_len`/write. Measured on NTFS: marking an existing
+  preallocated file keeps its data and also skips the zero-fill
+  (`tests/sparse_files.rs` pins both).
+- Running out of space now fails a WRITE (`os error 112`), not the
+  sizing. It did before as well: a failed `set_len` was only a warning
+  (`initializing.rs`), and the write failure reaches `stats.error` the same
+  way, so the player's disk-full message still applies. What changes is
+  that space is no longer reserved up front, so another program can take it
+  while a stream runs.
+- Nothing in Rillio reads a file's size as "bytes we have": `/cache/list`,
+  `/cache/files` and the cache-cap sweeper use piece have-bytes. Windows
+  Explorer shows the full length as Size and the real allocation as "Size
+  on disk".
+- Non-Windows: no change (the calls are `cfg(windows)`).
+
+### Change 4: a short read is an error on Windows (upstream f39a27a2252b)
+
+`src/storage/filesystem/fs.rs`, `pread_exact` on Windows now goes through
+`pread_exact_windows`, which loops until the buffer is full and treats a
+0-byte read (end of file) as `UnexpectedEof`. This is upstream's own fix,
+"fix windows pread_exact (#625)", commit f39a27a2252b (2026-08-15, in 9.0.0),
+ported onto 8.1.1's code layout. `rillio_pread_exact` (hidden, re-exported
+from `storage::filesystem`) is the same call, exposed so the contract can be
+tested from `crates/streaming-server/tests/initial_check.rs`.
+
+Why: the published code called `seek_read` once and ignored the count. A
+short or empty file "read" successfully, with the buffer left as it was:
+- the initial check of a fresh torrent (every file 0 bytes) SHA1-hashed
+  every piece of the WHOLE torrent instead of skipping the empty files.
+  Measured 2026-12-04 (.claude/journal-read/stream-speed): 2.9 GB in 9.7 s
+  median [5.7-39.8], 4.7 GB in 12.2 s [7.6-17.7], 75-85% of a fresh
+  stream's time to first byte;
+- a missing piece whose bytes equal the previous piece's "verified" from the
+  stale buffer, and an all-zero torrent was declared complete with nothing
+  on disk (both pinned by the test above);
+- fastresume validation, which drops a bitfield only on a read ERROR, could
+  not notice a data file that had been deleted and recreated empty.
+
+The write side had the mirror bug, fixed upstream in 9.1.0 and ported the
+same way: `pwrite_all` on Windows looped `remaining -= seek_write(buf,
+offset)` without advancing either, so a short write wrote the buffer's head
+again at the same offset and the tail never. It now goes through
+`rillio_pwrite_all_with` (hidden, re-exported from `storage::filesystem`),
+which advances both and treats 0 bytes written as `WriteZero`; pinned by
+`crates/streaming-server/tests/initial_check.rs` with a writer that writes
+short on purpose.
+
+### Change 3: measurement hooks (compiled out of the app)
+
+`src/rillio_probe.rs` (new, `pub mod rillio_probe` in `src/lib.rs`): a
+process-wide event sink and `emit(|| ...)` calls at the points that tell
+where a stream's peers and seconds go: where a peer address came from
+(`session.rs` make_peer_rx: DHT, tracker, initial; `live/mod.rs`: PEX,
+incoming), the live-peer permit wait, the dial slot wait and connect()
+duration (`stream_connect.rs`), TCP connected, handshake, choke/unchoke and
+death with its error.
+
+All of it is behind the `rillio-probe` cargo feature (`Cargo.toml`), which
+the streaming server's `probe` feature turns on and only
+`examples/swarm_probe.rs` and `tests/dial_permits.rs` require. Without it
+`install` does not exist, `emit` is an empty inline function and
+`bind_ip()` returns `None` without reading anything.
+
+With the feature, `rillio_probe::bind_ip()` reads `RILLIO_PROBE_BIND_IP`
+once; when set, peer dials and the DHT socket bind that source address (the
+"direct" arm that compared dialing through a tunnel with dialing past it).
+
+`SessionOptions::dht_listen_ip` (new, `None` = upstream's all interfaces):
+the address the non-persistent DHT socket binds. The engine passes the
+address it receives incoming peers on, so a local-only engine (every test)
+binds the DHT to loopback. The probe's bind, when set, wins.
 
 ### Change 2: outgoing dials do not issue `connect()` from a runtime worker
 
