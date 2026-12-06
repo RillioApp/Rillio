@@ -16,7 +16,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
 import { Film, Eye } from 'lucide-react';
 import { cn } from 'rillio/components/ui/cn';
 import { Button } from 'rillio/components/ui/button';
@@ -29,7 +29,7 @@ import {
 } from 'rillio/components/ui/context-menu';
 import VideoPlaceholder from './VideoPlaceholder';
 const { default: toPath } = require('rillio-router/toPath');
-const { autoPlayLink } = require('rillio/common/episodeAutoPlay');
+const { autoPlayLink, carryHistoryState, BELOW_IS_DETAILS } = require('rillio/common/episodeAutoPlay');
 
 // Was components/Video/styles.less. `.video-container` was a 0.5rem bottom margin
 // (kept as a hook for VideosList); `.selected` is the 3s border-flash whose
@@ -73,6 +73,7 @@ const Video: VideoType = ({
     const { t } = useTranslation();
     const profile = useProfile();
     const navigate = useNavigate();
+    const location = useLocation();
     const platform = usePlatform();
     const rowRef = useRef<HTMLElement>(null);
 
@@ -87,12 +88,19 @@ const Video: VideoType = ({
         }
         if (deepLinks) {
             if (typeof deepLinks.player === 'string') {
-                navigate(toPath(deepLinks.player));
+                navigate(toPath(deepLinks.player), inPlayer === true ? undefined : { state: { [BELOW_IS_DETAILS]: true } });
             } else if (typeof deepLinks.metaDetailsStreams === 'string') {
-                navigate(toPath(autoPlayLink(deepLinks.metaDetailsStreams)), { replace: inPlayer === true });
+                // From the details page the pick is pushed ON the details page
+                // (say so, for the streams page's back button); from the
+                // player's drawer it replaces the player and keeps what the
+                // player's entry knew.
+                navigate(toPath(autoPlayLink(deepLinks.metaDetailsStreams)), inPlayer === true ?
+                    { replace: true, state: carryHistoryState(location.state) }
+                    :
+                    { state: carryHistoryState({ [BELOW_IS_DETAILS]: true }) });
             }
         }
-    }, [deepLinks, onSelect, navigate, inPlayer]);
+    }, [deepLinks, onSelect, navigate, inPlayer, location.state]);
 
     // The streams list, exactly as a pick used to open it.
     const chooseSource = useCallback((event?: React.SyntheticEvent) => {

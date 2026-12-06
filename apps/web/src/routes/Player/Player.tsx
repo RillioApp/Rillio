@@ -52,7 +52,7 @@ import Indicator from './Indicator/Indicator';
 import useMediaSession from './useMediaSession';
 
 const { trackLanguage } = require('./subtitleChoice');
-const { autoPlayLink } = require('rillio/common/episodeAutoPlay');
+const { autoPlayLink, carryHistoryState } = require('rillio/common/episodeAutoPlay');
 
 // The Google Cast SDK loads globally via a script tag; it is untyped here.
 declare const cast: any;
@@ -241,12 +241,18 @@ const Player = () => {
             navigate(-1);
             return;
         }
-        navigate(`/metadetails/${segments.join('/')}`);
+        // Replace: the stream being given up on leaves history, so Back from
+        // the list (or from the stream picked next) never reopens it.
+        navigate(`/metadetails/${segments.join('/')}`, { replace: true, state: carryHistoryState(locationStateRef.current) });
     }, [type, id, videoId, navigate]);
     // An episode pick that played the recommended stream on its own
     // (StreamsList's auto-pick) marks the navigation; only then is the
     // "Choose another source" pill offered while it loads.
     const location = useLocation();
+    // For navigations that replace this entry: they keep what it knew about
+    // the entry below (common/episodeAutoPlay carryHistoryState).
+    const locationStateRef = React.useRef<unknown>(location.state);
+    locationStateRef.current = location.state;
     const autoPicked = (location.state as { autoPicked?: unknown } | null)?.autoPicked === true;
 
     const overlayHidden = React.useMemo(() => {
@@ -331,9 +337,9 @@ const Player = () => {
             return;
         }
         if (deepLinks.player) {
-            navigate(toPath(deepLinks.player), { replace: true });
+            navigate(toPath(deepLinks.player), { replace: true, state: carryHistoryState(locationStateRef.current) });
         } else if (deepLinks.metaDetailsStreams) {
-            navigate(toPath(autoPlayLink(deepLinks.metaDetailsStreams)), { replace: true });
+            navigate(toPath(autoPlayLink(deepLinks.metaDetailsStreams)), { replace: true, state: carryHistoryState(locationStateRef.current) });
         }
     }, []);
 

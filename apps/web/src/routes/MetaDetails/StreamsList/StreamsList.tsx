@@ -30,7 +30,7 @@ import StreamPlaceholder from './StreamPlaceholder';
 import SeasonEpisodePicker from '../EpisodePicker';
 
 const toPath = require('rillio-router/toPath').default;
-const { wantsAutoPlay } = require('rillio/common/episodeAutoPlay');
+const { wantsAutoPlay, carryHistoryState, belowIsDetails } = require('rillio/common/episodeAutoPlay');
 
 const ALL_ADDONS_KEY = 'ALL';
 
@@ -71,8 +71,8 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
     // common/episodeAutoPlay); dropping the flag leaves the list, as before.
     const autoPlay = wantsAutoPlay(searchParams);
     const showList = React.useCallback(() => {
-        navigate(location.pathname, { replace: true });
-    }, [navigate, location.pathname]);
+        navigate(location.pathname, { replace: true, state: carryHistoryState(location.state) });
+    }, [navigate, location.pathname, location.state]);
     const watchingInfoHash = typeof lastStream?.infoHash === 'string' ? lastStream.infoHash : null;
     const streamsContainerRef = React.useRef<HTMLDivElement>(null);
     const [selectedAddon, setSelectedAddon] = React.useState(ALL_ADDONS_KEY);
@@ -84,7 +84,11 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
         return !profile || profile.auth === null || profile.auth?.user?.isNewUser === true && !video?.upcoming;
     }, [profile, video]);
     const backButtonOnClick = React.useCallback(() => {
-        if (video.deepLinks && typeof video.deepLinks.metaDetailsVideos === 'string') {
+        // Reached by an episode pick pushed on the details page: step back
+        // to that entry (a replace to it would leave the details page twice).
+        if (belowIsDetails(location.state)) {
+            navigate(-1);
+        } else if (video.deepLinks && typeof video.deepLinks.metaDetailsVideos === 'string') {
             const navigateTo = `${video.deepLinks.metaDetailsVideos}${
                 typeof video.season === 'number'
                     ? `?${new URLSearchParams({ 'season': video.season })}`
@@ -93,7 +97,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
         } else {
             navigate(-1);
         }
-    }, [video]);
+    }, [video, location.state, navigate]);
     const countLoadingAddons = React.useMemo(() => {
         return props.streams.filter((stream) => stream.content.type === 'Loading').length;
     }, [props.streams]);
@@ -186,10 +190,10 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
         requestKey: `${videoId}@${location.key}`,
         loadingAddons: countLoadingAddons,
         onPick: (stream: any) => {
-            navigate(toPath(stream.deepLinks.player), { replace: true, state: { autoPicked: true } });
+            navigate(toPath(stream.deepLinks.player), { replace: true, state: carryHistoryState(location.state, { autoPicked: true }) });
         },
         onFallback: fallBackToList,
-    } : null), [autoPickLive, videoId, location.key, countLoadingAddons, navigate, fallBackToList]);
+    } : null), [autoPickLive, videoId, location.key, location.state, countLoadingAddons, navigate, fallBackToList]);
     // No stream at all once every addon answered (or no addon to ask): the
     // carousel never mounts, so the fallback is decided here.
     React.useEffect(() => {

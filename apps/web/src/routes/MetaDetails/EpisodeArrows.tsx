@@ -30,7 +30,7 @@
  */
 
 import React from 'react';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Button } from 'rillio/components/ui/button';
 import { cn } from 'rillio/components/ui/cn';
@@ -39,7 +39,7 @@ import useRouteFocused from 'rillio/common/useRouteFocused';
 const { adjacentEpisodes } = require('./adjacentEpisodes');
 const { episodeArrowKey } = require('./episodeArrowKey');
 const { default: toPath } = require('rillio-router/toPath');
-const { autoPlayLink } = require('rillio/common/episodeAutoPlay');
+const { autoPlayLink, carryHistoryState } = require('rillio/common/episodeAutoPlay');
 
 type Target = {
     id: string;
@@ -83,6 +83,7 @@ const ARROW_CLASS = cn(
 
 const EpisodeArrows = ({ className, type, videos, videoId, children }: Props) => {
     const navigate = useNavigate();
+    const location = useLocation();
     const routeFocused = useRouteFocused();
     const navRef = React.useRef<HTMLElement>(null);
     const { previous, next } = React.useMemo(() => adjacentEpisodes(type, videos, videoId), [type, videos, videoId]);
@@ -94,8 +95,8 @@ const EpisodeArrows = ({ className, type, videos, videoId, children }: Props) =>
     // episodes should not stack one history entry per episode. The step
     // plays the episode (common/episodeAutoPlay), like a pick in the list.
     const go = React.useCallback((target: { link: string }) => {
-        navigate(toPath(autoPlayLink(target.link)), { replace: true });
-    }, [navigate]);
+        navigate(toPath(autoPlayLink(target.link)), { replace: true, state: carryHistoryState(location.state) });
+    }, [navigate, location.state]);
 
     React.useEffect(() => {
         if (!hasArrows) {
