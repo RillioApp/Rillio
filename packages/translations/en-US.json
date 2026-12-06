@@ -671,6 +671,7 @@
 	"SETTINGS_INCOMING_PROXY": "Off while a proxy is set.",
 	"SETTINGS_INCOMING_FAILED": "Couldn't open a port: {{error}}",
 	"SETTINGS_INCOMING_SAVE_FAILED": "Couldn't reach the streaming server",
+	"PLAYER_INCOMING_EXPLAIN": "Peers can then reach you directly and see your IP address, which can help a slow download. Windows may ask to allow Rillio.",
 	"SETTINGS_SERVER_RUN_IN_BACKGROUND": "Run in the background",
 	"SETTINGS_HTTPS_ENDPOINT": "Streaming HTTPS endpoint: ",
 	"SETTINGS_TRANSCODE_PROFILE": "Transcode profile",
