@@ -135,6 +135,16 @@ describe('HDR and SDR', () => {
         }
         expect(bitDepth(undefined)).toBe(DASH);
     });
+
+    it('an unrecognised pixel format reads as unknown, never 8-bit', () => {
+        for (const name of ['vulkan', 'yuv420p14le', 'xyz12le-ish', '']) {
+            expect([name, bitDepth(name)]).toEqual([name, DASH]);
+        }
+    });
+
+    it('the empty cell is a plain hyphen, no em dash on screen', () => {
+        expect(DASH).toBe('-');
+    });
 });
 
 describe('how a track is named', () => {

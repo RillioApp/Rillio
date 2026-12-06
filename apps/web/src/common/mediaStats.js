@@ -6,7 +6,8 @@
 // by mpv's names, the shape of `shell_mpv_stats` and of a stored read's
 // `facts.stats` (the shell observes one list of properties for both:
 // file_facts::STATS_PROPS). Every field may be missing; a missing value reads
-// as DASH, never a guess.
+// as DASH (a plain hyphen, the app's empty cell, as in the Cache list), never
+// a guess.
 //
 // Each row has a tier: 'essential' (the window always shows it), 'advanced'
 // (behind the window's Show more), 'playback' (about the player playing, not
@@ -14,7 +15,7 @@
 
 const { resolveColour, colourName } = require('./colourKind');
 
-const DASH = '—';
+const DASH = '-';
 
 const object = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -35,12 +36,15 @@ function resolutionLabel(w, h) {
 
 // mpv's pixel format names: `yuv420p10` (and `...le`/`...be`), `p010`,
 // `p016`, the 8-bit ones (`yuv420p`, `nv12`). Fixed here: the old test
-// matched a bare trailing `12`, so `nv12` (8-bit) read as 12-bit.
+// matched a bare trailing `12`, so `nv12` (8-bit) read as 12-bit. A format
+// none of these names is unknown (DASH), never assumed 8-bit.
+const EIGHT_BIT_FORMATS = /^(?:yuvj?4[0-4][0-4]p|nv12|nv21|nv16|gray|rgb24|bgr24|rgba|bgra|argb|abgr|rgb0|bgr0|0rgb|0bgr)$/;
 function bitDepth(pixelformat) {
     if (typeof pixelformat !== 'string') return DASH;
     if (/p016|p12(le|be)?$/.test(pixelformat)) return '12-bit';
     if (/p010|p10(le|be)?$/.test(pixelformat)) return '10-bit';
-    return '8-bit';
+    if (EIGHT_BIT_FORMATS.test(pixelformat)) return '8-bit';
+    return DASH;
 }
 
 function fpsLabel(stats) {

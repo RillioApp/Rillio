@@ -48,7 +48,10 @@ const { INITIAL, infoReducer, describeInfo } = require('./streamInfoModel') as {
     infoReducer: (state: State, event: any) => State,
     describeInfo: (stream: any, answer: any) => Info,
 };
-const { colourKey } = require('rillio/common/colourKind') as { colourKey: (stream: any) => string | null };
+const { colourKey, streamTrackers } = require('rillio/common/colourKind') as {
+    colourKey: (stream: any) => string | null,
+    streamTrackers: (stream: any) => string[],
+};
 const { torrentNumbers } = require('rillio/common/mediaStats') as { torrentNumbers: (statistics: any) => Swarm & { completed: number } };
 
 // How often the window asks for the torrent's peers and speed (the player's
@@ -85,6 +88,9 @@ const PHASE_TEXT: Record<string, string> = {
     reading: 'Reading the file...',
     noPeers: 'Nobody is sharing this file right now.',
     timeout: 'This file is too slow to reach right now. Try again later.',
+    // The shell's PROBE_BYTES_MAX (probe.rs). Fast enough, just no picture
+    // in what it read: reading again would spend the same and stop the same.
+    capped: 'Read the limit of 256 MB without finding the details.',
     notVideo: 'This file is not a video.',
     cancelled: 'Stopped.',
     failed: 'Couldn\'t read this file.',
@@ -153,6 +159,10 @@ const StreamInfoModal = (
     const key = colourKey(stream) as string;
     const [infoHash, fileIdx] = key.split('/');
     const swarm = useSwarm(serverUrl, infoHash, fileIdx, open);
+    // The stream's own trackers, for the read (keyed by content: the stream
+    // object is new on every core update, its trackers are not).
+    const trackersId = streamTrackers(stream).join('\n');
+    const trackers = React.useMemo(() => (trackersId === '' ? [] : trackersId.split('\n')), [trackersId]);
 
     // One read per open (and per "Read again"); the stage events say where it is.
     React.useEffect(() => {
@@ -166,7 +176,7 @@ const StreamInfoModal = (
         }).then((stop: () => void) => {
             if (live) unlisten = stop; else stop();
         });
-        tauri.core.invoke('stream_info', { infoHash, fileIdx: Number(fileIdx), refresh: asked > 0 })
+        tauri.core.invoke('stream_info', { infoHash, fileIdx: Number(fileIdx), refresh: asked > 0, trackers })
             .then((answer: any) => {
                 if (live) dispatch({ type: 'answer', answer });
                 // The tile behind corrects itself with what was read.
@@ -180,12 +190,13 @@ const StreamInfoModal = (
             live = false;
             if (unlisten) unlisten();
         };
-    }, [open, asked, tauri, key, infoHash, fileIdx, onRead]);
+    }, [open, asked, tauri, key, infoHash, fileIdx, onRead, trackers]);
 
     // The window is mounted only while open, so leaving it any way (close,
     // Escape, navigating away) ends here. Not played: end the read and let
-    // its torrent go (the shell keeps a torrent the viewer played, or one
-    // that was in the cache before).
+    // its torrent go, whatever the read is doing (the shell never removes
+    // one that was in the cache before). Played: Play already made it the
+    // viewer's (`stream_info_play`), which also ended the window's read.
     React.useEffect(() => () => {
         if (!played.current) {
             tauri.core.invoke('stream_info_close', { infoHash })
@@ -198,14 +209,17 @@ const StreamInfoModal = (
         setAsked((n) => n + 1);
     }, []);
 
-    // Play keeps the read's torrent (the player adopts it) and closes the
-    // window: the details page stays mounted under the player, so an open
-    // window would sit over the video.
+    // Play makes the read's torrent the viewer's (an ordinary download from
+    // now on, resumed if its read paused it; the player then finds it with no
+    // second add) and closes the window: the details page stays mounted under
+    // the player, so an open window would sit over the video.
     const onPlay = React.useCallback((event: React.MouseEvent) => {
         played.current = true;
+        tauri.core.invoke('stream_info_play', { infoHash })
+            .catch((error: unknown) => console.error(`stream info ${key}: keeping the torrent for Play failed; the player adds it anew`, error));
         if (typeof stream.onClick === 'function') stream.onClick(event);
         onClose();
-    }, [stream, onClose]);
+    }, [stream, onClose, tauri, infoHash, key]);
 
     const info = React.useMemo(() => describeInfo(stream, state.answer), [stream, state.answer]);
     const busy = state.phase === 'connecting' || state.phase === 'reading';
@@ -293,7 +307,7 @@ const StreamInfoModal = (
                     : null}
             </div>
             <div className="flex flex-wrap items-center justify-end gap-2">
-                {!busy ?
+                {!busy && state.phase !== 'capped' ?
                     <Button variant="ghost" onClick={readAgain} className="h-9 gap-1.5 text-fg-muted hover:text-fg">
                         <RefreshCw className="size-4" />
                         Read again

@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rillio_streaming_server::engine::{Engine, FileRef, Handle};
+use rillio_streaming_server::engine::{Engine, Handle};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::mpv::{
@@ -465,12 +465,20 @@ impl SourceFactory for EngineSources {
                 // parity with the HTTP stream route, so playing over this byte
                 // plane never leaves a torrent pulling every file (a legacy
                 // all-files selection is narrowed here too).
+                // Get, never create: the check above can be outrun (a probe
+                // release removing the torrent right after it), and an add
+                // here would run inside mpv's open with none of the stream's
+                // trackers. Gone by now is the same refusal as absent above.
                 let (handle, idx) = engine
-                    // No trackers: the torrent is already in the session
-                    // (checked above), so nothing is added here.
-                    .get_or_create_for_file(&ih, FileRef::Index(idx), &[])
+                    .played_file(&ih, idx)
                     .await
-                    .map_err(|e| format!("rillio:// open {ih}/{idx} failed: {e:#}"))?;
+                    .map_err(|e| format!("rillio:// open {ih}/{idx} failed: {e:#}"))?
+                    .ok_or_else(|| {
+                        format!(
+                            "{ih}: not in the session (removed after the open looked); failing the load \
+                             immediately - the web side retries over the HTTP stream url"
+                        )
+                    })?;
                 // Mark active so the cache sweeper never evicts what is playing.
                 engine.touch(&ih);
 

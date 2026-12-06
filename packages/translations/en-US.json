@@ -672,7 +672,7 @@
 	"SETTINGS_INCOMING_FAILED": "Couldn't open a port: {{error}}",
 	"SETTINGS_INCOMING_SAVE_FAILED": "Couldn't reach the streaming server",
 	"SETTINGS_PROBE_COLOUR": "Check HDR before playing",
-	"SETTINGS_PROBE_COLOUR_DESC": "When a torrent's name doesn't say whether it's HDR or Dolby Vision, Rillio briefly opens the start of the few streams it might pick, one at a time, to find out, so the HDR picks are right. Each check joins that torrent's swarm for a few seconds and downloads what arrives meanwhile (tens of megabytes on a busy torrent), then deletes it.",
+	"SETTINGS_PROBE_COLOUR_DESC": "When a torrent's name doesn't say whether it's HDR or Dolby Vision, Rillio briefly opens the start of the few streams it might pick, one at a time, to find out, so the HDR picks are right. Each check joins that torrent's swarm for up to a minute (usually 10 to 20 seconds) and downloads at most 256 MB (we measured 20 to 90 MB on a busy torrent). It stops downloading once the start is read and deletes everything when the check is done.",
 	"SETTINGS_PROBE_COLOUR_ON": "HDR check on",
 	"SETTINGS_PROBE_COLOUR_OFF": "HDR check off",
 	"SETTINGS_PROBE_COLOUR_FAILED": "Couldn't reach the streaming server",

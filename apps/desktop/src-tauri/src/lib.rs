@@ -599,6 +599,7 @@ pub fn run() {
             probe::colour_probe_cancel,
             probe::stream_info,
             probe::stream_info_close,
+            probe::stream_info_play,
             thumbs::player_thumb_stop,
             thumbs::player_scene_cuts,
             autosync::subtitles_autosync,

@@ -19,7 +19,8 @@ fn make_torrent(name: &str, len: u64) -> Vec<u8> {
 async fn spawn(tag: &str) -> (String, reqwest::Client, Engine) {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let dir = std::env::temp_dir().join(format!("rillio-colour-{tag}"));
+    // Unique per run: two runs at once (or a stale dir) never share a store.
+    let dir = std::env::temp_dir().join(format!("rillio-colour-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let engine = Engine::new(dir.clone()).await.unwrap();

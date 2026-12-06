@@ -54,8 +54,7 @@ const parseResolution = (text) => {
     return null;
 };
 
-// The standard frame sizes the tiers name, by their width (the side scope
-// crops leave alone: a 1920x800 film is 1080p).
+// The standard frame sizes the tiers name.
 const STANDARD_FRAMES = [
     { resolution: 2160, width: 3840, height: 2160 },
     { resolution: 1440, width: 2560, height: 1440 },
@@ -65,16 +64,42 @@ const STANDARD_FRAMES = [
 ];
 
 // The resolution class of a file mpv read (the store's facts.video): the
-// standard frame nearest its width (its height when no width was read).
-// null when the facts hold no usable size.
+// standard frame it was cut from. A frame other than 16:9 keeps ONE edge of
+// its source frame and changes the other, so the edge that is still standard
+// names the class:
+// - the SHORT edge, first: ultrawide and 4:3 frames keep the height
+//   (3440x1440 is 1440p, 2560x1080 is 1080p, 1440x1080 is 1080p);
+// - else the LONG edge: a scope crop keeps the width (1920x800 is 1080p,
+//   3840x1600 is 4K, though their short edges are near 720 and 1440).
+// "Standard" allows an encode a few pixels off (STANDARD_SLACK). With
+// neither edge standard (DCI 4096x1716, PAL 720x576) it is the larger of the
+// classes each edge is nearest. Edges, not width and height, so a portrait
+// frame (1080x1920) classes like its landscape twin. With one side read, it
+// is taken as that side (width or height); null when neither side is usable.
+const STANDARD_SLACK = 0.02;
 const fileResolution = (video) => {
     const usable = (n) => typeof n === 'number' && Number.isFinite(n) && n > 0;
     if (!video || typeof video !== 'object') return null;
-    const side = usable(video.width) ? 'width' : usable(video.height) ? 'height' : null;
-    if (side === null) return null;
-    const nearest = STANDARD_FRAMES.reduce((best, frame) =>
-        (Math.abs(frame[side] - video[side]) < Math.abs(best[side] - video[side]) ? frame : best));
-    return nearest.resolution;
+    const nearest = (side, value) => STANDARD_FRAMES.reduce((best, frame) =>
+        (Math.abs(frame[side] - value) < Math.abs(best[side] - value) ? frame : best)).resolution;
+    const standard = (side, value) => {
+        const frame = STANDARD_FRAMES.find((f) => Math.abs(f[side] - value) <= f[side] * STANDARD_SLACK);
+        return frame ? frame.resolution : null;
+    };
+    const w = usable(video.width) ? video.width : null;
+    const h = usable(video.height) ? video.height : null;
+    if (w !== null && h !== null) {
+        const long = Math.max(w, h);
+        const short = Math.min(w, h);
+        const byHeight = standard('height', short);
+        if (byHeight !== null) return byHeight;
+        const byWidth = standard('width', long);
+        if (byWidth !== null) return byWidth;
+        return Math.max(nearest('width', long), nearest('height', short));
+    }
+    if (w !== null) return nearest('width', w);
+    if (h !== null) return nearest('height', h);
+    return null;
 };
 
 // Country (from a flag emoji) -> ISO 639-2 language code. Torrentio marks audio

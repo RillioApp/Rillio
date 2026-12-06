@@ -45,6 +45,10 @@ const infoReducer = (state, event) => {
         case 'answer': {
             const outcome = event.answer && event.answer.outcome;
             if (outcome === 'known' || outcome === 'probed') return { phase: 'done', answer: event.answer };
+            // Stopped at the byte limit: the torrent's file list is real (its
+            // metadata arrived), the file's details are not (mpv reports them
+            // only with a first frame). Shown unless an earlier read showed more.
+            if (outcome === 'capped') return { phase: 'capped', answer: state.answer || event.answer };
             // A failed re-read keeps what an earlier read showed.
             return { phase: FAILURE_OF_OUTCOME[outcome] || 'failed', answer: state.answer };
         }
