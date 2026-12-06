@@ -9,7 +9,10 @@
 import React from 'react';
 import { serverFetch } from 'rillio/common/serverFetch';
 
-const { colourKey } = require('rillio/common/colourKind') as { colourKey: (stream: any) => string | null };
+const { colourKey, streamTrackers } = require('rillio/common/colourKind') as {
+    colourKey: (stream: any) => string | null,
+    streamTrackers: (stream: any) => string[],
+};
 const { nextProbe } = require('./colourProbing') as {
     nextProbe: (candidates: any[], attempted: Set<string | null>, spent: number, limit: number) => any | null,
 };
@@ -105,7 +108,7 @@ export const useColourProbes = (
         spent.current += 1;
         running.current = true;
         const askedFor = title;
-        tauri.core.invoke('colour_probe', { infoHash, fileIdx: Number(fileIdx) })
+        tauri.core.invoke('colour_probe', { infoHash, fileIdx: Number(fileIdx), trackers: streamTrackers(next.stream) })
             .then((answer: ProbeAnswer) => {
                 if (answer.record && currentTitle.current === askedFor) onAnswer(key, answer.record);
             })

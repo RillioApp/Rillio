@@ -166,13 +166,16 @@ describe('what the window shows', () => {
     });
 });
 
-describe('a file resolution is the standard frame nearest its width', () => {
+describe('a file resolution is the larger of its width class and its height class', () => {
     it.each([
         [{ width: 3840, height: 2160 }, 2160],
         [{ width: 3840, height: 1600 }, 2160],
         [{ width: 1920, height: 800 }, 1080],
+        [{ width: 1440, height: 1080 }, 1080],
+        [{ width: 960, height: 720 }, 720],
         [{ width: 1280, height: 534 }, 720],
         [{ height: 1080 }, 1080],
+        [{ width: 1920 }, 1080],
         [{}, null],
         [null, null],
         [{ width: 'wide' }, null],

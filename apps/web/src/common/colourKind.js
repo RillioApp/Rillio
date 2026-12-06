@@ -187,4 +187,17 @@ const colourKey = (stream) => {
     return `${stream.infoHash.toLowerCase()}/${file}`;
 };
 
-module.exports = { KINDS, nameEvidence, streamText, resolveColour, colourLabel, colourName, colourKey };
+/**
+ * A torrent stream's own trackers, as its play would announce to them: the
+ * addon's `sources` (the core serializes them as `announce`), `tracker:`
+ * prefix dropped, `dht:` entries left out (they name no tracker). A probe
+ * of the stream passes these on so it finds the peers the play would.
+ */
+const streamTrackers = (stream) => {
+    const sources = stream && Array.isArray(stream.announce) ? stream.announce : [];
+    return sources
+        .filter((source) => typeof source === 'string' && !source.startsWith('dht:'))
+        .map((source) => (source.startsWith('tracker:') ? source.slice('tracker:'.length) : source));
+};
+
+module.exports = { KINDS, nameEvidence, streamText, resolveColour, colourLabel, colourName, colourKey, streamTrackers };

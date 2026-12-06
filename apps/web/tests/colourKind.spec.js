@@ -3,7 +3,20 @@
 // guards, and the resolver's evidence order (measured > probed > named >
 // unknown) over missing, partial and old-shape store records.
 
-const { nameEvidence, streamText, resolveColour, colourLabel, colourKey } = require('../src/common/colourKind');
+const { nameEvidence, streamText, resolveColour, colourLabel, colourKey, streamTrackers } = require('../src/common/colourKind');
+
+describe('a stream\'s own trackers, for its probe', () => {
+    it('keeps the tracker sources, drops dht entries and the prefix', () => {
+        const stream = { infoHash: 'a'.repeat(40), announce: ['tracker:udp://tracker.example:1337/announce', 'dht:' + 'a'.repeat(40), 'udp://bare.example:80'] };
+        expect(streamTrackers(stream)).toEqual(['udp://tracker.example:1337/announce', 'udp://bare.example:80']);
+    });
+
+    it('a stream without sources has none', () => {
+        expect(streamTrackers({ infoHash: 'a'.repeat(40) })).toEqual([]);
+        expect(streamTrackers(null)).toEqual([]);
+        expect(streamTrackers({ announce: [42, null] })).toEqual([]);
+    });
+});
 
 const kindOf = (text) => nameEvidence(text).kind;
 

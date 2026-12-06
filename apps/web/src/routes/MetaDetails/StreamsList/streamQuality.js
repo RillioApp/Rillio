@@ -53,8 +53,7 @@ const parseResolution = (text) => {
     return null;
 };
 
-// The standard frame sizes the tiers name, by their width (the side scope
-// crops leave alone: a 1920x800 film is 1080p).
+// The standard frame sizes the tiers name.
 const STANDARD_FRAMES = [
     { resolution: 2160, width: 3840, height: 2160 },
     { resolution: 1440, width: 2560, height: 1440 },
@@ -64,16 +63,18 @@ const STANDARD_FRAMES = [
 ];
 
 // The resolution class of a file mpv read (the store's facts.video): the
-// standard frame nearest its width (its height when no width was read).
-// null when the facts hold no usable size.
+// larger of the class its width is nearest and the class its height is
+// nearest. Each side alone misjudges a common shape: a scope crop keeps the
+// width (1920x800 is 1080p, its height is near 720), a 4:3 frame keeps the
+// height (1440x1080 is 1080p, its width is near 1280). A side that was not
+// read is left out; null when neither side is usable.
 const fileResolution = (video) => {
     const usable = (n) => typeof n === 'number' && Number.isFinite(n) && n > 0;
     if (!video || typeof video !== 'object') return null;
-    const side = usable(video.width) ? 'width' : usable(video.height) ? 'height' : null;
-    if (side === null) return null;
-    const nearest = STANDARD_FRAMES.reduce((best, frame) =>
-        (Math.abs(frame[side] - video[side]) < Math.abs(best[side] - video[side]) ? frame : best));
-    return nearest.resolution;
+    const classOf = (side) => STANDARD_FRAMES.reduce((best, frame) =>
+        (Math.abs(frame[side] - video[side]) < Math.abs(best[side] - video[side]) ? frame : best)).resolution;
+    const classes = ['width', 'height'].filter((side) => usable(video[side])).map(classOf);
+    return classes.length === 0 ? null : Math.max(...classes);
 };
 
 // Country (from a flag emoji) -> ISO 639-2 language code. Torrentio marks audio
