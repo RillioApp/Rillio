@@ -231,10 +231,11 @@ impl Inner {
 /// arrive as `subtitles-generate` events. Calling it again for the same url
 /// re-sends what is already recognized and keeps the worker going.
 ///
-/// Refuses (the web shows the message) without a GPU that can run the
-/// recognizer, and with `asr::MODEL_MISSING:<bytes>` while the model is not
-/// installed and `download` is not set: the web asks the viewer, and their
-/// yes is a start with `download: true`.
+/// Refuses with `asr::MODEL_MISSING:<bytes>` while the model is not
+/// installed and `download` is not set (answered before any GPU is looked
+/// at): the web asks the viewer, and their yes is a start with
+/// `download: true`. Refuses with `asr::NO_GPU` without a GPU that can run
+/// the recognizer. See [`gate`].
 #[tauri::command]
 pub async fn subtitles_generate_start(
     app: AppHandle,
@@ -244,26 +245,24 @@ pub async fn subtitles_generate_start(
 ) -> Result<(), String> {
     let url = crate::thumbs::resolve_shadow_url(&app, &url)?;
     crate::thumbs::validate_url(&url)?;
-    // The GPU first: no point asking for a download that cannot run.
-    let adapters = tauri::async_runtime::spawn_blocking(asr::adapters).await.map_err(|e| format!("transcribe: {e}"))?;
-    let adapter = asr::pick_adapter(&adapters)?;
+    static WHISPER_CLEANED: std::sync::Once = std::sync::Once::new();
+    if let Ok(data) = app.path().app_data_dir() {
+        WHISPER_CLEANED.call_once(|| {
+            asr::remove_whisper_leftovers(&data);
+        });
+    }
     let manifest = Manifest::embedded();
     let root = model_root(&app, &manifest)?;
-    let missing: Vec<String> = manifest.missing(&root.path).iter().map(|f| f.path.clone()).collect();
-    if !missing.is_empty() {
-        if root.dev {
-            return Err(format!(
-                "{} ({}) lacks {} at the manifest's sizes",
-                asr::MODELS_DIR_ENV,
-                root.path.display(),
-                missing.join(", ")
-            ));
-        }
-        if download != Some(true) {
-            let bytes: u64 = manifest.files.iter().filter(|f| missing.contains(&f.path)).map(|f| f.bytes).sum();
-            return Err(format!("{}:{bytes}", asr::MODEL_MISSING));
-        }
+    let missing = manifest.missing(&root.path);
+    let missing_bytes = (!missing.is_empty()).then(|| missing.iter().map(|f| f.bytes).sum::<u64>());
+    if root.dev && !missing.is_empty() {
+        let names: Vec<&str> = missing.iter().map(|f| f.path.as_str()).collect();
+        tracing::warn!("transcribe: {} lacks {}", root.path.display(), names.join(", "));
     }
+    let dev = root.dev;
+    let adapter = tauri::async_runtime::spawn_blocking(move || gate(missing_bytes, dev, download, asr::adapters_cached))
+        .await
+        .map_err(|e| format!("transcribe: {e}"))??;
     let arc = state.inner.clone();
     let (begin, replay, language, complete) = {
         let mut inner = arc.lock().map_err(|_| "transcribe: poisoned")?;
@@ -355,12 +354,17 @@ impl Job {
 }
 
 fn worker(job: Job) {
+    let mut slot = Slot::new(job.arc.clone(), job.generation);
     let result = {
         // The predecessor's engine is gone once this lock is ours.
         let _run = job.run.lock().unwrap_or_else(|p| p.into_inner());
-        run(&job)
+        // A panic in the GPU stack outside the engine's own guards ends the
+        // run as an error (the engine, a local of `run`, is dropped on the
+        // way out), never a silently dead worker.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job)))
+            .unwrap_or_else(|_| Err("AI subtitles stopped: the graphics driver failed".into()))
     };
-    let still_current = job.arc.lock().map(|mut inner| inner.finish(job.generation)).unwrap_or(false);
+    let still_current = slot.finish();
     match result {
         Ok(Finish::Complete) if still_current => {
             save_cache(&job.app, &job.arc, &job.url, &job.manifest);
@@ -374,6 +378,88 @@ fn worker(job: Job) {
             }
         }
     }
+}
+
+/// Decides whether a run whose chunks will not decode should end (review 1
+/// P2-2). A chunk ahead of the playhead may simply not be here yet (a
+/// torrent region), so its failures only wait. A chunk the player has
+/// already played past has its data, so when such chunks fail
+/// `DECODE_GIVE_UP` times in a row and nothing has decoded in this run, the
+/// stream's audio cannot be decoded at all: the run ends with the error and
+/// the engine gives the card back, instead of retrying forever.
+#[derive(Default)]
+struct DecodeWatch {
+    decoded_any: bool,
+    played_failures: u32,
+}
+
+const DECODE_GIVE_UP: u32 = 3;
+
+impl DecodeWatch {
+    /// A chunk failed to decode, with the playhead at `playhead_ms`. True
+    /// when the run should end.
+    fn failed(&mut self, chunk: u32, playhead_ms: i64) -> bool {
+        if self.decoded_any {
+            return false;
+        }
+        if ChunkWindow::of(chunk).to_ms <= playhead_ms {
+            self.played_failures += 1;
+        }
+        self.played_failures >= DECODE_GIVE_UP
+    }
+
+    fn decoded(&mut self) {
+        self.decoded_any = true;
+        self.played_failures = 0;
+    }
+}
+
+/// A worker's hold on its stream's slot (`Inner::worker_alive`). Freed by
+/// [`Slot::finish`], or on drop when the worker dies some other way (a panic
+/// anywhere): without it a dead worker left the slot taken, and every later
+/// start spawned nothing (review 1 P3-1).
+struct Slot {
+    arc: Arc<Mutex<Inner>>,
+    generation: u64,
+    finished: bool,
+}
+
+impl Slot {
+    fn new(arc: Arc<Mutex<Inner>>, generation: u64) -> Self {
+        Self { arc, generation, finished: false }
+    }
+
+    /// Frees the slot. True when this worker was still the current one.
+    fn finish(&mut self) -> bool {
+        self.finished = true;
+        self.arc.lock().unwrap_or_else(|p| p.into_inner()).finish(self.generation)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish();
+        }
+    }
+}
+
+/// What a start needs before any work: the model, or the viewer's yes to
+/// download it, then a GPU that can run it. A missing model without the yes
+/// is answered first, before the graphics drivers are touched (`list` is not
+/// called), so an automatic start on a machine that never opted in loads no
+/// Vulkan layers (review 1 P3-2). `missing_bytes`: what the model still
+/// lacks, `None` when installed.
+fn gate(missing_bytes: Option<u64>, dev: bool, download: Option<bool>, list: impl FnOnce() -> Vec<Adapter>) -> Result<Adapter, String> {
+    if let Some(bytes) = missing_bytes {
+        if dev {
+            return Err(format!("{} lacks model files at the manifest's sizes", asr::MODELS_DIR_ENV));
+        }
+        if download != Some(true) {
+            return Err(format!("{}:{bytes}", asr::MODEL_MISSING));
+        }
+    }
+    asr::pick_adapter(&list())
 }
 
 /// Why a worker returned.
@@ -497,6 +583,7 @@ struct Stats {
     first_lines: bool,
     audio_s: f64,
     busy_s: f64,
+    decodes: DecodeWatch,
 }
 
 /// Decode one chunk with the audio around its edges, cut it into speech
@@ -506,11 +593,20 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
     let (app, arc, url) = (&job.app, &job.arc, job.url.as_str());
     let window = ChunkWindow::of(chunk);
     let samples = match crate::autosync::decode_pcm(url, window.from_ms as f64 / 1000.0, (window.to_ms - window.from_ms) as f64 / 1000.0) {
-        Ok(samples) => samples,
+        Ok(samples) => {
+            stats.decodes.decoded();
+            samples
+        }
         Err(e) => {
             // Typically a torrent region that is not downloaded yet; the
-            // player itself will stall there too, so waiting is right.
+            // player itself will stall there too, so waiting is right. But
+            // audio the player has already played that still will not
+            // decode means this stream's audio never will (DecodeWatch).
             tracing::debug!("transcribe: chunk {chunk} decode: {e}");
+            let playhead_ms = crate::shell::player_time_pos(app).map_or(0, |s| (s * 1000.0) as i64);
+            if stats.decodes.failed(chunk, playhead_ms) {
+                return Err(format!("The audio of this video could not be decoded: {e}"));
+            }
             if let Ok(mut inner) = arc.lock() {
                 inner.retry_after.insert(chunk, Instant::now() + RETRY_AFTER);
             }
@@ -939,6 +1035,66 @@ mod tests {
         assert!(inner.finish(second.generation));
         assert!(!inner.worker_alive);
         assert!(inner.begin().spawn);
+    }
+
+    /// Review 1 P2-2: a stream whose audio never decodes ends the run (so the
+    /// engine and its video memory go back) once chunks the player has
+    /// already played fail three times in a row; chunks ahead of the
+    /// playhead (a torrent region not here yet) never end it, and neither
+    /// does anything once one chunk has decoded.
+    #[test]
+    fn undecodable_audio_ends_the_run_but_a_missing_torrent_region_waits() {
+        // Chunk 1's window ends at 23.5 s.
+        let behind = ChunkWindow::of(1).to_ms + 1;
+        let mut watch = DecodeWatch::default();
+        assert!(!watch.failed(1, behind));
+        assert!(!watch.failed(0, behind));
+        assert!(!watch.failed(5, behind), "ahead of the playhead: not counted");
+        assert!(watch.failed(1, behind), "the third played chunk to fail ends the run");
+
+        let mut torrent = DecodeWatch::default();
+        for _ in 0..50 {
+            assert!(!torrent.failed(3, ChunkWindow::of(3).to_ms - 1), "not yet played: keeps waiting");
+        }
+
+        let mut decoded = DecodeWatch::default();
+        decoded.decoded();
+        for _ in 0..10 {
+            assert!(!decoded.failed(0, behind), "this stream has decoded: a failure is a gap, not the format");
+        }
+    }
+
+    /// Review 1 P3-1: a worker that dies by a panic still frees its slot, so
+    /// the next start spawns a new one.
+    #[test]
+    fn a_panicking_worker_frees_its_slot() {
+        let arc = Arc::new(Mutex::new(Inner::default()));
+        let begin = arc.lock().unwrap().begin();
+        let worker_arc = arc.clone();
+        let joined = std::thread::spawn(move || {
+            let _slot = Slot::new(worker_arc, begin.generation);
+            panic!("the graphics driver went away");
+        })
+        .join();
+        assert!(joined.is_err());
+        let mut inner = arc.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!inner.worker_alive);
+        assert!(inner.begin().spawn);
+    }
+
+    /// Review 1 P3-2: without the viewer's yes, a missing model is answered
+    /// before any graphics adapter is enumerated (automatic starts included).
+    #[test]
+    fn a_missing_model_is_answered_before_the_gpu_is_touched() {
+        let enumerate = || -> Vec<Adapter> { panic!("enumerated the adapters") };
+        assert_eq!(gate(Some(853), false, None, enumerate), Err(format!("{}:853", asr::MODEL_MISSING)));
+        assert_eq!(gate(Some(853), false, Some(false), enumerate), Err(format!("{}:853", asr::MODEL_MISSING)));
+        let discrete = Adapter { api: "vulkan".into(), kind: "discrete".into(), name: "card".into() };
+        let list = || vec![discrete.clone()];
+        assert_eq!(gate(Some(853), false, Some(true), list), Ok(discrete.clone()), "the yes downloads, on a card that can run it");
+        assert_eq!(gate(None, false, None, list), Ok(discrete.clone()));
+        assert_eq!(gate(None, false, None, Vec::new), Err(asr::NO_GPU.to_string()));
+        assert!(gate(Some(1), true, Some(true), enumerate).unwrap_err().contains(asr::MODELS_DIR_ENV), "a dev folder never downloads");
     }
 
     /// The spoken language locks to the majority of the first regions, then

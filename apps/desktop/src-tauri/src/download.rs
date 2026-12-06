@@ -5,10 +5,14 @@
 //! long-lived connections, and its redirect tokens expire, so the recipe that
 //! works (Stage 0, `ranged-download.ps1`) is: split the file into `PARTS`
 //! ranges fetched in parallel; each part is fetched as sequential pieces of
-//! `PIECE_BYTES`, appended to its own `.partN` file only once complete, so a
-//! dropped connection costs one piece; every piece is requested against the
-//! ORIGINAL url so the redirect re-resolves; a stalled connection is aborted
-//! fast and retried with backoff. Resume keeps complete pieces in the part
+//! `PIECE_BYTES`, appended to its own `.partN` file only once complete;
+//! every piece is requested against the ORIGINAL url so the redirect
+//! re-resolves; a connection that stops delivering is aborted and retried
+//! with backoff, and the retry asks only for the bytes the piece still lacks,
+//! so a dropped or stopped connection costs nothing already received. A slow
+//! connection is never a stall: below about 6 Mbit/s, or beside a torrent,
+//! every connection is slow, and restarting slow pieces meant never finishing
+//! (review 1 P2-1). Resume across runs keeps complete pieces in the part
 //! files and discards partial ones. The parts are joined into `dest`
 //! atomically and the sha256 verified.
 
@@ -28,10 +32,11 @@ use sha2::{Digest as _, Sha256};
 pub const PARTS: usize = 4;
 /// Bytes per sequential piece within a part: the most a dropped connection costs.
 pub const PIECE_BYTES: u64 = 64 * 1024 * 1024;
-/// A connection delivering less than this over `STALL_WINDOW` is treated as
-/// silently stalled by the CDN: the piece is aborted and refetched on a fresh
-/// connection.
-pub const STALL_MIN_BYTES_PER_SEC: u64 = 200_000;
+/// A connection delivering less than this over `STALL_WINDOW` has stopped
+/// (a CDN connection that goes silent without closing): it is aborted and
+/// the piece continues on a fresh one. 16 KB in 15 s is about 1 KB/s, far
+/// below any link that is still moving.
+pub const STALL_FLOOR_BYTES: u64 = 16 * 1024;
 pub const STALL_WINDOW: Duration = Duration::from_secs(15);
 /// Attempts per piece before the whole fetch fails.
 pub const MAX_PIECE_ATTEMPTS: u32 = 40;
@@ -47,7 +52,8 @@ const SHA256_HEX_LEN: usize = 64;
 pub struct Config {
     pub parts: usize,
     pub piece_bytes: u64,
-    pub stall_min_bytes_per_sec: u64,
+    /// Bytes per `stall_window` below which a connection has stopped.
+    pub stall_floor_bytes: u64,
     pub stall_window: Duration,
     pub max_piece_attempts: u32,
     pub retry_backoff_first: Duration,
@@ -59,7 +65,7 @@ impl Default for Config {
         Self {
             parts: PARTS,
             piece_bytes: PIECE_BYTES,
-            stall_min_bytes_per_sec: STALL_MIN_BYTES_PER_SEC,
+            stall_floor_bytes: STALL_FLOOR_BYTES,
             stall_window: STALL_WINDOW,
             max_piece_attempts: MAX_PIECE_ATTEMPTS,
             retry_backoff_first: RETRY_BACKOFF_FIRST,
@@ -335,20 +341,24 @@ async fn fetch_piece_with_retries<P: Fn(u64, u64) + Send + Sync>(
     reporter: &Reporter<P>,
 ) -> Result<(), String> {
     let mut backoff = cfg.retry_backoff_first;
+    // Bytes of this piece already in the `.piece` file: a retry continues
+    // after them instead of starting the piece over.
+    let mut have = 0u64;
     for attempt in 1..=cfg.max_piece_attempts {
         let mut received = 0;
-        match fetch_piece(cfg, client, url, start, end, piece, reporter, &mut received).await {
+        match fetch_piece(cfg, client, url, start, end, have, piece, reporter, &mut received).await {
             Ok(()) => return Ok(()),
             Err(PieceError::Fatal(msg)) => {
-                reporter.discard(received);
+                reporter.discard(have + received);
                 return Err(msg);
             }
             Err(PieceError::Retry(msg)) => {
-                reporter.discard(received);
+                // What arrived is on disk and stays counted.
+                have += received;
                 if attempt == cfg.max_piece_attempts {
                     return Err(format!("download: bytes {start}-{end} failed {attempt} times, last: {msg}"));
                 }
-                tracing::warn!("download: bytes {start}-{end} attempt {attempt}: {msg}; retrying in {backoff:?}");
+                tracing::warn!("download: bytes {start}-{end} attempt {attempt}: {msg}; continuing from byte {} in {backoff:?}", start + have);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(cfg.retry_backoff_max);
             }
@@ -357,10 +367,11 @@ async fn fetch_piece_with_retries<P: Fn(u64, u64) + Send + Sync>(
     Err(format!("download: bytes {start}-{end}: no attempts configured"))
 }
 
-/// One attempt at one piece: a ranged GET against the original url streamed
-/// into the `.piece` file, aborted as a stall when the trailing window
-/// delivers less than the minimum rate. `received` reports the bytes counted
-/// into the reporter so far, so a failed attempt can be un-counted.
+/// One attempt at the rest of one piece: the `.piece` file already holds its
+/// first `have` bytes, so this is a ranged GET for `start + have ..= end`
+/// against the original url, appended to the file, and aborted when a
+/// window passes with (almost) nothing delivered. `received` reports the
+/// bytes this attempt counted into the reporter.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_piece<P: Fn(u64, u64) + Send + Sync>(
     cfg: &Config,
@@ -368,20 +379,22 @@ async fn fetch_piece<P: Fn(u64, u64) + Send + Sync>(
     url: &str,
     start: u64,
     end: u64,
+    have: u64,
     piece: &Path,
     reporter: &Reporter<P>,
     received: &mut u64,
 ) -> Result<(), PieceError> {
-    let expected = end - start + 1;
+    let from = start + have;
+    let expected = end - from + 1;
     let response = client
         .get(url)
-        .header(RANGE, format!("bytes={start}-{end}"))
+        .header(RANGE, format!("bytes={from}-{end}"))
         .send()
         .await
         .map_err(|e| PieceError::Retry(format!("request: {e}")))?;
     let status = response.status();
     if status == StatusCode::OK {
-        return Err(PieceError::Fatal(format!("download: {url} ignored Range bytes={start}-{end} (answered 200)")));
+        return Err(PieceError::Fatal(format!("download: {url} ignored Range bytes={from}-{end} (answered 200)")));
     }
     if status != StatusCode::PARTIAL_CONTENT {
         let retryable = status.is_server_error()
@@ -390,21 +403,20 @@ async fn fetch_piece<P: Fn(u64, u64) + Send + Sync>(
         return Err(if retryable {
             PieceError::Retry(format!("HTTP {status}"))
         } else {
-            PieceError::Fatal(format!("download: {url} bytes={start}-{end}: HTTP {status}"))
+            PieceError::Fatal(format!("download: {url} bytes={from}-{end}: HTTP {status}"))
         });
     }
     if let Some(len) = response.content_length() {
         if len != expected {
             return Err(PieceError::Fatal(format!(
-                "download: {url} answered bytes={start}-{end} with {len} bytes instead of {expected}"
+                "download: {url} answered bytes={from}-{end} with {len} bytes instead of {expected}"
             )));
         }
     }
 
-    let mut file =
-        std::fs::File::create(piece).map_err(|e| PieceError::Fatal(format!("download: creating {}: {e}", piece.display())))?;
+    let mut file = open_piece(piece, have).map_err(PieceError::Fatal)?;
     let mut stream = response.bytes_stream();
-    let stall_floor = cfg.stall_min_bytes_per_sec * cfg.stall_window.as_secs();
+    let stall_floor = cfg.stall_floor_bytes;
     let mut window_start = Instant::now();
     let mut window_bytes = 0u64;
     loop {
@@ -422,7 +434,7 @@ async fn fetch_piece<P: Fn(u64, u64) + Send + Sync>(
                 reporter.add(n);
                 if *received > expected {
                     return Err(PieceError::Fatal(format!(
-                        "download: {url} sent more than the {expected} bytes asked for (bytes={start}-{end})"
+                        "download: {url} sent more than the {expected} bytes asked for (bytes={from}-{end})"
                     )));
                 }
             }
@@ -430,7 +442,7 @@ async fn fetch_piece<P: Fn(u64, u64) + Send + Sync>(
         if window_start.elapsed() >= cfg.stall_window {
             if window_bytes < stall_floor {
                 return Err(PieceError::Retry(format!(
-                    "stalled: {window_bytes} bytes in {:?} (floor {stall_floor})",
+                    "stopped: {window_bytes} bytes in {:?} (floor {stall_floor})",
                     cfg.stall_window
                 )));
             }
@@ -446,18 +458,48 @@ async fn fetch_piece<P: Fn(u64, u64) + Send + Sync>(
     Ok(())
 }
 
+/// Opens the `.piece` file to continue after its first `have` bytes (a fresh,
+/// empty file when `have` is 0). Anything past `have` (a write the last
+/// attempt did not finish) is cut off first.
+fn open_piece(piece: &Path, have: u64) -> Result<std::fs::File, String> {
+    use std::io::{Seek as _, SeekFrom};
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(have == 0)
+        .open(piece)
+        .map_err(|e| format!("download: opening {}: {e}", piece.display()))?;
+    file.set_len(have).map_err(|e| format!("download: truncating {}: {e}", piece.display()))?;
+    file.seek(SeekFrom::End(0)).map_err(|e| format!("download: seeking {}: {e}", piece.display()))?;
+    Ok(file)
+}
+
+/// Why a join failed.
+enum JoinError {
+    /// The parts are wrong (a size or the sha256): they can never become the
+    /// right file.
+    Mismatch(String),
+    /// Reading or writing failed (a full disk): the parts are fine and stay.
+    Io(String),
+}
+
 /// Streams the parts into `dest.tmp` while hashing, checks every size and the
-/// digest, then renames over `dest`. Any mismatch removes the joined file AND
-/// the parts: bytes that hash wrong can never become the right file.
+/// digest, then renames over `dest`. A mismatch removes the joined file AND
+/// the parts: bytes that hash wrong can never become the right file. An I/O
+/// failure removes only the joined file; the next try joins the parts again.
 fn join_and_verify(dest: &Path, parts: &[(PathBuf, u64)], total: u64, expected_hash: &str) -> Result<(), String> {
     let tmp = tmp_path(dest);
-    let result = join_into(&tmp, parts, total, expected_hash);
-    if let Err(e) = result {
+    if let Err(e) = join_into(&tmp, parts, total, expected_hash) {
         let _ = std::fs::remove_file(&tmp);
-        for (part, _) in parts {
-            let _ = std::fs::remove_file(part);
-        }
-        return Err(e);
+        return Err(match e {
+            JoinError::Mismatch(e) => {
+                for (part, _) in parts {
+                    let _ = std::fs::remove_file(part);
+                }
+                e
+            }
+            JoinError::Io(e) => e,
+        });
     }
     std::fs::rename(&tmp, dest).map_err(|e| format!("download: placing {}: {e}", dest.display()))?;
     for (part, _) in parts {
@@ -466,37 +508,39 @@ fn join_and_verify(dest: &Path, parts: &[(PathBuf, u64)], total: u64, expected_h
     Ok(())
 }
 
-fn join_into(tmp: &Path, parts: &[(PathBuf, u64)], total: u64, expected_hash: &str) -> Result<(), String> {
-    let mut output = std::io::BufWriter::new(
-        std::fs::File::create(tmp).map_err(|e| format!("download: creating {}: {e}", tmp.display()))?,
-    );
+fn join_into(tmp: &Path, parts: &[(PathBuf, u64)], total: u64, expected_hash: &str) -> Result<(), JoinError> {
+    let io = |what: &str, path: &Path, e: std::io::Error| JoinError::Io(format!("download: {what} {}: {e}", path.display()));
+    let mut output = std::io::BufWriter::new(std::fs::File::create(tmp).map_err(|e| io("creating", tmp, e))?);
     let mut hasher = Sha256::new();
     let mut written = 0u64;
     let mut buf = vec![0u8; JOIN_BUFFER_BYTES];
     for (part, expected_len) in parts {
-        let len = std::fs::metadata(part).map_err(|e| format!("download: reading {}: {e}", part.display()))?.len();
+        let len = std::fs::metadata(part).map_err(|e| io("reading", part, e))?.len();
         if len != *expected_len {
-            return Err(format!("download: size mismatch: {} is {len} bytes, expected {expected_len}", part.display()));
+            return Err(JoinError::Mismatch(format!(
+                "download: size mismatch: {} is {len} bytes, expected {expected_len}",
+                part.display()
+            )));
         }
-        let mut input = std::fs::File::open(part).map_err(|e| format!("download: opening {}: {e}", part.display()))?;
+        let mut input = std::fs::File::open(part).map_err(|e| io("opening", part, e))?;
         loop {
-            let n = input.read(&mut buf).map_err(|e| format!("download: reading {}: {e}", part.display()))?;
+            let n = input.read(&mut buf).map_err(|e| io("reading", part, e))?;
             if n == 0 {
                 break;
             }
-            output.write_all(&buf[..n]).map_err(|e| format!("download: writing {}: {e}", tmp.display()))?;
+            output.write_all(&buf[..n]).map_err(|e| io("writing", tmp, e))?;
             hasher.update(&buf[..n]);
             written += n as u64;
         }
     }
-    output.flush().map_err(|e| format!("download: writing {}: {e}", tmp.display()))?;
+    output.flush().map_err(|e| io("writing", tmp, e))?;
     drop(output);
     if written != total {
-        return Err(format!("download: size mismatch: joined {written} bytes, expected {total}"));
+        return Err(JoinError::Mismatch(format!("download: size mismatch: joined {written} bytes, expected {total}")));
     }
     let actual = hex(&hasher.finalize());
     if actual != expected_hash {
-        return Err(format!("download: sha256 mismatch: got {actual}, expected {expected_hash}"));
+        return Err(JoinError::Mismatch(format!("download: sha256 mismatch: got {actual}, expected {expected_hash}")));
     }
     Ok(())
 }
@@ -543,7 +587,7 @@ mod tests {
         Config {
             parts: 4,
             piece_bytes: TEST_PIECE_BYTES,
-            stall_min_bytes_per_sec: 1,
+            stall_floor_bytes: 1,
             stall_window: Duration::from_secs(5),
             max_piece_attempts: 3,
             retry_backoff_first: Duration::from_millis(10),
@@ -569,11 +613,19 @@ mod tests {
         hex(&Sha256::digest(bytes))
     }
 
+    #[derive(Default)]
     struct Served {
         body: Vec<u8>,
         honor_range: bool,
         /// Every `(start, end)` a client asked for, in arrival order.
         ranges: Mutex<Vec<(u64, u64)>>,
+        /// A slow link: every response is sent as `(chunk bytes, pause)` steps.
+        throttle: Option<(usize, Duration)>,
+        /// The first request starting at this offset sends `stall_after`
+        /// bytes, then nothing more (a connection that silently stops).
+        stall_once_at: Option<u64>,
+        stall_after: usize,
+        stalled: std::sync::atomic::AtomicBool,
     }
 
     async fn serve(State(s): State<Arc<Served>>, headers: HeaderMap) -> Response {
@@ -588,12 +640,26 @@ mod tests {
             .expect("test client sends bytes=a-b");
         s.ranges.lock().unwrap().push((start, end));
         let slice = s.body[start as usize..=end as usize].to_vec();
-        (
-            StatusCode::PARTIAL_CONTENT,
-            [(header::CONTENT_RANGE, format!("bytes {start}-{end}/{}", s.body.len()))],
-            slice,
-        )
-            .into_response()
+        let headers = [
+            (header::CONTENT_RANGE, format!("bytes {start}-{end}/{}", s.body.len())),
+            (header::CONTENT_LENGTH, slice.len().to_string()),
+        ];
+        let stall = s.stall_once_at == Some(start) && !s.stalled.swap(true, Ordering::SeqCst);
+        if stall {
+            let head = slice[..s.stall_after].to_vec();
+            let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(head) })
+                .chain(futures_util::stream::pending());
+            return (StatusCode::PARTIAL_CONTENT, headers, axum::body::Body::from_stream(stream)).into_response();
+        }
+        if let Some((chunk, pause)) = s.throttle {
+            let pieces: Vec<Vec<u8>> = slice.chunks(chunk).map(|c| c.to_vec()).collect();
+            let stream = futures_util::stream::iter(pieces).then(move |piece| async move {
+                tokio::time::sleep(pause).await;
+                Ok::<_, std::io::Error>(piece)
+            });
+            return (StatusCode::PARTIAL_CONTENT, headers, axum::body::Body::from_stream(stream)).into_response();
+        }
+        (StatusCode::PARTIAL_CONTENT, headers, slice).into_response()
     }
 
     /// Starts the range-capable test server on a free port; returns the file url.
@@ -623,7 +689,7 @@ mod tests {
     async fn full_fetch_is_byte_identical_with_the_right_hash() {
         let body = random_body(TEST_BODY_BYTES);
         let hash = sha256_of(&body);
-        let served = Arc::new(Served { body: body.clone(), honor_range: true, ranges: Mutex::new(Vec::new()) });
+        let served = Arc::new(Served { body: body.clone(), honor_range: true, ..Default::default() });
         let url = start_server(served.clone()).await;
         let dir = fresh_dir("full");
         let dest = dir.join("file.bin");
@@ -651,7 +717,7 @@ mod tests {
     async fn resume_keeps_complete_pieces_and_discards_partial_ones() {
         let body = random_body(TEST_BODY_BYTES);
         let hash = sha256_of(&body);
-        let served = Arc::new(Served { body: body.clone(), honor_range: true, ranges: Mutex::new(Vec::new()) });
+        let served = Arc::new(Served { body: body.clone(), honor_range: true, ..Default::default() });
         let url = start_server(served.clone()).await;
         let dir = fresh_dir("resume");
         let dest = dir.join("file.bin");
@@ -682,7 +748,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn wrong_sha256_fails_and_leaves_nothing() {
         let body = random_body(TEST_BODY_BYTES);
-        let served = Arc::new(Served { body: body.clone(), honor_range: true, ranges: Mutex::new(Vec::new()) });
+        let served = Arc::new(Served { body: body.clone(), honor_range: true, ..Default::default() });
         let url = start_server(served).await;
         let dir = fresh_dir("badhash");
         let dest = dir.join("file.bin");
@@ -699,7 +765,7 @@ mod tests {
     async fn server_ignoring_range_fails_loudly() {
         let body = random_body(TEST_BODY_BYTES);
         let hash = sha256_of(&body);
-        let served = Arc::new(Served { body: body.clone(), honor_range: false, ranges: Mutex::new(Vec::new()) });
+        let served = Arc::new(Served { body: body.clone(), honor_range: false, ..Default::default() });
         let url = start_server(served).await;
         let dir = fresh_dir("norange");
         let dest = dir.join("file.bin");
@@ -714,7 +780,7 @@ mod tests {
     async fn wrong_expected_size_fails_before_downloading() {
         let body = random_body(TEST_BODY_BYTES);
         let hash = sha256_of(&body);
-        let served = Arc::new(Served { body: body.clone(), honor_range: true, ranges: Mutex::new(Vec::new()) });
+        let served = Arc::new(Served { body: body.clone(), honor_range: true, ..Default::default() });
         let url = start_server(served.clone()).await;
         let dir = fresh_dir("badsize");
         let dest = dir.join("file.bin");
@@ -724,6 +790,91 @@ mod tests {
         assert!(err.contains("server reports"), "{err}");
         assert_eq!(served.ranges.lock().unwrap().len(), 1, "only the probe was sent");
         assert!(leftovers(&dir).is_empty());
+    }
+
+    /// Review 1 P2-1: a slow link (each connection well under 200 KB/s, as
+    /// below about 6 Mbit/s total or beside a busy torrent) still finishes:
+    /// only a connection that stops is a stall.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_connection_that_keeps_moving_is_not_a_stall() {
+        let body = random_body(512 * 1024);
+        let hash = sha256_of(&body);
+        // 16 KB every 100 ms: about 160 KB/s per connection.
+        let served = Arc::new(Served { body: body.clone(), honor_range: true, throttle: Some((16 * 1024, Duration::from_millis(100))), ..Default::default() });
+        let url = start_server(served.clone()).await;
+        let dir = fresh_dir("slow");
+        let dest = dir.join("file.bin");
+        let cfg = Config {
+            parts: 2,
+            // One piece per part, 1.6 s each at this rate: longer than a window.
+            piece_bytes: 256 * 1024,
+            stall_window: Duration::from_secs(1),
+            max_piece_attempts: 2,
+            ..test_config()
+        };
+        let cfg = Config { stall_floor_bytes: Config::default().stall_floor_bytes, ..cfg };
+
+        fetch_with(&cfg, &url, &dest, body.len() as u64, &hash, |_, _| {}).await.unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let ranges = served.ranges.lock().unwrap();
+        assert_eq!(ranges.len(), 1 + 2, "the probe and one request per piece, no retries: {ranges:?}");
+    }
+
+    /// Review 1 P2-1: a connection that stops mid-piece is retried from the
+    /// bytes already received, not from the start of the piece, and the
+    /// progress never falls back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_connection_resumes_where_it_stopped() {
+        let body = random_body(TEST_BODY_BYTES);
+        let hash = sha256_of(&body);
+        let cfg = Config { stall_window: Duration::from_secs(1), ..test_config() };
+        let part1 = part_ranges(body.len() as u64, cfg.parts)[1];
+        let served = Arc::new(Served {
+            body: body.clone(),
+            honor_range: true,
+            stall_once_at: Some(part1.start),
+            stall_after: 100_000,
+            ..Default::default()
+        });
+        let url = start_server(served.clone()).await;
+        let dir = fresh_dir("stopped");
+        let dest = dir.join("file.bin");
+        let reports: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = reports.clone();
+
+        fetch_with(&cfg, &url, &dest, body.len() as u64, &hash, move |done, _| sink.lock().unwrap().push(done)).await.unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(leftovers(&dir), vec!["file.bin"]);
+        let ranges = served.ranges.lock().unwrap();
+        let piece_end = part1.start + TEST_PIECE_BYTES - 1;
+        assert!(ranges.contains(&(part1.start + 100_000, piece_end)), "resumed after the 100000 bytes it had: {ranges:?}");
+        assert_eq!(ranges.iter().filter(|r| r.0 == part1.start).count(), 1, "the piece was not restarted: {ranges:?}");
+        let reports = reports.lock().unwrap();
+        assert!(reports.windows(2).all(|w| w[0] <= w[1]), "progress never goes backwards: {reports:?}");
+    }
+
+    /// Review 1 P3-4: a write failure while joining (a full disk) removes only
+    /// the half-joined file; the complete parts stay for the next try.
+    #[test]
+    fn a_failed_join_write_keeps_the_parts() {
+        let dir = fresh_dir("joinio");
+        let dest = dir.join("file.bin");
+        let body = random_body(10_000);
+        let parts = vec![(part_path(&dest, 0), 6_000u64), (part_path(&dest, 1), 4_000u64)];
+        std::fs::write(&parts[0].0, &body[..6_000]).unwrap();
+        std::fs::write(&parts[1].0, &body[6_000..]).unwrap();
+        // The joined file cannot be created: a directory holds its name.
+        std::fs::create_dir(tmp_path(&dest)).unwrap();
+
+        let err = join_and_verify(&dest, &parts, 10_000, &sha256_of(&body)).unwrap_err();
+
+        assert!(err.contains("creating"), "{err}");
+        assert!(parts.iter().all(|(p, _)| p.exists()), "the parts survive: {:?}", leftovers(&dir));
+        std::fs::remove_dir(tmp_path(&dest)).unwrap();
+        join_and_verify(&dest, &parts, 10_000, &sha256_of(&body)).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body, "the next try joins them");
     }
 
     #[test]

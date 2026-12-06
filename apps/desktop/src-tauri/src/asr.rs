@@ -38,8 +38,14 @@ pub const MODELS_DIR_ENV: &str = "RILLIO_MODELS_DIR";
 /// the download allowed.
 pub const MODEL_MISSING: &str = "model-missing";
 
-/// The refusal without a GPU that can run the recognizer.
-pub const NO_GPU: &str = "AI subtitles need a graphics card (Vulkan or DirectX 12), and none was found on this computer.";
+/// The refusal without a GPU that can run the recognizer. The `no-gpu:`
+/// prefix lets the web keep an automatic start quiet (modelMissing.js
+/// noGpuMessage) and show the rest when the viewer picked AI.
+pub const NO_GPU: &str = "no-gpu:AI subtitles need a graphics card (Vulkan or DirectX 12), and none was found on this computer.";
+
+/// Rillio 0.1.52's whisper model under `<app data>\models` (about 190 MB) and
+/// its partial downloads (`<name>.<generation>.part`). Nothing reads them now.
+const WHISPER_MODEL_FILE: &str = "ggml-small-q5_1.bin";
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -182,6 +188,40 @@ pub fn adapters() -> Vec<Adapter> {
     }
 }
 
+/// The adapters, listed once per process: listing loads the Vulkan drivers
+/// and whatever layers overlay tools inject, which is not worth repeating on
+/// every start (review 1 P3-2).
+pub fn adapters_cached() -> Vec<Adapter> {
+    static LISTED: std::sync::OnceLock<Vec<Adapter>> = std::sync::OnceLock::new();
+    LISTED.get_or_init(adapters).clone()
+}
+
+/// Removes 0.1.52's whisper model and its partial downloads from
+/// `<app_data_dir>\models`, and nothing else there. Returns how many files
+/// went. A file that will not go is logged and left.
+pub fn remove_whisper_leftovers(app_data_dir: &Path) -> usize {
+    let models = app_data_dir.join("models");
+    let Ok(entries) = std::fs::read_dir(&models) else { return 0 };
+    let part_prefix = format!("{WHISPER_MODEL_FILE}.");
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let generation = name.strip_prefix(&part_prefix).and_then(|rest| rest.strip_suffix(".part"));
+        let ours = name == WHISPER_MODEL_FILE || generation.is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()));
+        if !ours || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) => tracing::warn!("asr: removing the old whisper model {}: {e}", entry.path().display()),
+        }
+    }
+    if removed > 0 {
+        tracing::info!("asr: removed {removed} file(s) of the old whisper model from {}", models.display());
+    }
+    removed
+}
+
 /// What one region was heard as.
 #[derive(Debug, Clone, Default)]
 pub struct Heard {
@@ -241,7 +281,11 @@ impl Engine {
     fn release(&mut self) {
         let Some(model) = self.model.take() else { return };
         let client = model.gpu.client.clone();
-        drop(model);
+        // Dropping frees device buffers through the GPU stack, which can
+        // panic like any of its calls.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(model))).is_err() {
+            tracing::warn!("asr: dropping the model panicked");
+        }
         let cleaned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| client.memory_cleanup()));
         match cleaned {
             Ok(Ok(())) => tracing::info!("asr: engine released"),
@@ -323,6 +367,26 @@ mod tests {
         assert_eq!(paths, ["model/config.json", "model/model.safetensors", "tokenizer.json"]);
         assert!(m.files.iter().all(|f| f.sha256.len() == 64));
         assert!(MODEL_BASE_URL.ends_with('/') && MODEL_BASE_URL.starts_with("https://huggingface.co/"));
+    }
+
+    /// Review 1 P3-5: the 0.1.52 whisper model and its partial downloads are
+    /// removed from `models\`; nothing else there is touched.
+    #[test]
+    fn the_old_whisper_model_is_removed_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("rillio-asr-whisper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        std::fs::create_dir_all(models.join("qwen3-asr-0.6b-all-q8-x-v1")).unwrap();
+        for name in ["ggml-small-q5_1.bin", "ggml-small-q5_1.bin.3.part", "ggml-small-q5_1.bin.17.part", "ggml-small-q5_1.bin.keep", "other.bin"] {
+            std::fs::write(models.join(name), b"x").unwrap();
+        }
+        let removed = remove_whisper_leftovers(&dir);
+        assert_eq!(removed, 3);
+        let mut left: Vec<String> = std::fs::read_dir(&models).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["ggml-small-q5_1.bin.keep", "other.bin", "qwen3-asr-0.6b-all-q8-x-v1"]);
+        assert_eq!(remove_whisper_leftovers(&dir.join("absent")), 0, "no models folder is nothing to do");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// No GPU, or only a CPU / virtual adapter: the refusal, with its message.
