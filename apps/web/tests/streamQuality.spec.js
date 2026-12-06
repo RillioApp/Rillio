@@ -319,6 +319,17 @@ describe('the auto-pick preference: Best quality and Fastest start, one comparat
         expect(pick(curated, 'quality')).toBe(torrent500);
     });
 
+    test('a complete file on this device beats a direct link, even when its torrent has 0 seeders', () => {
+        const local = torrent('Show.S01E03.1080p.WEB-DL.H.264-GRP', { gb: 2, seeders: 0 });
+        const direct = { name: 'Debrid', description: 'Show.S01E03.1080p.WEB-DL.H.264-GRP 💾 3 GB', url: 'https://debrid.example/dl/abc.mkv' };
+        const curated = curateStreams([direct, local], 'eng');
+        const complete = onDeviceShare([{ infoHash: local.infoHash, fileIdx: 0, downloaded: 100, total: 100 }]);
+        expect(pick(curated, 'speed', SDR_SCREEN, complete)).toBe(local);
+        // Only complete: half of it here leaves the direct link ahead.
+        const half = onDeviceShare([{ infoHash: local.infoHash, fileIdx: 0, downloaded: 50, total: 100 }]);
+        expect(pick(curated, 'speed', SDR_SCREEN, half)).toBe(direct);
+    });
+
     test('a direct link still ranks after the torrent being watched', () => {
         const pack = torrent('Show.S01.1080p.WEB-DL.H.264-GRP', { gb: 40, seeders: 3 });
         const direct = { name: 'Debrid', description: 'Show.S01E03.1080p.WEB-DL.H.264-GRP 💾 3 GB', url: 'https://debrid.example/dl/abc.mkv' };

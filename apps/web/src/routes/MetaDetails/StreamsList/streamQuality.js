@@ -298,14 +298,16 @@ const RANK_KEYS = {
         const index = picks.findIndex((p) => p.entry === entry);
         return index === -1 ? -Infinity : -index;
     },
-    // Needs no swarm at all: a direct link (it starts as fast as its server
-    // answers; it has no seeder count by nature, so this key, not the
-    // swarm's, is where it ranks) or a file COMPLETE on this device. A
-    // partial file still needs its swarm for the rest: a torrent that
-    // stalled at 0.1% must not outrank a live one (see onDevicePartial).
-    noSwarm: (entry, { onDevice }) => (
-        isDirectLink(entry.stream) || shareOnDevice(entry, onDevice) >= 1 ? 1 : 0
-    ),
+    // Needs no swarm at all: a file COMPLETE on this device (2: no network,
+    // whatever its torrent's swarm looks like now) or a direct link (1: it
+    // starts as fast as its server answers; it has no seeder count by
+    // nature, so this key, not the swarm's, is where it ranks). A partial
+    // file still needs its swarm for the rest: a torrent that stalled at
+    // 0.1% must not outrank a live one (see onDevicePartial).
+    noSwarm: (entry, { onDevice }) => {
+        if (shareOnDevice(entry, onDevice) >= 1) return 2;
+        return isDirectLink(entry.stream) ? 1 : 0;
+    },
     swarm: (entry) => swarmMagnitude(entry.quality.seeders),
     // Smaller file first; an unknown size counts as the heaviest.
     lighter: (entry) => -(entry.quality.size || Infinity),
@@ -324,7 +326,7 @@ const RANK_KEYS = {
 //   auto:    the tier the screen can show; when it is absent, the highest
 //            (at or above the screen downscales cleanly).
 //   speed:   what starts soonest, deliberately ignoring quality: what needs
-//            no swarm (a direct link, a complete file here), then the
+//            no swarm (a complete file here, then a direct link), then the
 //            swarm's magnitude, then the lighter file, then the raw seeder
 //            count, then the share of a partial file already here.
 const PRESET_RANKING = {

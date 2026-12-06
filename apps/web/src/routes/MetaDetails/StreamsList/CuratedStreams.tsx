@@ -487,7 +487,7 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
         // "isiNdebele"), and that silently dropped the second one from the catalog.
         // Same label + same flag is a real duplicate; same label + different flag
         // is two distinct, individually-selectable languages.
-        const identity = (code: string) => `${languages.label(code)} ${flagFor(code) || ''}`;
+        const identity = (code: string) => `${languages.label(code)}\u0000${flagFor(code) || ''}`;
         const seenCodes = new Set(inStreams);
         const seenIdentities = new Set(inStreams.map(identity));
         const rest: string[] = [];
