@@ -179,14 +179,17 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
     // route's load, its streams are the previous episode's (or none yet),
     // and picking from them would play the wrong episode.
     const autoPickLive = autoPlay && modelCurrent && typeof videoId === 'string';
+    // One request per navigation (location.key), not per episode: picking
+    // the same episode again is a new request, even when this route stayed
+    // mounted underneath the player.
     const autoPick = React.useMemo<AutoPick | null>(() => (autoPickLive ? {
-        videoId: videoId as string,
+        requestKey: `${videoId}@${location.key}`,
         loadingAddons: countLoadingAddons,
         onPick: (stream: any) => {
             navigate(toPath(stream.deepLinks.player), { replace: true, state: { autoPicked: true } });
         },
         onFallback: fallBackToList,
-    } : null), [autoPickLive, videoId, countLoadingAddons, navigate, fallBackToList]);
+    } : null), [autoPickLive, videoId, location.key, countLoadingAddons, navigate, fallBackToList]);
     // No stream at all once every addon answered (or no addon to ask): the
     // carousel never mounts, so the fallback is decided here.
     React.useEffect(() => {

@@ -361,8 +361,9 @@ const AllStreamsModal = ({ open, onClose, entries }: { open: boolean; onClose: (
 // Auto-play for an episode pick (common/episodeAutoPlay): the recommendation
 // below IS what plays, once autoPick.decide says the list has settled enough.
 export type AutoPick = {
-    // The video being picked for: a new one starts the wait over.
-    videoId: string,
+    // The pick request (an episode and the navigation that asked): a new one
+    // starts the wait over.
+    requestKey: string,
     // Addons that have not answered yet.
     loadingAddons: number,
     onPick: (stream: any) => void,
@@ -373,17 +374,17 @@ export type AutoPick = {
 const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
     const state = React.useRef(autoPickRules.IDLE);
     const finished = React.useRef(false);
-    const forVideo = React.useRef<string | null>(null);
+    const forRequest = React.useRef<string | null>(null);
     const [recheck, setRecheck] = React.useState(0);
     // Only a stream with a player route can be played from here.
     const bestKey = stream !== null ? playHref(stream) : null;
     const streamRef = React.useRef(stream);
     streamRef.current = stream;
     React.useEffect(() => {
-        const videoId = autoPick !== null ? autoPick.videoId : null;
-        if (videoId !== forVideo.current) {
-            // Off, or another episode: its wait starts from nothing.
-            forVideo.current = videoId;
+        const requestKey = autoPick !== null ? autoPick.requestKey : null;
+        if (requestKey !== forRequest.current) {
+            // Off, or another request: its wait starts from nothing.
+            forRequest.current = requestKey;
             state.current = autoPickRules.IDLE;
             finished.current = false;
         }
