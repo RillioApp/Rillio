@@ -88,6 +88,9 @@ const PHASE_TEXT: Record<string, string> = {
     reading: 'Reading the file...',
     noPeers: 'Nobody is sharing this file right now.',
     timeout: 'This file is too slow to reach right now. Try again later.',
+    // The shell's PROBE_BYTES_MAX (probe.rs). Fast enough, just no picture
+    // in what it read: reading again would spend the same and stop the same.
+    capped: 'Read the limit of 256 MB without finding the details.',
     notVideo: 'This file is not a video.',
     cancelled: 'Stopped.',
     failed: 'Couldn\'t read this file.',
@@ -304,7 +307,7 @@ const StreamInfoModal = (
                     : null}
             </div>
             <div className="flex flex-wrap items-center justify-end gap-2">
-                {!busy ?
+                {!busy && state.phase !== 'capped' ?
                     <Button variant="ghost" onClick={readAgain} className="h-9 gap-1.5 text-fg-muted hover:text-fg">
                         <RefreshCw className="size-4" />
                         Read again

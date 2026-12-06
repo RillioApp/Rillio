@@ -60,7 +60,7 @@ describe('the window moves through a read in order', () => {
     });
 
     it('each failure is its own plain state', () => {
-        for (const [outcome, phase] of [['noPeers', 'noPeers'], ['timeout', 'timeout'], ['notVideo', 'notVideo'], ['cancelled', 'cancelled'], ['failed', 'failed'], ['busy', 'failed']]) {
+        for (const [outcome, phase] of [['noPeers', 'noPeers'], ['timeout', 'timeout'], ['capped', 'capped'], ['notVideo', 'notVideo'], ['cancelled', 'cancelled'], ['failed', 'failed'], ['busy', 'failed']]) {
             expect(run([{ type: 'answer', answer: { outcome } }]).phase).toBe(phase);
         }
         expect(run([{ type: 'error' }]).phase).toBe('failed');
@@ -71,6 +71,14 @@ describe('the window moves through a read in order', () => {
         const again = run([{ type: 'answer', answer: first }, { type: 'refresh' }]);
         expect(again).toEqual({ phase: 'connecting', answer: first });
         expect(infoReducer(again, { type: 'answer', answer: { outcome: 'timeout' } })).toEqual({ phase: 'timeout', answer: first });
+    });
+
+    it('a read stopped at the byte limit shows the file list it learned, unless an earlier read showed more', () => {
+        const files = [{ name: 'Movie.mkv', length: 2 * 1073741824, played: true }];
+        const capped = { outcome: 'capped', record: null, files };
+        expect(run([{ type: 'answer', answer: capped }])).toEqual({ phase: 'capped', answer: capped });
+        const first = probed({ kind: 'sdr', source: 'probed', facts: FACTS });
+        expect(run([{ type: 'answer', answer: first }, { type: 'refresh' }, { type: 'answer', answer: capped }])).toEqual({ phase: 'capped', answer: first });
     });
 });
 
@@ -166,19 +174,29 @@ describe('what the window shows', () => {
     });
 });
 
-describe('a file resolution is the larger of its long-edge class and its short-edge class', () => {
+describe('a file resolution is the standard frame it was cut from', () => {
     it.each([
-        // Portrait classes like its landscape twin.
-        [{ width: 1080, height: 1920 }, 1080],
-        // 2.37:1 at 2560 wide: the long edge is a 1440p frame's width (a
-        // scope crop of 2560x1440 has exactly this size).
-        [{ width: 2560, height: 1080 }, 1440],
+        // A standard short edge names the class, however wide the frame:
+        // ultrawide frames keep the height (3440x1440 is 1440p, 2560x1080
+        // is 1080p), 4:3 frames too.
+        [{ width: 3440, height: 1440 }, 1440],
+        [{ width: 2560, height: 1080 }, 1080],
         [{ width: 3840, height: 2160 }, 2160],
-        [{ width: 3840, height: 1600 }, 2160],
-        [{ width: 1920, height: 800 }, 1080],
         [{ width: 1440, height: 1080 }, 1080],
         [{ width: 960, height: 720 }, 720],
+        // Portrait classes like its landscape twin.
+        [{ width: 1080, height: 1920 }, 1080],
+        // A scope crop keeps a standard long edge: 1920x800 is 1080p,
+        // 3840x1600 is 4K (their short edges are near 720 and 1440).
+        [{ width: 1920, height: 800 }, 1080],
+        [{ width: 3840, height: 1600 }, 2160],
         [{ width: 1280, height: 534 }, 720],
+        // An encode a few pixels off a standard edge still matches it.
+        [{ width: 1916, height: 796 }, 1080],
+        // Neither edge standard (DCI scope, PAL SD): the larger of the
+        // nearest classes.
+        [{ width: 4096, height: 1716 }, 2160],
+        [{ width: 720, height: 576 }, 480],
         [{ height: 1080 }, 1080],
         [{ width: 1920 }, 1080],
         [{}, null],

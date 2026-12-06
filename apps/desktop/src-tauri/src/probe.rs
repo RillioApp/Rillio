@@ -105,6 +105,9 @@ pub enum Outcome {
     NoPeers,
     /// The file opened but gave no frame within the time box.
     Timeout,
+    /// The swarm delivered PROBE_BYTES_MAX for the read and mpv still had no
+    /// frame: stopped. Fast, not slow; a new read would spend the same.
+    Capped,
     /// mpv opened it and found no video in it.
     NotVideo,
     /// Anything else (logged with its reason).
@@ -318,7 +321,9 @@ pub async fn stream_info(
                     stage,
                 )
                 .await;
-                if answer.outcome == Outcome::Probed || claim.is_none() {
+                // The file list is what a capped read learned too (its
+                // metadata is in hand; mpv's details come only with a frame).
+                if matches!(answer.outcome, Outcome::Probed | Outcome::Capped) || claim.is_none() {
                     answer.files = files_of(&engine, &info_hash, file_idx);
                 }
                 if let Some(claim) = claim {
@@ -610,7 +615,7 @@ async fn read_claimed(
             "probe: {info_hash}/{file_idx} fetched more than {} MB without a frame; stopped, it stays unknown",
             PROBE_BYTES_MAX / (1024 * 1024)
         );
-        return ProbeAnswer { fetched_bytes: fetched, ..ProbeAnswer::new(Outcome::Timeout, started) };
+        return ProbeAnswer { fetched_bytes: fetched, ..ProbeAnswer::new(Outcome::Capped, started) };
     }
     let mut answer = match head {
         Ok(Ok(Head::Read(params, report))) => {
