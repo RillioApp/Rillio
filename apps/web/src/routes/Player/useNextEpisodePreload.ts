@@ -112,7 +112,9 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
     const labelOf = (video: UseNextEpisodePreloadArgs['player']['nextVideo']): string => {
         const number = typeof video?.episode === 'number' ? t('PRELOAD_EPISODE_LABEL', { number: video.episode }) : t('PLAYER_NEXT_VIDEO');
         const title = typeof video?.title === 'string' ? video.title.trim() : '';
-        if (title.length === 0) return number;
+        // Many addons title an untitled episode "Episode 2": that only
+        // repeats the number ("Episode 2: Episode 2").
+        if (title.length === 0 || title.toLowerCase() === number.toLowerCase()) return number;
         const short = title.length > EPISODE_TITLE_MAX ? `${title.slice(0, EPISODE_TITLE_MAX - 1).trimEnd()}…` : title;
         return `${number}: ${short}`;
     };
