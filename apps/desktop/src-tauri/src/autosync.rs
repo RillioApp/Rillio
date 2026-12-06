@@ -233,6 +233,11 @@ fn decode_available(url: &str, from_s: f64, to_s: f64) -> Result<(f64, Vec<i16>)
     }
 }
 
+/// [`decode_pcm`]'s error when mpv neither finished nor failed in time:
+/// typically a region of the file that is not downloaded yet, not a decode
+/// error (the AI subtitles worker tells the two apart by this text).
+pub(crate) const DECODE_TIMED_OUT: &str = "autosync: decode timed out (is this part of the file downloaded?)";
+
 /// Decode `[start_s, start_s + length_s)` of `url` to 16 kHz mono s16 through
 /// a shadow mpv writing a WAV. Synchronous; returns once mpv reports END_FILE
 /// (the pcm ao is untimed, so this runs at decode speed, not playback speed).
@@ -296,7 +301,7 @@ pub(crate) fn decode_pcm(url: &str, start_s: f64, length_s: f64) -> Result<Vec<i
                 _ => {}
             }
             if Instant::now() >= deadline {
-                return Err("autosync: decode timed out (is this part of the file downloaded?)".into());
+                return Err(DECODE_TIMED_OUT.into());
             }
         }
         // Destroying the instance closes the ao, which is what finalises the

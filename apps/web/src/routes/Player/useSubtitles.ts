@@ -7,6 +7,13 @@ import { CONSTANTS, onFileDrop, onShortcut, useToast } from 'rillio/common';
 import { getTauri } from 'rillio/common/Platform/shell/isShell';
 import { langMatches, pickSubtitlesTrack } from './smartTracks';
 import type { AiModelsRequest } from './AiModelsDialog/AiModelsDialog';
+import type {
+    SelectedSubtitleTrack,
+    SubtitleTrack,
+    SubtitlesGenerateState,
+    UseSubtitlesArgs,
+    UseSubtitlesResult,
+} from './useSubtitles.types';
 
 // The per-series subtitle choice: its shape, the matcher and the default
 // order (jest-covered in tests/subtitleChoice.spec.js).

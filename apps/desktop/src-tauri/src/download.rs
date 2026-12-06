@@ -355,6 +355,11 @@ async fn fetch_piece_with_retries<P: Fn(u64, u64) + Send + Sync>(
             Err(PieceError::Retry(msg)) => {
                 // What arrived is on disk and stays counted.
                 have += received;
+                if have == end - start + 1 {
+                    // Every byte arrived before the connection failed or
+                    // went quiet: the piece is complete.
+                    return Ok(());
+                }
                 if attempt == cfg.max_piece_attempts {
                     return Err(format!("download: bytes {start}-{end} failed {attempt} times, last: {msg}"));
                 }
@@ -626,6 +631,11 @@ mod tests {
         stall_once_at: Option<u64>,
         stall_after: usize,
         stalled: std::sync::atomic::AtomicBool,
+        /// The first request starting at this offset sends every byte with
+        /// no Content-Length, then never ends the body (a connection that
+        /// goes silent at close).
+        reset_after_all_once_at: Option<u64>,
+        reset: std::sync::atomic::AtomicBool,
     }
 
     async fn serve(State(s): State<Arc<Served>>, headers: HeaderMap) -> Response {
@@ -644,6 +654,12 @@ mod tests {
             (header::CONTENT_RANGE, format!("bytes {start}-{end}/{}", s.body.len())),
             (header::CONTENT_LENGTH, slice.len().to_string()),
         ];
+        if s.reset_after_all_once_at == Some(start) && !s.reset.swap(true, Ordering::SeqCst) {
+            // No Content-Length: the client only learns the body is over
+            // from its end, which never comes.
+            let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(slice)]).chain(futures_util::stream::pending());
+            return (StatusCode::PARTIAL_CONTENT, [headers[0].clone()], axum::body::Body::from_stream(stream)).into_response();
+        }
         let stall = s.stall_once_at == Some(start) && !s.stalled.swap(true, Ordering::SeqCst);
         if stall {
             let head = slice[..s.stall_after].to_vec();
@@ -853,6 +869,35 @@ mod tests {
         assert_eq!(ranges.iter().filter(|r| r.0 == part1.start).count(), 1, "the piece was not restarted: {ranges:?}");
         let reports = reports.lock().unwrap();
         assert!(reports.windows(2).all(|w| w[0] <= w[1]), "progress never goes backwards: {reports:?}");
+    }
+
+    /// Review 2 R2-P3: a connection that stops after delivering the whole
+    /// piece leaves the piece complete; it is kept, not asked for again with
+    /// an empty range.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_piece_complete_before_its_connection_stopped_is_kept() {
+        let body = random_body(TEST_BODY_BYTES);
+        let hash = sha256_of(&body);
+        let cfg = Config { stall_window: Duration::from_secs(1), ..test_config() };
+        let part1 = part_ranges(body.len() as u64, cfg.parts)[1];
+        let served = Arc::new(Served {
+            body: body.clone(),
+            honor_range: true,
+            reset_after_all_once_at: Some(part1.start),
+            ..Default::default()
+        });
+        let url = start_server(served.clone()).await;
+        let dir = fresh_dir("resetafterall");
+        let dest = dir.join("file.bin");
+
+        fetch_with(&cfg, &url, &dest, body.len() as u64, &hash, |_, _| {}).await.unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(served.reset.load(Ordering::SeqCst), "the reset happened");
+        let ranges = served.ranges.lock().unwrap();
+        let piece_end = part1.start + TEST_PIECE_BYTES - 1;
+        assert!(ranges.iter().all(|&(a, b)| a <= b), "no empty range asked for: {ranges:?}");
+        assert_eq!(ranges.iter().filter(|r| r.0 > part1.start && r.0 <= piece_end).count(), 0, "{ranges:?}");
     }
 
     /// Review 1 P3-4: a write failure while joining (a full disk) removes only

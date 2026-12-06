@@ -1,6 +1,12 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-type SubtitleTrack = {
+// The types of useSubtitles. A module of their own (they lived in
+// useSubtitles.d.ts, which the compiler never loaded: a .d.ts beside a .ts of
+// the same name is skipped, so none of these resolved and `generate` was any).
+
+import type { AiModelsRequest } from './AiModelsDialog/AiModelsDialog';
+
+export type SubtitleTrack = {
     id: string,
     lang: string,
     label?: string | null,
@@ -14,12 +20,12 @@ type SubtitleTrack = {
     buffer?: ArrayBuffer,
 };
 
-type SelectedSubtitleTrack = {
+export type SelectedSubtitleTrack = {
     id: string,
     embedded: boolean,
 };
 
-type VideoSubtitleState = {
+export type VideoSubtitleState = {
     stream: { url?: unknown } | null,
     time: number | null,
     subtitlesDelay: number | null,
@@ -34,12 +40,12 @@ type VideoSubtitleState = {
     extraSubtitlesSize: number | null,
 };
 
-type VideoEvents = {
+export type VideoEvents = {
     on: (event: string, listener: (...args: any[]) => void) => void,
     off: (event: string, listener: (...args: any[]) => void) => void,
 };
 
-type VideoController = {
+export type VideoController = {
     events: VideoEvents,
     state: VideoSubtitleState,
     addExtraSubtitlesTracks: (tracks: SubtitleTrack[]) => void,
@@ -55,7 +61,7 @@ type VideoController = {
     setSubtitlesOutlineColor: (color: string) => void,
 };
 
-type SubtitlesGenerateState = {
+export type SubtitlesGenerateState = {
     supported: boolean,
     state: 'idle' | 'downloading' | 'loading' | 'running' | 'done' | 'error',
     // 0..1 while downloading the model.
@@ -63,7 +69,7 @@ type SubtitlesGenerateState = {
     detail: string | null,
 };
 
-type UseSubtitlesArgs = {
+export type UseSubtitlesArgs = {
     player: Player,
     video: VideoController,
     settings: Settings,
@@ -78,7 +84,7 @@ type UseSubtitlesArgs = {
     liftOffset?: boolean,
 };
 
-type SubtitlesMenuProps = {
+export type SubtitlesMenuProps = {
     subtitlesLanguage: string | null,
     interfaceLanguage: string,
     subtitlesTracks: SubtitleTrack[],
@@ -107,7 +113,7 @@ type SubtitlesMenuProps = {
     onExtraSubtitlesSizeChanged: (size: number) => void,
 };
 
-type UseSubtitlesResult = {
+export type UseSubtitlesResult = {
     streamSubtitles: SubtitleTrack[],
     allSubtitleTracks: SubtitleTrack[],
     extraSubtitleTracks: SubtitleTrack[],
@@ -115,7 +121,7 @@ type UseSubtitlesResult = {
     subtitlesMenuProps: SubtitlesMenuProps,
     // AI subtitles' model download: asked before anything is fetched.
     subtitlesModelDialog: {
-        request: import('./AiModelsDialog/AiModelsDialog').AiModelsRequest | null,
+        request: AiModelsRequest | null,
         onDownload: () => void,
         onCancel: () => void,
     },

@@ -56,8 +56,9 @@ type Props = {
     className?: string;
     stream?: any;
     playbackDevices?: Array<{ id: string; name: string; type: string }>;
-    extraSubtitlesTracks?: Array<{ id: string; url?: string; fallbackUrl?: string }>;
-    selectedExtraSubtitlesTrackId?: string;
+    // What useSubtitles hands over (url and selection may be null).
+    extraSubtitlesTracks?: Array<{ id: string; url?: string | null; fallbackUrl?: string | null }>;
+    selectedExtraSubtitlesTrackId?: string | null;
 };
 
 const OptionsMenu = memo(forwardRef<HTMLDivElement, Props>(function OptionsMenu({ className, stream, playbackDevices = [], extraSubtitlesTracks, selectedExtraSubtitlesTrackId }, ref) {
