@@ -676,6 +676,7 @@
 	"SETTINGS_PROBE_COLOUR_ON": "HDR check on",
 	"SETTINGS_PROBE_COLOUR_OFF": "HDR check off",
 	"SETTINGS_PROBE_COLOUR_FAILED": "Couldn't reach the streaming server",
+	"PLAYER_INCOMING_EXPLAIN": "Peers can then reach you directly and see your IP address, which can help a slow download. Windows may ask to allow Rillio.",
 	"SETTINGS_SERVER_RUN_IN_BACKGROUND": "Run in the background",
 	"SETTINGS_HTTPS_ENDPOINT": "Streaming HTTPS endpoint: ",
 	"SETTINGS_TRANSCODE_PROFILE": "Transcode profile",

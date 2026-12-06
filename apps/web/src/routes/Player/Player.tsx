@@ -31,6 +31,7 @@ import SideDrawer from './SideDrawer';
 import usePlayer from './usePlayer';
 import useStatistics from './useStatistics';
 import useSlowDownload from './useSlowDownload';
+import useFasterDownloads from 'rillio/common/useFasterDownloads';
 import useNextEpisodePreload from './useNextEpisodePreload';
 import useStreamingModeWatched from './useStreamingModeWatched';
 import useCacheMetadata from './useCacheMetadata';
@@ -189,6 +190,12 @@ const Player = () => {
         peers: statisticsDetails?.peers,
         speedBytesPerSec: statisticsDetails?.downloadSpeed,
     });
+    // The incoming-connections choice the slow-download screen offers: asked
+    // of the server only while that screen is up (Settings shares the hook).
+    const incomingChoice = useFasterDownloads(
+        typeof profile.settings.streamingServerUrl === 'string' ? profile.settings.streamingServerUrl : null,
+        slowDownload.escalated,
+    );
 
     // Next-episode preload: prompt scheduling, per-series dismissal, the
     // /cache/download trigger, and the start-next-paused handoff after ended.
@@ -1160,6 +1167,7 @@ const Player = () => {
                         escalated={slowDownload.escalated}
                         connectionSlow={slowDownload.connectionSlow}
                         onTryDifferentSource={onTryDifferentSource}
+                        incomingChoice={incomingChoice}
                     />
                     :
                     null

@@ -96,10 +96,16 @@ impl Success {
     }
 }
 
-/// Incoming connections for a user who never chose (owner decision
-/// 2026-12-04: on). The one place this default lives;
-/// [`TorrentSettings::listen_on`] is the one reader.
-pub const INCOMING_DEFAULT: bool = true;
+/// Incoming connections for a user who never chose: OFF (owner 2026-12-06;
+/// offered on the player's slow-download screen and in Settings). Why:
+/// - the gain is unmeasured on the owner's network (firewall and no UPnP);
+/// - Windows Firewall prompts on first use;
+/// - exposure: anyone in the swarm can connect and download from this
+///   machine, and upload is uncapped.
+///
+/// The one place this default lives; [`TorrentSettings::listen_on`] is the
+/// one reader.
+pub const INCOMING_DEFAULT: bool = false;
 
 /// The persisted torrent preferences (`torrent-settings.json` in the cache
 /// root; see `engine::read_torrent_settings` for the file format and how a

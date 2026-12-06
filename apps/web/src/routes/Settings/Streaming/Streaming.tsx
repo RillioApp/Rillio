@@ -6,7 +6,7 @@ import { Button } from 'rillio/components/ui/button';
 import { Section, Option, SettingsSelect, SettingsSwitch } from '../components';
 import URLsManager from './URLsManager';
 import useStreamingOptions from './useStreamingOptions';
-import useFasterDownloads, { Incoming } from './useFasterDownloads';
+import useFasterDownloads from 'rillio/common/useFasterDownloads';
 import useTorrentSetting from './useTorrentSetting';
 import { useIsShell } from 'rillio/common/Platform/shell/isShell';
 
@@ -16,26 +16,7 @@ const PROBE_COLOUR_MESSAGES = {
     failed: 'SETTINGS_PROBE_COLOUR_FAILED',
 };
 
-// One plain sentence for what incoming connections are doing right now.
-const incomingStatusText = (t: (key: string, options?: Record<string, unknown>) => string, incoming: Incoming): string => {
-    switch (incoming.state) {
-        case 'open': {
-            const open = t('SETTINGS_INCOMING_OPEN', { port: incoming.port, peers: incoming.peersConnected });
-            switch (incoming.upnp) {
-                case 'mapped': return `${open} ${t('SETTINGS_INCOMING_UPNP_MAPPED')}`;
-                case 'searching': return `${open} ${t('SETTINGS_INCOMING_UPNP_SEARCHING')}`;
-                case 'no-router': return `${open} ${t('SETTINGS_INCOMING_UPNP_NO_ROUTER')}`;
-                case 'refused': return `${open} ${t('SETTINGS_INCOMING_UPNP_REFUSED')}`;
-                default: return open;
-            }
-        }
-        case 'waiting': return t('SETTINGS_INCOMING_WAITING');
-        case 'off': return t('SETTINGS_INCOMING_OFF');
-        case 'proxy': return t('SETTINGS_INCOMING_PROXY');
-        case 'failed': return t('SETTINGS_INCOMING_FAILED', { error: incoming.error ?? '' });
-        default: return '';
-    }
-};
+const { incomingStatusText } = require('rillio/common/incoming');
 
 type Props = {
     profile: Profile,
@@ -118,7 +99,7 @@ const Streaming = forwardRef<HTMLDivElement, Props>(({ profile, streamingServer 
                     </Option>
             }
             {
-                fasterDownloads.available &&
+                fasterDownloads.available && fasterDownloads.enabled !== null &&
                     <>
                         <Option className="mb-2" label={'SETTINGS_INCOMING'}>
                             <SettingsSwitch

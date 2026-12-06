@@ -1,8 +1,8 @@
-//! Incoming peer connections follow one rule (owner decision 2026-12-04;
-//! vendor/README-RILLIO.md, Change 7; `incoming_wanted` and
-//! `Engine::wanted_now` in src/engine.rs): open while someone wants a
-//! torrent's bytes (a reader, an add, an explicit download), only for the
-//! torrents wanted, unless the user turned them off or a SOCKS proxy is set.
+//! Incoming peer connections follow one rule (vendor/README-RILLIO.md,
+//! Change 7; `incoming_wanted` and `Engine::wanted_now` in src/engine.rs):
+//! once the user turned them on (off by default, owner 2026-12-06), open
+//! while someone wants a torrent's bytes (a reader, an add, an explicit
+//! download), only for the torrents wanted, unless a SOCKS proxy is set.
 //!
 //! The gates are the engines' own steps (`apply_incoming`, the announce
 //! watch, a torrent completing, a handshake answered or refused); the one
