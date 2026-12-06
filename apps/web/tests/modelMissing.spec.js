@@ -1,6 +1,18 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-const { modelMissingBytes } = require('../src/routes/Player/modelMissing');
+const { modelMissingBytes, noGpuMessage } = require('../src/routes/Player/modelMissing');
+
+describe('noGpuMessage', () => {
+    it('reads the viewer-facing text from the no-GPU refusal', () => {
+        expect(noGpuMessage('no-gpu:AI subtitles need a graphics card.')).toBe('AI subtitles need a graphics card.');
+    });
+
+    it('is null for every other message', () => {
+        expect(noGpuMessage('model-missing:12')).toBeNull();
+        expect(noGpuMessage('AI subtitles cannot run on X (vulkan): lost')).toBeNull();
+        expect(noGpuMessage(undefined)).toBeNull();
+    });
+});
 
 describe('modelMissingBytes', () => {
     it('reads the size from the shell refusal', () => {

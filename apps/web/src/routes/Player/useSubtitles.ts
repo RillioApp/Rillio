@@ -29,7 +29,7 @@ type GenerateEvent =
 
 // The start's refusal while the speech model is not installed (jest-covered
 // in tests/modelMissing.spec.js).
-const { modelMissingBytes } = require('./modelMissing');
+const { modelMissingBytes, noGpuMessage } = require('./modelMissing');
 
 const GENERATED_TRACK_ID = 'GENERATED';
 
@@ -406,10 +406,20 @@ const useSubtitles = ({
                 if (manual) setModelRequest({ bytes: missing, installing: false, progress: null, error: null });
                 return;
             }
+            const noGpu = noGpuMessage(message);
+            if (noGpu !== null && !manual) {
+                // No graphics card that can run it: an automatic start stays
+                // quiet (every stream without subtitles would toast it), a
+                // pick of AI says why.
+                selectGeneratedWhenReady.current = false;
+                setGenerate((current) => ({ ...current, state: 'idle', progress: null, detail: null }));
+                return;
+            }
+            const shown = noGpu ?? message;
             console.error('subtitles_generate_start failed', error);
-            setGenerate((current) => ({ ...current, state: 'error', progress: null, detail: message }));
-            setModelRequest((current) => current === null ? null : { ...current, installing: false, error: message });
-            toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message, timeout: 5000 });
+            setGenerate((current) => ({ ...current, state: 'error', progress: null, detail: shown }));
+            setModelRequest((current) => current === null ? null : { ...current, installing: false, error: shown });
+            toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: shown, timeout: 5000 });
         });
     }, [t, toast]);
 
@@ -529,6 +539,9 @@ const useSubtitles = ({
         generatedSegments.current = new Map();
         generatedLang.current = null;
         selectGeneratedWhenReady.current = false;
+        // The dialog belongs to the stream it was opened on: the stop below
+        // ends its download, which sends no further status to close it.
+        setModelRequest(null);
         return () => stopGenerate();
     }, [video.state.stream, stopGenerate]);
 

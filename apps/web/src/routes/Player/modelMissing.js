@@ -16,4 +16,16 @@ const modelMissingBytes = (message) => {
     return match ? Number(match[1]) : null;
 };
 
-module.exports = { modelMissingBytes };
+/**
+ * The viewer-facing text of the shell's no-GPU refusal (asr.rs NO_GPU,
+ * "no-gpu:<text>"); null for any other message. An automatic start keeps it
+ * quiet, a pick of AI shows it.
+ * @param {unknown} message
+ * @returns {string | null}
+ */
+const noGpuMessage = (message) => {
+    const match = /^no-gpu:([\s\S]+)$/.exec(String(message).trim());
+    return match ? match[1].trim() : null;
+};
+
+module.exports = { modelMissingBytes, noGpuMessage };
