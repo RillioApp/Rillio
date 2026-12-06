@@ -21,6 +21,7 @@ import { cn } from 'rillio/components/ui';
 import SeekBar from './SeekBar';
 import formatTime from './SeekBar/formatTime';
 import VolumeSlider from './VolumeSlider';
+import PreloadRing, { type PreloadProgress } from './PreloadRing';
 
 // 4rem square bare-glyph button in the control-bar idiom: ice glyph (blue-tinted
 // off-white, not flat grey) that lifts to pure white on hover, press-scale, and a
@@ -51,6 +52,8 @@ type Props = {
     audioTracks?: unknown[];
     metaItem?: { content?: { videos?: unknown[] } } | null;
     nextVideo?: unknown | null;
+    // The next-episode preload running now, shown on the next-episode button.
+    preload?: PreloadProgress | null;
     stream?: unknown | null;
     thumbStreamUrl?: string | null;
     chapters?: { time: number, title?: string | null }[];
@@ -88,6 +91,7 @@ const ControlBar = forwardRef<HTMLDivElement, Props>(function ControlBar({
     audioTracks,
     metaItem,
     nextVideo,
+    preload,
     stream,
     thumbStreamUrl,
     chapters,
@@ -213,9 +217,17 @@ const ControlBar = forwardRef<HTMLDivElement, Props>(function ControlBar({
                     </IconButton>
                     {
                         nextVideo !== null ?
-                            <IconButton className={CB_BUTTON} title={t('PLAYER_NEXT_VIDEO')} tabIndex={-1} onClick={onNextVideoButtonClick}>
-                                <SkipForward className={CB_ICON} />
-                            </IconButton>
+                            <PreloadRing progress={preload ?? null}>
+                                <IconButton
+                                    className={CB_BUTTON}
+                                    // The preload's details replace the plain title while one runs.
+                                    title={preload && preload.status.phase !== 'hidden' ? undefined : t('PLAYER_NEXT_VIDEO')}
+                                    tabIndex={-1}
+                                    onClick={onNextVideoButtonClick}
+                                >
+                                    <SkipForward className={CB_ICON} />
+                                </IconButton>
+                            </PreloadRing>
                             :
                             null
                     }

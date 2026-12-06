@@ -1,12 +1,18 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
 import React from 'react';
+import { useNavigate } from 'react-router';
+import { useTranslation } from 'react-i18next';
 import useCacheDownload from 'rillio/common/useCacheDownload';
 import useToast from 'rillio/common/Toast/useToast';
+import useProfile from 'rillio/common/useProfile';
+import { serverFetch } from 'rillio/common/serverFetch';
 import { getPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
 
 // The offer behind the toast (jest-covered in tests/preloadOffer.spec.js).
 const { offerPreload, isActive } = require('./preloadOffer');
+// What a running preload is doing (jest-covered in tests/preloadStatus.spec.js).
+const { describePreload, isSettled } = require('./preloadStatus');
 
 // Offers to preload the NEXT episode's torrent into the local cache while the
 // current one plays, so the binge transition starts instantly. The prompt shows
@@ -34,6 +40,25 @@ const END_PROMPT_REMAINING_MS = 10 * 60 * 1000;
 // An armed paused-start that is never consumed (user backed out mid-transition)
 // must not leak into an unrelated playback hours later.
 const PAUSED_START_TTL_MS = 30 * 60 * 1000;
+// How often a running preload's numbers are read while it runs (and only
+// then). A UI cadence, not a measurement: often enough that the ring visibly
+// moves and the speed is current, rare enough to be noise next to the
+// player's own stats poll (5 s, useStatistics).
+const PRELOAD_POLL_MS = 2000;
+// The episode title is cut to this many characters in the short label (the
+// ring's details and the toasts are one line).
+const EPISODE_TITLE_MAX = 32;
+// How long the "started" and "ready" messages stay in the prompt region.
+const PRELOAD_NOTICE_MS = 4000;
+
+type PreloadRun = {
+    forVideoId: string | null,
+    nextVideoId: string | null,
+    infoHash: string,
+    fileIdx: number | null,
+    start: 'pending' | 'ok' | 'failed',
+    startError?: string,
+};
 
 type PendingPausedStart = {
     videoId: string;
@@ -43,7 +68,7 @@ type PendingPausedStart = {
 type UseNextEpisodePreloadArgs = {
     player: {
         selected: { streamRequest?: ResourceRequest | null; metaRequest?: ResourceRequest | null } | null;
-        nextVideo: { streams?: Stream[]; id?: string } | null;
+        nextVideo: { streams?: Stream[]; id?: string; episode?: number; title?: string } | null;
     };
     video: {
         state: any;
@@ -65,10 +90,32 @@ const readPendingPausedStart = (): PendingPausedStart | null => {
 
 const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => {
     const toast = useToast();
+    const { t } = useTranslation();
+    const navigate = useNavigate();
+    const profile = useProfile();
+    const serverUrl = typeof profile.settings.streamingServerUrl === 'string' ? profile.settings.streamingServerUrl : null;
     const downloadToCache = useCacheDownload();
 
     const currentVideoId = player.selected?.streamRequest?.path?.id ?? null;
     const seriesMetaId = player.selected?.metaRequest?.path?.id ?? null;
+    const seriesType = player.selected?.metaRequest?.path?.type ?? null;
+
+    // The preload that runs for this episode (null: none, or the episode
+    // changed and the indicator goes with it), and the engine's numbers for it.
+    const [run, setRun] = React.useState<PreloadRun | null>(null);
+    const [runStats, setRunStats] = React.useState<any>(null);
+    const status = React.useMemo(() => describePreload(run, runStats), [run, runStats]);
+
+    // "Episode 53: The Title", short. The episode the preload is for, held
+    // with the run so a later nextVideo change cannot relabel it.
+    const [runLabel, setRunLabel] = React.useState<string>('');
+    const labelOf = (video: UseNextEpisodePreloadArgs['player']['nextVideo']): string => {
+        const number = typeof video?.episode === 'number' ? t('PRELOAD_EPISODE_LABEL', { number: video.episode }) : t('PLAYER_NEXT_VIDEO');
+        const title = typeof video?.title === 'string' ? video.title.trim() : '';
+        if (title.length === 0) return number;
+        const short = title.length > EPISODE_TITLE_MAX ? `${title.slice(0, EPISODE_TITLE_MAX - 1).trimEnd()}…` : title;
+        return `${number}: ${short}`;
+    };
 
     // The preloadable stream: the core injects the binge-group matched stream as
     // the next video's ONLY stream (crates/core models/player.rs
@@ -149,7 +196,77 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
         sawUnloaded.current = false;
         dropOffer();
         clearStartHideTimer();
+        setRun(null);
+        setRunStats(null);
     }, [currentVideoId]);
+
+    // The running preload's numbers: its own file's engine stats, the same
+    // route and fields the player's stats read for the playing stream. Read
+    // only while a preload runs and its outcome is still open. The core's
+    // statistics model is not used: it holds ONE stream's numbers, and asking
+    // it about the next episode would replace the playing one's.
+    const pollFile = run !== null && run.start === 'ok' && run.fileIdx !== null ? run.fileIdx : null;
+    const settled = isSettled(status);
+    React.useEffect(() => {
+        if (run === null || pollFile === null || settled || serverUrl === null) return;
+        let cancelled = false;
+        const url = new URL(`${run.infoHash}/${pollFile}/stats.json`, serverUrl);
+        const poll = () => {
+            serverFetch(url)
+                .then((resp) => {
+                    if (!resp.ok) throw new Error(`stats.json responded ${resp.status}`);
+                    return resp.json();
+                })
+                .then((stats) => {
+                    if (!cancelled) setRunStats(stats);
+                })
+                .catch((error) => {
+                    // The last numbers stay; the next tick asks again.
+                    console.warn('useNextEpisodePreload: reading the preload stats failed', error);
+                });
+        };
+        poll();
+        const interval = setInterval(poll, PRELOAD_POLL_MS);
+        return () => {
+            cancelled = true;
+            clearInterval(interval);
+        };
+    }, [run?.infoHash, pollFile, settled, serverUrl]);
+
+    // Said once each: ready, or failed with a way to another source.
+    const announced = React.useRef<string | null>(null);
+    React.useEffect(() => {
+        if (run === null) {
+            announced.current = null;
+            return;
+        }
+        if (announced.current === status.phase) return;
+        if (status.phase === 'ready') {
+            announced.current = 'ready';
+            toast.show({
+                type: 'success',
+                title: t('PRELOAD_READY_TOAST', { episode: runLabel }),
+                message: t('PRELOAD_READY_EXPLAIN'),
+                timeout: PRELOAD_NOTICE_MS,
+            });
+        } else if (status.phase === 'failed') {
+            announced.current = 'failed';
+            const nextVideoId = run.nextVideoId;
+            toast.show({
+                type: 'error',
+                title: t('PRELOAD_FAILED_TOAST', { episode: runLabel }),
+                message: status.reason ?? undefined,
+                timeout: PRELOAD_NOTICE_MS * 2,
+                action: seriesType !== null && seriesMetaId !== null && nextVideoId !== null ?
+                    {
+                        label: t('PRELOAD_TRY_ANOTHER_SOURCE'),
+                        onSelect: () => navigate(`/metadetails/${[seriesType, seriesMetaId, nextVideoId].map(encodeURIComponent).join('/')}`),
+                    }
+                    :
+                    undefined,
+            });
+        }
+    }, [status.phase, run === null]);
 
     React.useEffect(() => () => {
         clearStartHideTimer();
@@ -240,17 +357,43 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
         // Keyed to the episode playing now: its close starts the download only
         // while that is still the episode on screen and the player is mounted.
         const forVideoId = currentVideoId;
+        const isCurrent = () => mounted.current && liveVideoId.current === forVideoId;
+        const label = labelOf(player.nextVideo);
+        const nextVideoId = typeof player.nextVideo?.id === 'string' ? player.nextVideo.id : null;
         offerRef.current = offerPreload({
             stream: nextStream,
-            isCurrent: () => mounted.current && liveVideoId.current === forVideoId,
+            isCurrent,
             // useCacheDownload POSTs { infoHash, fileIdx } to /cache/download and
-            // pins the torrent; it owns the started/failed toasts.
+            // pins the torrent; quiet, because the preload words its own
+            // messages and shows its progress on the next-episode control.
             start: (stream: Stream) => {
-                if (!downloadToCache(stream)) {
+                const infoHash = (stream as any).infoHash as string;
+                setRunLabel(label);
+                setRunStats(null);
+                setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'pending' });
+                const started = downloadToCache(stream, { quiet: true });
+                if (started === null) {
                     // Should be unreachable: the prompt only shows for a torrent
-                    // stream. useCacheDownload raises its own error toast.
+                    // stream. useCacheDownload raised its own error toast.
                     console.error('useNextEpisodePreload: accepted but the next stream is not downloadable', stream);
+                    setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'failed', startError: 'This source is not a torrent.' });
+                    return;
                 }
+                started
+                    .then(({ fileIdx }) => {
+                        if (!isCurrent()) return;
+                        setRun({ forVideoId, nextVideoId, infoHash, fileIdx, start: 'ok' });
+                        toast.show({
+                            type: 'info',
+                            icon: 'download',
+                            title: t('PRELOAD_STARTED_TOAST', { episode: label }),
+                            timeout: PRELOAD_NOTICE_MS,
+                        });
+                    })
+                    .catch((error: Error) => {
+                        if (!isCurrent()) return;
+                        setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'failed', startError: error.message });
+                    });
             },
             showOffer: ({ onCancel, onClose }: { onCancel: () => void; onClose: () => void }) => toast.show({
                 type: 'success',
@@ -268,7 +411,7 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
                 toast.show({ type: 'success', title: 'Preload cancelled', timeout: 3000 });
             },
         });
-    }, [nextStream, currentVideoId, downloadToCache, toast]);
+    }, [nextStream, currentVideoId, downloadToCache, toast, player.nextVideo, t]);
 
     // Cancel from the prompt: just hide whatever slot is currently showing,
     // nothing persisted. Closing the start window early never blocks the
@@ -299,7 +442,11 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
         }
     }, [player.nextVideo]);
 
-    return { promptVisible, accepted, accept, dismiss, armPausedStart };
+    // What the next-episode control shows: the running preload's status and
+    // the episode it is for.
+    const progress = React.useMemo(() => ({ status, episode: runLabel }), [status, runLabel]);
+
+    return { promptVisible, accepted, accept, dismiss, armPausedStart, progress };
 };
 
 export default useNextEpisodePreload;

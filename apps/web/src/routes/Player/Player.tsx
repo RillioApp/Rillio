@@ -1228,6 +1228,7 @@ const Player = () => {
                 audioTracks={video.state.audioTracks}
                 metaItem={player.metaItem}
                 nextVideo={player.nextVideo}
+                preload={nextEpisodePreload.progress}
                 stream={player.selected !== null ? player.selected.stream : null}
                 thumbStreamUrl={shadowStreamUrl}
                 chapters={timelineChapters}
