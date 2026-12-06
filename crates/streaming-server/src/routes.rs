@@ -126,6 +126,10 @@ pub async fn post_torrent_settings(
     if let Some(streaming_mode) = patch.streaming_mode {
         settings.streaming_mode = streaming_mode;
     }
+    // Colour probing applies live too (the engine reads it per probe).
+    if let Some(probe_colour) = patch.probe_colour {
+        settings.probe_colour = probe_colour;
+    }
     match engine::write_torrent_settings(&cfg.cache_root, &settings) {
         Ok(()) => (StatusCode::OK, Json(Success::ok())),
         Err(e) => {

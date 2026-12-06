@@ -7,6 +7,14 @@ import { Section, Option, SettingsSelect, SettingsSwitch } from '../components';
 import URLsManager from './URLsManager';
 import useStreamingOptions from './useStreamingOptions';
 import useFasterDownloads from './useFasterDownloads';
+import useTorrentSetting from './useTorrentSetting';
+import { useIsShell } from 'rillio/common/Platform/shell/isShell';
+
+const PROBE_COLOUR_MESSAGES = {
+    on: 'SETTINGS_PROBE_COLOUR_ON',
+    off: 'SETTINGS_PROBE_COLOUR_OFF',
+    failed: 'SETTINGS_PROBE_COLOUR_FAILED',
+};
 
 type Props = {
     profile: Profile,
@@ -26,6 +34,10 @@ const Streaming = forwardRef<HTMLDivElement, Props>(({ profile, streamingServer 
     } = useStreamingOptions(streamingServer);
 
     const fasterDownloads = useFasterDownloads(profile.settings.streamingServerUrl);
+    // The prober is the desktop shell's (a headless player); elsewhere only
+    // release names and remembered results tell a stream's colour.
+    const isShell = useIsShell();
+    const probeColour = useTorrentSetting(profile.settings.streamingServerUrl, 'probeColour', PROBE_COLOUR_MESSAGES);
 
     const onCopyRemoteUrl = useCallback(() => {
         if (streamingServer.remoteUrl) {
@@ -91,6 +103,16 @@ const Streaming = forwardRef<HTMLDivElement, Props>(({ profile, streamingServer 
                             className="ml-auto"
                             checked={fasterDownloads.enabled}
                             onClick={fasterDownloads.toggle}
+                        />
+                    </Option>
+            }
+            {
+                isShell && probeColour.available &&
+                    <Option label={'SETTINGS_PROBE_COLOUR'} description={'SETTINGS_PROBE_COLOUR_DESC'}>
+                        <SettingsSwitch
+                            className="ml-auto"
+                            checked={probeColour.enabled}
+                            onClick={probeColour.toggle}
                         />
                     </Option>
             }

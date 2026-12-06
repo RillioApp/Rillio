@@ -101,10 +101,22 @@ impl NativePlayer {
             NativePlayer::Mpv(ctrl) => ctrl.stream_cb,
         }
     }
-    /// Snapshot of the last-known player properties (the stats panel).
+    /// Snapshot of the last-known player properties (the stats panel), with
+    /// `colour`: the playing file's colour kind by the one classifier
+    /// (`{kind, dvProfile}`, see [`crate::colour::kind_of`]), absent until
+    /// mpv reports a decoded frame.
     fn stats(&self) -> serde_json::Map<String, Value> {
         match self {
-            NativePlayer::Mpv(ctrl) => ctrl.props.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            NativePlayer::Mpv(ctrl) => {
+                let mut stats = ctrl.props.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(colour) = stats.get("video-params").filter(|v| v.is_object()).and_then(|params| {
+                    let profile = ctrl.mpv.get_property_string("current-tracks/video/dolby-vision-profile");
+                    crate::colour::colour_of(&params.to_string(), profile.as_deref())
+                }) {
+                    stats.insert("colour".into(), colour);
+                }
+                stats
+            }
         }
     }
     /// A JPEG data-URL of the current frame for the panel backdrop. Blocking.
@@ -154,6 +166,9 @@ pub struct Controller {
     /// Held across the `loadfile` that creates an entry, so the event loop can
     /// never see that entry's END_FILE before its load is recorded.
     loads: Mutex<LoadIds>,
+    /// The colour kind of the file playing, measured once per load and
+    /// remembered by the colour store (see [`crate::colour::Measurement`]).
+    colour: Mutex<crate::colour::Measurement>,
 }
 
 /// The web player's load ids by mpv playlist entry. ShellVideo sends each
@@ -243,21 +258,8 @@ struct SnapshotCache {
 
 /// Extra mpv properties (beyond what ShellVideo observes) that the stats panel
 /// wants: codecs, bitrates, fps, hardware-decode status, container, geometry.
-const STATS_PROPS: &[&str] = &[
-    "video-codec",
-    "video-format",
-    "audio-codec",
-    "audio-codec-name",
-    "audio-params",
-    "container-fps",
-    "estimated-vf-fps",
-    "video-bitrate",
-    "audio-bitrate",
-    "hwdec-current",
-    "file-format",
-    "width",
-    "height",
-];
+/// One list with the prober's (see [`crate::file_facts::STATS_PROPS`]).
+use crate::file_facts::STATS_PROPS;
 
 /// Properties the shell observes for its OWN geometry maths - neither the stats
 /// panel nor the web player reads them. `osd-dimensions` carries the video
@@ -713,6 +715,7 @@ impl Controller {
             blur: Mutex::new(BlurState::default()),
             blur_apply: Mutex::new(()),
             loads: Mutex::new(LoadIds::default()),
+            colour: Mutex::new(crate::colour::Measurement::default()),
         })
     }
 
@@ -770,6 +773,7 @@ impl Controller {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|name, _| GEOMETRY_PROPS.contains(&name.as_str()));
+            self.colour.lock().unwrap_or_else(|e| e.into_inner()).stopped();
         }
         // Normalize `loadfile`. The web client appends a positional
         // `replace`/index/`start=+N` (resume time) form whose exact shape depends
@@ -786,6 +790,8 @@ impl Controller {
             // Reset to "none" for fresh plays so a prior resume point doesn't leak
             // into the next title.
             let _ = self.mpv.set_property("start", start.unwrap_or("none"));
+            // A play never competes with a colour probe for the swarm.
+            crate::probe::cancel();
             // The lock spans the loadfile: the entry's END_FILE (a byte-plane
             // refusal comes within milliseconds) waits for it to be recorded.
             let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
@@ -809,6 +815,7 @@ impl Controller {
             // untracked - a knowingly accepted cost, chosen over refusing
             // playback on such a build.
             let entry = self.mpv.command_entry(&["loadfile", url, "replace"])?;
+            self.colour.lock().unwrap_or_else(|e| e.into_inner()).loaded(url);
             tracing::debug!("mpv loadfile url={url} start={start:?} entry={entry:?} load={load_id:?}");
             match (entry, load_id) {
                 (Some(entry), Some(load_id)) => loads.record(entry, load_id),
@@ -884,6 +891,27 @@ fn spawn_event_loop(ctrl: Arc<Controller>, app: AppHandle) {
                     }
                     if name == "video-params" && value.is_null() {
                         composited = false; // unloaded; re-composite on next file
+                    }
+                    // The colour kind of what is playing, from mpv's own report,
+                    // remembered once per load (see crate::colour).
+                    if name == "video-params" && value.is_object() {
+                        let mut colour = ctrl.colour.lock().unwrap_or_else(|e| e.into_inner());
+                        if colour.is_pending() {
+                            let path = mpv.get_property_string("path");
+                            let profile = mpv.get_property_string("current-tracks/video/dolby-vision-profile");
+                            if let Some((file, params)) = colour.reported(path.as_deref(), &value.to_string(), profile.as_deref()) {
+                                drop(colour);
+                                // The stats the panel reads, with this frame's params.
+                                let mut stats = ctrl.props.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                stats.insert(name.clone(), value.clone());
+                                let report = crate::file_facts::MpvReport::read(&mpv, stats);
+                                let server = {
+                                    use tauri::Manager;
+                                    app.state::<crate::ServerHandle>().get()
+                                };
+                                crate::colour::remember_measured(server.as_ref().map(|s| &s.engine), &file, &params, &report);
+                            }
+                        }
                     }
                     // Stats-only props (our extra observes) are read by the panel
                     // via `shell_mpv_stats`; don't forward them to the web player

@@ -19,6 +19,7 @@ mod stream;
 mod support;
 mod torrent;
 
+pub mod colour;
 pub mod config;
 pub mod engine;
 pub mod location;
@@ -112,6 +113,9 @@ pub fn router(config: Config, engine: Engine) -> Router {
         .route("/cache/delete", post(cache_api::delete))
         // "Fetch again" for an entry with an issue (see cache_api::Issue).
         .route("/cache/refetch", post(cache_api::refetch))
+        // What colour format torrent files are, as learnt from the files
+        // (crate::colour). A read with a key-list body, hence POST.
+        .route("/colour/lookup", post(cache_api::colour_lookup))
         // M2 stats family (static segments; win over the {idx} stream param).
         .route("/stats.json", get(stats::stats_aggregate))
         .route("/{info_hash}/stats.json", get(stats::stats_torrent))

@@ -71,7 +71,8 @@ const DEFAULT_TRACKERS: &[&str] = &[
 const TORRENT_PREFS_FILE: &str = "torrent-settings.json";
 
 /// Read the persisted torrent preferences from the cache root. Absent /
-/// unreadable / malformed ⇒ defaults (listen off, streaming mode on).
+/// unreadable / malformed ⇒ defaults (listen off, streaming mode on, colour
+/// probing at its named default).
 pub fn read_torrent_settings(cache_dir: &Path) -> types::TorrentSettings {
     std::fs::read(cache_dir.join(TORRENT_PREFS_FILE))
         .ok()
@@ -79,6 +80,7 @@ pub fn read_torrent_settings(cache_dir: &Path) -> types::TorrentSettings {
         .unwrap_or(types::TorrentSettings {
             listen_enabled: false,
             streaming_mode: types::default_streaming_mode(),
+            probe_colour: types::PROBE_COLOUR_DEFAULT,
         })
 }
 
@@ -444,6 +446,67 @@ pub struct Engine {
     /// `None` for an engine built around a session it did not open
     /// ([`Engine::from_session`], tests).
     cache_lock: Arc<Mutex<Option<std::fs::File>>>,
+    /// What colour format each torrent file is, as learnt from the file
+    /// (see [`crate::colour`]). Outlives the torrents: removal does not touch it.
+    colour: Arc<crate::colour::ColourStore>,
+    /// Infohashes in the session ONLY because a colour probe added them
+    /// ([`Engine::probe_add`]). Such a torrent is not the user's: the cache
+    /// list does not show it, nothing marks it watched or kept, and
+    /// [`Engine::probe_release`] removes it with its bytes. Any play of it, or
+    /// any add by the user, ADOPTS it ([`Engine::adopt`]): it leaves this set
+    /// and is from then on an ordinary download. Persisted to [`PROBES_FILE`]
+    /// so a probe torrent a crash left behind is removed at the next start
+    /// instead of turning up in the cache as a download nobody made.
+    probes: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Filename of the persisted probe set (see [`Engine::probes`]), under the
+/// cache root.
+const PROBES_FILE: &str = "probes.json";
+
+/// Read the persisted probe set. Absent => empty. Unreadable or malformed is
+/// logged loud and read as empty: the only cost is that a probe torrent left
+/// by a crash stays in the cache as an ordinary (visible, removable) entry.
+fn read_probes(cache_dir: &Path) -> HashSet<String> {
+    match std::fs::read(cache_dir.join(PROBES_FILE)) {
+        Ok(bytes) => serde_json::from_slice::<Vec<String>>(&bytes)
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_else(|e| {
+                tracing::error!("probes: {PROBES_FILE} is unreadable ({e}); a probe left by a crash will show in the cache");
+                HashSet::new()
+            }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+        Err(e) => {
+            tracing::error!("probes: reading {PROBES_FILE} failed ({e}); a probe left by a crash will show in the cache");
+            HashSet::new()
+        }
+    }
+}
+
+fn write_probes(cache_dir: &Path, probes: &HashSet<String>) {
+    let list: Vec<&String> = probes.iter().collect();
+    let body = serde_json::to_vec(&list).expect("probe list serializes");
+    if let Err(e) = std::fs::write(cache_dir.join(PROBES_FILE), body) {
+        tracing::error!("probes: persisting {PROBES_FILE} failed: {e}");
+    }
+}
+
+/// Who asked for a probe ([`Engine::probe_add`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeAsk {
+    /// The picker, on its own: only while the viewer turned probing on.
+    Automatic,
+    /// The viewer, from a stream's info window: a click, like Play.
+    Viewer,
+}
+
+/// How a colour probe's add went ([`Engine::probe_add`]).
+pub enum ProbeStart {
+    /// Added for the probe, with only `file` selected.
+    Added { handle: Handle, file: usize },
+    /// Already in the cache before the probe: the probe never touches a
+    /// torrent it did not add (its selection, its recency, its bytes).
+    AlreadyInCache,
 }
 
 /// Take the cache's engine lock (see [`Engine::cache_lock`]), or say who has it.
@@ -1399,7 +1462,24 @@ impl Engine {
                 }
             });
         }
+        engine.remove_leftover_probes().await;
         Ok(engine)
+    }
+
+    /// Probe torrents a previous run left behind (it ended mid-probe): out
+    /// through the ordinary removal, so they never surface as a download.
+    async fn remove_leftover_probes(&self) {
+        let leftover: Vec<String> = self.probes.lock().map(|p| p.iter().cloned().collect()).unwrap_or_default();
+        for ih in leftover {
+            match self.remove(&ih).await {
+                Ok(found) => {
+                    tracing::info!("probes: removed {ih}, left by an interrupted colour probe (in the engine: {found})");
+                    self.unmark_probe(&ih);
+                }
+                // Kept marked, so the next start tries again; still hidden.
+                Err(e) => tracing::error!("probes: a leftover probe torrent could not be removed: {e:#}"),
+            }
+        }
     }
 
     /// The torrents currently set aside (see the unrestorable-entry guard),
@@ -1640,6 +1720,8 @@ impl Engine {
         let watched = read_watched(&cache_root);
         let meta = read_meta(&cache_root);
         let added = read_added(&cache_root);
+        let probes = read_probes(&cache_root);
+        let colour = crate::colour::ColourStore::open(&cache_root);
         let cache_root_session = cache_root.join("session");
         Self {
             session,
@@ -1658,6 +1740,8 @@ impl Engine {
             unrestored: Arc::new(Mutex::new(HashMap::new())),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             cache_lock: Arc::new(Mutex::new(None)),
+            probes: Arc::new(Mutex::new(probes)),
+            colour: Arc::new(colour),
         }
     }
 
@@ -2176,7 +2260,10 @@ impl Engine {
     /// Add a raw `.torrent` blob (`POST /create`), downloading only `pick`.
     /// Metadata is immediate. Re-adding a managed torrent returns it untouched.
     pub async fn add_blob(&self, bytes: Vec<u8>, pick: Pick<'_>) -> anyhow::Result<Handle> {
-        self.add_source(AddTorrent::from_bytes(bytes), pick).await
+        let handle = self.add_source(AddTorrent::from_bytes(bytes), pick).await?;
+        // A user's add of a torrent a probe holds makes it theirs.
+        self.adopt(&Self::info_hash_hex(&handle));
+        Ok(handle)
     }
 
     /// The one place a torrent enters the session. The selection is set AT ADD
@@ -2373,6 +2460,14 @@ impl Engine {
     /// also skips a pointless metadata round trip to the swarm. Waits, bounded,
     /// for the hash check so files are available for index resolution.
     pub async fn add_magnet(&self, magnet: &str, pick: Pick<'_>) -> anyhow::Result<Handle> {
+        let handle = self.add_magnet_unadopted(magnet, pick).await?;
+        self.adopt(&Self::info_hash_hex(&handle));
+        Ok(handle)
+    }
+
+    /// [`Engine::add_magnet`] without adopting a probe torrent: the colour
+    /// probe's own add, which must leave its mark in place.
+    async fn add_magnet_unadopted(&self, magnet: &str, pick: Pick<'_>) -> anyhow::Result<Handle> {
         let info_hash = librqbit::Magnet::parse(magnet)
             .context("not a valid magnet url")?
             .as_id20()
@@ -2441,7 +2536,148 @@ impl Engine {
         // A no-op for the fresh add above (it already selected exactly idx);
         // real work for a torrent that was already managed.
         self.ensure_selected(&handle, idx).await?;
+        // Playing it makes it the user's, whoever added it (see `probes`).
+        // AFTER the handle exists: a probe that checks "not in the cache" and
+        // marks it does so under the probe lock, so either it saw this add
+        // and refused, or its mark is here to be cleared.
+        self.adopt(info_hash);
         Ok((handle, idx))
+    }
+
+    // ------------------------------------------------------------------
+    // Colour probes
+    // ------------------------------------------------------------------
+
+    /// The colour store (see [`crate::colour`]).
+    pub fn colour(&self) -> &crate::colour::ColourStore {
+        &self.colour
+    }
+
+    /// The file `/<ih>/-1` streams (no `f=` hints): the stream route's own
+    /// guess, so a kind measured on that url is recorded under the file it
+    /// was. `None` while the torrent is absent or its metadata unknown.
+    pub fn main_file(&self, info_hash: &str) -> Option<usize> {
+        let files = Self::files(&self.get(info_hash)?);
+        usize::try_from(crate::torrent::guess_file_idx(&files)).ok()
+    }
+
+    /// Whether the viewer turned colour probing on (the persisted setting,
+    /// read per call so a change applies at once). Probing joins swarms of
+    /// streams the viewer did not choose to play, so the engine refuses a
+    /// probe add while it is off, whatever asked.
+    pub fn probing_enabled(&self) -> bool {
+        read_torrent_settings(&self.cache_root).probe_colour
+    }
+
+    /// Whether this torrent is in the engine only for a colour probe.
+    pub fn is_probe(&self, info_hash: &str) -> bool {
+        self.probes.lock().map(|p| p.contains(info_hash)).unwrap_or(false)
+    }
+
+    /// A probe torrent becomes the user's: it was played or added by them.
+    fn adopt(&self, info_hash: &str) {
+        if self.unmark_probe(info_hash) {
+            tracing::info!("probes: {info_hash} is the user's now (played or added during its probe); the probe will not remove it");
+        }
+    }
+
+    fn unmark_probe(&self, info_hash: &str) -> bool {
+        let Ok(mut probes) = self.probes.lock() else { return false };
+        let was = probes.remove(info_hash);
+        if was {
+            write_probes(&self.cache_root, &probes);
+        }
+        was
+    }
+
+    /// Add a torrent FOR A COLOUR PROBE: only `file` selected, marked as a
+    /// probe (hidden from the cache list, removed again by
+    /// [`Engine::probe_release`]). A torrent already in the cache is refused
+    /// ([`ProbeStart::AlreadyInCache`]) and left exactly as it is. Refused
+    /// outright while probing is off.
+    ///
+    /// The "not in the cache" check and the mark are one step under the
+    /// probe lock, and every user add or play clears the mark only after its
+    /// torrent exists ([`Engine::adopt`]), so a probe can never claim (and
+    /// later remove) a download the user started meanwhile.
+    ///
+    /// `file` is the file's index, or `None` for the stream that names none
+    /// (resolved the way the stream route resolves `/<ih>/-1`).
+    pub async fn probe_add(&self, info_hash: &str, file: Option<usize>, asked: ProbeAsk) -> anyhow::Result<ProbeStart> {
+        if !self.claim_for_probe(info_hash, asked)? {
+            return Ok(ProbeStart::AlreadyInCache);
+        }
+        let main_file = |files: &[types::File]| usize::try_from(crate::torrent::guess_file_idx(files)).ok();
+        let file = match file {
+            Some(i) => FileRef::Index(i),
+            None => FileRef::Resolve(&main_file),
+        };
+        let magnet = format!("magnet:?xt=urn:btih:{info_hash}");
+        let decide = |files: &[types::File]| file.resolve(files).map(|i| vec![i]);
+        let pick = match &file {
+            FileRef::Index(i) => Pick::Files(vec![*i]),
+            FileRef::Resolve(_) => Pick::Decide(&decide),
+        };
+        let handle = self.add_magnet_unadopted(&magnet, pick).await?;
+        let files = Self::files(&handle);
+        if files.is_empty() {
+            anyhow::bail!("{info_hash}: metadata not resolved (no files)");
+        }
+        let file = file.resolve(&files).with_context(|| info_hash.to_owned())?;
+        Ok(ProbeStart::Added { handle, file })
+    }
+
+    /// The first step of [`Engine::probe_add`]: refuse an automatic probe
+    /// while probing is off, answer `false` for a torrent already in the
+    /// cache (left untouched), otherwise mark `info_hash` as a probe. One
+    /// step under the probe lock.
+    fn claim_for_probe(&self, info_hash: &str, asked: ProbeAsk) -> anyhow::Result<bool> {
+        if asked == ProbeAsk::Automatic && !self.probing_enabled() {
+            anyhow::bail!("colour probing is off");
+        }
+        let mut probes = self.probes.lock().map_err(|_| anyhow::anyhow!("probe lock poisoned"))?;
+        if self.get(info_hash).is_some() || self.is_set_aside(info_hash) {
+            return Ok(false);
+        }
+        probes.insert(info_hash.to_owned());
+        write_probes(&self.cache_root, &probes);
+        Ok(true)
+    }
+
+    /// The bytes of file `idx` of a torrent already in the engine, for the
+    /// prober's headless player. Unlike every playback open this neither
+    /// adopts the torrent nor touches its selection, recency or watched state:
+    /// a read, not a play. Never adds: an absent torrent is refused.
+    pub fn head_stream(
+        &self,
+        info_hash: &str,
+        idx: usize,
+    ) -> anyhow::Result<(impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Send + Unpin, u64)> {
+        let handle = self.get(info_hash).with_context(|| format!("{info_hash}: not in the engine"))?;
+        let len = Self::files(&handle)
+            .get(idx)
+            .with_context(|| format!("{info_hash}: no file {idx}"))?
+            .length;
+        Ok((handle.stream(idx)?, len))
+    }
+
+    /// What the swarm delivered to this torrent so far, in bytes (the cost
+    /// of a probe). `None` while it is absent or not live.
+    pub fn fetched_bytes(&self, info_hash: &str) -> Option<u64> {
+        self.get(info_hash)?.stats().live.map(|live| live.snapshot.fetched_bytes)
+    }
+
+    /// End a probe: remove its torrent, with its bytes, through the ordinary
+    /// removal, unless the user adopted it meanwhile. Call once the add
+    /// itself has finished (a still-running add would put it back). Returns
+    /// whether a torrent was removed.
+    pub async fn probe_release(&self, info_hash: &str) -> anyhow::Result<bool> {
+        if !self.is_probe(info_hash) {
+            return Ok(false);
+        }
+        let removed = self.remove(info_hash).await?;
+        self.unmark_probe(info_hash);
+        Ok(removed)
     }
 
     /// Lowercase hex infohash of a handle. Uses librqbit-core's stable
@@ -2598,6 +2834,9 @@ impl Engine {
         self.set_watched(info_hash, false);
         self.set_meta(info_hash, None);
         self.clear_added(info_hash);
+        // Gone, so not a probe any more either. The colour store is NOT
+        // cleared: what the file is outlives its bytes (crate::colour).
+        self.unmark_probe(info_hash);
         Ok(true)
     }
 
@@ -2632,6 +2871,22 @@ impl Engine {
 
     /// The torrent's files as the wire `File` shape. Empty if metadata is not
     /// yet resolved (magnet still fetching).
+    /// The torrent's payload files with their indices in [`Engine::files`]:
+    /// BEP 47 padding files (alignment filler, never written, listed by some
+    /// creators such as archive.org between every pair of files) left out.
+    pub fn payload_files(handle: &Handle) -> Vec<(usize, types::File)> {
+        handle
+            .with_metadata(|m| {
+                m.file_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, fi)| !fi.attrs.padding)
+                    .map(|(i, fi)| (i, wire_file(&fi.relative_filename, fi.len, fi.offset_in_torrent)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn files(handle: &Handle) -> Vec<types::File> {
         handle
             .with_metadata(|m| {
@@ -2987,7 +3242,7 @@ mod tests {
     // Metadata resolution is bounded
     // -----------------------------------------------------------------------
 
-    use super::{Engine, Pick};
+    use super::{read_probes, read_torrent_settings, write_torrent_settings, Engine, FileRef, Pick, ProbeAsk};
 
     /// An engine that can never reach anything outside this machine: no DHT,
     /// no listener, no persistence, and a short resolve bound so a test does
@@ -3056,6 +3311,111 @@ mod tests {
             assert!(engine.get(&ih).is_none(), "a timed-out add left {ih} in the session");
             assert!(engine.all().is_empty(), "a timed-out add left a torrent behind");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Colour probes: what a probe may add, and what it may take away
+    // -----------------------------------------------------------------------
+
+    fn set_probing(engine: &Engine, on: bool) {
+        let mut settings = read_torrent_settings(engine.cache_root());
+        settings.probe_colour = on;
+        write_torrent_settings(engine.cache_root(), &settings).unwrap();
+    }
+
+    /// A torrent the engine can hold offline (metadata from the bytes, no
+    /// peers). `name` makes each test's infohash its own.
+    fn probe_torrent(name: &str) -> Vec<u8> {
+        single_file_torrent(name, 16384, 1)
+    }
+
+    /// Add `bytes` as the PROBE would (marked, unadopted): the claim, then the
+    /// unadopted add. Returns the infohash.
+    async fn add_as_probe(engine: &Engine, bytes: Vec<u8>) -> String {
+        let ih = librqbit::torrent_from_bytes::<librqbit::ByteBuf>(&bytes).unwrap().info_hash.as_string();
+        assert!(engine.claim_for_probe(&ih, ProbeAsk::Automatic).unwrap(), "{ih} was not in the cache, so it is the probe's to add");
+        engine.add_source(librqbit::AddTorrent::from_bytes(bytes), Pick::Files(vec![0])).await.unwrap();
+        ih
+    }
+
+    fn persisted_probes(engine: &Engine) -> HashSet<String> {
+        read_probes(engine.cache_root())
+    }
+
+    #[tokio::test]
+    async fn a_probe_is_refused_while_the_setting_is_off_and_it_is_off_by_default() {
+        let engine = offline_engine("probe-off", std::time::Duration::from_secs(2)).await;
+        assert!(!crate::types::PROBE_COLOUR_DEFAULT);
+        assert!(!engine.probing_enabled());
+        let err = engine.claim_for_probe(IH, ProbeAsk::Automatic).unwrap_err();
+        assert!(format!("{err:#}").contains("off"), "{err:#}");
+        assert!(!engine.is_probe(IH));
+        assert!(persisted_probes(&engine).is_empty());
+        // The viewer's own ask (the info window) is a click, like Play: the
+        // automatic-probe setting does not gate it.
+        assert!(engine.claim_for_probe(IH, ProbeAsk::Viewer).unwrap());
+        assert!(engine.is_probe(IH));
+    }
+
+    #[tokio::test]
+    async fn a_torrent_already_in_the_cache_is_never_claimed_nor_removed() {
+        let engine = offline_engine("probe-cached", std::time::Duration::from_secs(2)).await;
+        set_probing(&engine, true);
+        let handle = engine.add_blob(probe_torrent("kept.bin"), Pick::Files(vec![0])).await.unwrap();
+        let ih = Engine::info_hash_hex(&handle);
+        for asked in [ProbeAsk::Automatic, ProbeAsk::Viewer] {
+            assert!(!engine.claim_for_probe(&ih, asked).unwrap(), "a cached torrent must read as AlreadyInCache");
+        }
+        assert!(!engine.is_probe(&ih));
+        assert!(!engine.probe_release(&ih).await.unwrap(), "release removed a torrent the probe never added");
+        assert!(engine.get(&ih).is_some(), "the cached torrent is gone");
+    }
+
+    #[tokio::test]
+    async fn a_released_probe_leaves_nothing_behind() {
+        let engine = offline_engine("probe-release", std::time::Duration::from_secs(2)).await;
+        set_probing(&engine, true);
+        let ih = add_as_probe(&engine, probe_torrent("probe.bin")).await;
+        assert!(engine.is_probe(&ih));
+        assert!(persisted_probes(&engine).contains(&ih), "a crash now must find the mark");
+        assert!(engine.probe_release(&ih).await.unwrap());
+        assert!(engine.get(&ih).is_none(), "the probe torrent is still in the session");
+        assert!(!engine.is_probe(&ih));
+        assert!(persisted_probes(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_user_plays_or_adds_meanwhile_becomes_theirs() {
+        let engine = offline_engine("probe-adopt", std::time::Duration::from_secs(2)).await;
+        set_probing(&engine, true);
+        // Played: the playback entry point finds the probe's live torrent.
+        let played = add_as_probe(&engine, probe_torrent("played.bin")).await;
+        engine.get_or_create_for_file(&played, FileRef::Index(0)).await.unwrap();
+        // Added: the user's own add of the same torrent.
+        let bytes = probe_torrent("added.bin");
+        let added = add_as_probe(&engine, bytes.clone()).await;
+        engine.add_blob(bytes, Pick::Files(vec![0])).await.unwrap();
+        for ih in [&played, &added] {
+            assert!(!engine.is_probe(ih), "{ih} is the user's now");
+            assert!(!engine.probe_release(ih).await.unwrap(), "the probe removed {ih}, which the user took");
+            assert!(engine.get(ih).is_some());
+        }
+        assert!(persisted_probes(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_probe_left_by_an_interrupted_run_is_removed_at_the_next_start() {
+        let engine = offline_engine("probe-leftover", std::time::Duration::from_secs(2)).await;
+        set_probing(&engine, true);
+        let ih = add_as_probe(&engine, probe_torrent("leftover.bin")).await;
+        // The run ends here, mid-probe: its mark is on disk. The next start
+        // reads it and takes the probe out the ordinary way.
+        let restarted = Engine::from_session(engine.session.clone(), engine.cache_root().to_owned());
+        assert!(restarted.is_probe(&ih));
+        restarted.remove_leftover_probes().await;
+        assert!(restarted.get(&ih).is_none());
+        assert!(!restarted.is_probe(&ih));
+        assert!(persisted_probes(&restarted).is_empty());
     }
 
     #[test]

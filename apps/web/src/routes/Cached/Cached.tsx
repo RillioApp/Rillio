@@ -20,8 +20,9 @@ import UpdateFailureNotice from 'rillio/routes/Settings/General/UpdateFailureNot
 
 // Every line a row or the hero shows is decided in cacheRowModel (pure,
 // jest-covered); this file wires data and actions to it.
-const { rowFacts, copyNotes, etaText, formatSize, formatOf, relativeTime } = require('./cacheRowModel') as {
+const { rowFacts, entryColour, copyNotes, etaText, formatSize, formatOf, relativeTime } = require('./cacheRowModel') as {
     rowFacts: (args: object) => RowFacts,
+    entryColour: (entry: CacheEntry) => ColourAnswer,
     copyNotes: (rows: RowFacts['copyKey'][]) => Record<string, string>,
     etaText: (seconds: number) => string | null,
     formatSize: (bytes: number) => string,
@@ -33,7 +34,13 @@ const { videoKey, stillOpen } = require('./cacheDetailsState') as {
     stillOpen: (openCard: string | null, entries: CacheEntry[] | null) => string | null,
 };
 const { parseReleaseInfo } = require('rillio/common/releaseInfo') as {
-    parseReleaseInfo: (name: string) => { resolution: string | null, source: string | null, service: string | null, hdrLabel: string | null, group: string | null },
+    parseReleaseInfo: (name: string) => { resolution: string | null, source: string | null, service: string | null, group: string | null },
+};
+// The one colour answer (common/colourKind): the hero's HDR pill and the HDR
+// filter read it through cacheRowModel's entryColour.
+type ColourAnswer = { kind: string | null, formats: string[], dvProfile: number | null, source: string, hdr: boolean | null };
+const { colourLabel } = require('rillio/common/colourKind') as {
+    colourLabel: (answer: ColourAnswer) => string | null,
 };
 
 // Identified entries can deep link to their title directly, no continue-watching
@@ -83,7 +90,8 @@ const FILTER_LABELS: Record<string, string> = {
 
 type ParsedQuality = {
     resolution: number,
-    hdr: boolean,
+    // true / false, or null when nothing says (common/colourKind).
+    hdr: boolean | null,
     flags: string[],
 };
 
@@ -254,6 +262,7 @@ const HeroDownload = ({ row, links, streamingMode, onPlay, onPlayEpisode, onPlay
     const pct = Math.floor(progress * 100);
     const eta = !paused && speed > 0 ? etaText((entry.total - entry.downloaded) / speed) : null;
     const release = useMemo(() => parseReleaseInfo(entry.name), [entry.name]);
+    const colourText = useMemo(() => colourLabel(entryColour(entry)), [entry]);
 
     // The matched metadata is the best source (it carries the addon's own
     // artwork urls and works for any identified torrent); the continue-watching
@@ -311,7 +320,7 @@ const HeroDownload = ({ row, links, streamingMode, onPlay, onPlayEpisode, onPlay
                         {rest.length > 0 ? <><span className="text-sm text-fg-subtle">·</span><span className="text-sm">{rest.join(' · ')}</span></> : null}
                         {described.unmatched ? <span className="rounded-full bg-surface px-2 py-0.5 text-[0.6875rem] font-bold text-fg-subtle">Not matched to a title</span> : null}
                         {release.resolution ? <span className={cn(HERO_PILL, 'bg-accent text-bg')}>{release.resolution}</span> : null}
-                        {release.hdrLabel ? <span className={cn(HERO_PILL, 'bg-surface-hover uppercase text-fg')}>{release.hdrLabel}</span> : null}
+                        {colourText ? <span className={cn(HERO_PILL, 'bg-surface-hover uppercase text-fg')}>{colourText}</span> : null}
                         {release.source ? <span className={cn(HERO_PILL, 'bg-surface-hover uppercase text-fg')}>{[release.service, release.source].filter(Boolean).join(' ')}</span> : null}
                         {release.group ? <span className="text-sm font-semibold text-fg">{release.group}</span> : null}
                         {row.note !== null ? <span className="rounded-full bg-surface-hover px-2 py-0.5 text-[0.6875rem] font-bold text-fg-muted">{row.note}</span> : null}
@@ -560,13 +569,15 @@ const Cached = ({ onClose }: Props) => {
     }, []);
 
     // parseStream tokenizes a release name on every call; entries re-arrive
-    // every 3s poll with the same names, so cache by name for the session.
+    // every 3s poll with the same names, so cache by name and remembered
+    // colour (a file measured while it plays changes its answer) per session.
     const qualityCache = useRef(new Map<string, ParsedQuality>());
     const getQuality = useCallback((entry: CacheEntry): ParsedQuality => {
-        const cached = qualityCache.current.get(entry.name);
+        const key = `${entry.name}\n${JSON.stringify(entry.colour ?? null)}`;
+        const cached = qualityCache.current.get(key);
         if (cached !== undefined) return cached;
-        const parsed: ParsedQuality = parseStream({ name: entry.name, description: '' });
-        qualityCache.current.set(entry.name, parsed);
+        const parsed: ParsedQuality = parseStream({ name: entry.name, description: '' }, entry.colour);
+        qualityCache.current.set(key, parsed);
         return parsed;
     }, []);
 

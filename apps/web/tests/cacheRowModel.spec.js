@@ -636,3 +636,24 @@ describe('etaText', () => {
         expect(etaText(0)).toBeNull();
     });
 });
+describe('the release line reads the one colour answer', () => {
+    const texts = (entry) => describeEntry({ entry, files: null, videos: null }).release.map((part) => part.text);
+    test('a measured kind replaces what the name says', () => {
+        expect(texts({ ...uhdEntry, colour: { kind: 'hdr10', source: 'measured', at: 1 } })).toContain('HDR10');
+        expect(texts({ ...uhdEntry, colour: { kind: 'hdr10', source: 'measured', at: 1 } })).not.toContain('DV / HDR');
+    });
+    test('missing, partial and old-shape colour records fall back to the name', () => {
+        const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        expect(texts(uhdEntry)).toContain('DV / HDR');
+        expect(texts({ ...uhdEntry, colour: { kind: 'hdr10' } })).toContain('DV / HDR');
+        expect(texts({ ...uhdEntry, colour: { hdr: true } })).toContain('DV / HDR');
+        expect(texts({ ...uhdEntry, colour: null })).toContain('DV / HDR');
+        spy.mockRestore();
+    });
+    test('the Cache window and the picker agree: entryColour is the resolver', () => {
+        const { entryColour } = require('../src/routes/Cached/cacheRowModel');
+        const { parseStream } = require('../src/routes/MetaDetails/StreamsList/streamQuality');
+        const entry = { ...webEntry, colour: { kind: 'dv', dvProfile: 5, source: 'probed', at: 1 } };
+        expect(entryColour(entry)).toEqual(parseStream({ name: entry.name, description: '' }, entry.colour).colour);
+    });
+});
