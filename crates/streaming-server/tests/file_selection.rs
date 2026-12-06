@@ -316,6 +316,9 @@ async fn next_episode_preload_adds_to_the_selection() {
     let (status, body) =
         s.post("cache/download", serde_json::json!({ "infoHash": ih, "fileIdx": 1 })).await;
     assert!(status.is_success(), "cache/download failed: {status} {body}");
+    // The answer names the file, so the caller can read its stats.json.
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["fileIdx"], 1);
 
     assert_eq!(s.selected(&ih).await, vec![true, true, false]);
     assert_eq!(s.entry(&ih).await["pinned"], true, "download to cache pins");
@@ -341,6 +344,9 @@ async fn cache_download_without_an_index_downloads_the_streams_file() {
 
     let (status, body) = s.post("cache/download", serde_json::json!({ "infoHash": ih })).await;
     assert!(status.is_success(), "cache/download failed: {status} {body}");
+    // The answer names the file the -1 rule resolved.
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["fileIdx"], 1);
     assert_eq!(s.selected(&ih).await, vec![false, true, false]);
     assert_eq!(s.entry(&ih).await["pinned"], true);
 }
