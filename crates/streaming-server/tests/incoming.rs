@@ -453,6 +453,7 @@ async fn a_damaged_or_unwritable_settings_file_never_opens_the_port() {
     std::fs::write(dir.join(SETTINGS_FILE), b"").unwrap();
     let restarted = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
     assert_eq!(restarted.torrent_settings().listen_choice, Some(false));
+    assert!(!restarted.torrent_settings().streaming_mode, "and streaming mode off: the sweeper keeps everything");
     restarted.apply_incoming().await;
     assert_eq!(restarted.incoming_view().state, "off");
     restarted.session().stop().await;
