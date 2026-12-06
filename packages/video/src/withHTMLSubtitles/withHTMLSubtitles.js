@@ -622,7 +622,7 @@ function withHTMLSubtitles(Video) {
                     return true;
                 }
                 case 'setGeneratedSubtitles': {
-                    // The live "Generated" track (shell-side whisper): the whole
+                    // The live "Generated" track (the shell's speech recognizer): the whole
                     // VTT so far, replaced on every batch. Upserted as a buffer
                     // track so selecting it works like a local file; when it IS
                     // the selected track the cues swap in place, no reload.

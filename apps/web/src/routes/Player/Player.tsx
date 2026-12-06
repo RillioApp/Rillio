@@ -24,6 +24,7 @@ import NextVideoPopup from './NextVideoPopup';
 import StatisticsMenu from './StatisticsMenu';
 import OptionsMenu from './OptionsMenu';
 import SubtitlesMenu from './SubtitlesMenu';
+import AiModelsDialog from './AiModelsDialog/AiModelsDialog';
 import AudioMenu from './AudioMenu';
 import SpeedMenu, { MAX_SPEED, MIN_SPEED } from './SpeedMenu';
 import SideDrawerButton from './SideDrawerButton';
@@ -267,6 +268,7 @@ const Player = () => {
         extraSubtitleTracks,
         selectedExtraSubtitleTrackId,
         subtitlesMenuProps,
+        subtitlesModelDialog,
     } = useSubtitles({
         player,
         video,
@@ -1390,6 +1392,7 @@ const Player = () => {
                             selectedExtraSubtitlesTrackId={selectedExtraSubtitleTrackId}
                         />
                     </Presence>
+                    <AiModelsDialog {...subtitlesModelDialog} />
                 </ShaderBlurContext.Provider>
             </SnapshotBackdropContext.Provider>
         </div>

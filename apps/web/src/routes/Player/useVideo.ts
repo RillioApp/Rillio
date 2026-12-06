@@ -109,7 +109,7 @@ const useVideo = () => {
     };
 
     // The live "Generated" track: the whole VTT transcribed so far (the shell's
-    // whisper worker sends batches; useSubtitles accumulates and re-renders).
+    // AI subtitles worker sends batches; useSubtitles accumulates and re-renders).
     const setGeneratedSubtitles = (text: string, lang: string | null, label: string) => {
         dispatch({
             type: 'command',
