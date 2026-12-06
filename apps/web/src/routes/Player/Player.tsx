@@ -49,6 +49,8 @@ import Video from './Video';
 import Indicator from './Indicator/Indicator';
 import useMediaSession from './useMediaSession';
 
+const { trackLanguage } = require('./subtitleChoice');
+
 // The Google Cast SDK loads globally via a script tag; it is untyped here.
 declare const cast: any;
 
@@ -437,14 +439,21 @@ const Player = () => {
         video.setVideoScale(nextScale);
     }, [video.state.videoScale]);
 
+    // An explicit audio pick: the track by id for this source, and its
+    // language for the whole series (the core carries audioLanguage to the
+    // next episodes, whatever they play from; see the auto-select below).
     const onAudioTrackSelected = React.useCallback((id: string) => {
         video.setAudioTrack(id);
+        const track = findTrackById(video.state.audioTracks ?? [], id);
+        const language = track ? trackLanguage(track) : null;
         streamStateChanged({
             audioTrack: {
                 id,
+                ...(language !== null ? { language } : {}),
             },
+            ...(language !== null ? { audioLanguage: language } : {}),
         });
-    }, [streamStateChanged]);
+    }, [streamStateChanged, video.state.audioTracks]);
 
     // Session-scoped on purpose: an a/v offset is a property of one file's
     // mux, so it is not written into the library's stream state.
@@ -746,21 +755,33 @@ const Player = () => {
         }
     }, [player.nextVideo, video.state.time, video.state.duration]);
 
-    // Auto audio track selection: the track the user explicitly chose last time
-    // wins; otherwise the best-scoring track in the preferred audio language
+    // Auto audio track selection: the track the user explicitly chose on this
+    // source wins; then the best track in the language they last chose in this
+    // series; otherwise the best-scoring track in the preferred audio language
     // (commentary/descriptive tracks never win - see smartTracks).
+    const seriesAudioLanguage = React.useMemo(() => {
+        const raw = player.streamState?.audioLanguage;
+        if (raw === null || raw === undefined) return null;
+        if (typeof raw !== 'string' || raw.length === 0) {
+            console.warn('Player: ignoring the remembered audio language:', raw);
+            return null;
+        }
+        return raw;
+    }, [player.streamState?.audioLanguage]);
     React.useEffect(() => {
         if (!defaultAudioTrackSelected.current) {
             const savedTrackId = player.streamState?.audioTrack?.id;
             const savedTrack = savedTrackId ? findTrackById(video.state.audioTracks, savedTrackId) : null;
-            const audioTrack = savedTrack ?? pickAudioTrack(video.state.audioTracks, settings.audioLanguage);
+            const audioTrack = savedTrack ??
+                (seriesAudioLanguage !== null ? pickAudioTrack(video.state.audioTracks, seriesAudioLanguage) : null) ??
+                pickAudioTrack(video.state.audioTracks, settings.audioLanguage);
 
             if (audioTrack && audioTrack.id) {
                 video.setAudioTrack(audioTrack.id);
                 defaultAudioTrackSelected.current = true;
             }
         }
-    }, [video.state.audioTracks, player.streamState]);
+    }, [video.state.audioTracks, player.streamState, seriesAudioLanguage]);
 
     React.useEffect(() => {
         defaultAudioTrackSelected.current = false;

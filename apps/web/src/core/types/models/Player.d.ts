@@ -32,15 +32,32 @@ type SeriesInfo = {
     season: number,
 };
 
+// The core's StreamItemState (crates/core types/streams/streams_item.rs);
+// field names are the core's serde names (the language field was sent as
+// `lang` before, which the core silently dropped).
 type SubtitlesTrackState = {
     id: string,
     embedded: boolean,
-    lang?: string,
+    language?: string,
 };
 
 type AudioTrackState = {
     id: string,
+    language?: string,
 };
+
+// The series-level subtitle choice (routes/Player/subtitleChoice.js). Typed
+// loosely on purpose: it is read back through readChoice, which checks it.
+type SubtitleChoiceState =
+    | { kind: 'off' }
+    | {
+        kind: 'track',
+        language: string | null,
+        embedded: boolean,
+        forced: boolean,
+        hearingImpaired: boolean,
+        titleWords: string[],
+    };
 
 type StreamState = {
     subtitleTrack?: SubtitlesTrackState | null,
@@ -48,6 +65,8 @@ type StreamState = {
     subtitleSize?: number,
     subtitleOffset?: number,
     audioTrack?: AudioTrackState,
+    subtitleChoice?: SubtitleChoiceState | null,
+    audioLanguage?: string | null,
 };
 
 type Player = {

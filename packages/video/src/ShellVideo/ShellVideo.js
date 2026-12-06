@@ -287,6 +287,14 @@ function ShellVideo(options) {
                             embedded: true,
                             forced: x.forced === true,
                             default: x['default'] === true,
+                            // The raw title and the SDH flag (mpv >= 0.37)
+                            // describe the track for the per-series subtitle
+                            // choice (routes/Player/subtitleChoice.js): the
+                            // label above is empty for a track with no
+                            // language, which is exactly when the title is
+                            // all there is to match on.
+                            title: typeof x.title === 'string' ? x.title : null,
+                            hearingImpaired: x['hearing-impaired'] === true,
                             mode: x.id === props.sid ? 'showing' : 'disabled',
                         };
                     });

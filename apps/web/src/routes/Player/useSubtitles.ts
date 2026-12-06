@@ -5,7 +5,11 @@ import { animate } from 'motion';
 import { useTranslation } from 'react-i18next';
 import { CONSTANTS, onFileDrop, onShortcut, useToast } from 'rillio/common';
 import { getTauri } from 'rillio/common/Platform/shell/isShell';
-import { pickSubtitlesTrack } from './smartTracks';
+import { langMatches, pickSubtitlesTrack } from './smartTracks';
+
+// The per-series subtitle choice: its shape, the matcher and the default
+// order (jest-covered in tests/subtitleChoice.spec.js).
+const { describeTrack, readChoice, decideDefault, trackLanguage, OFF } = require('./subtitleChoice');
 
 // What the shell's `subtitles_autosync` command answers (src-tauri autosync.rs).
 type AutoSyncOutcome =
@@ -66,18 +70,6 @@ const findTrackById = (tracks: SubtitleTrack[], id?: string | null) => {
     }
 
     return tracks.find((track) => track.id === id);
-};
-
-// Language defaults go through smartTracks scoring, not find-first: find-first
-// took whatever the muxer listed first in the wanted language, which for anime
-// is routinely the "Signs & Songs" typesetting track, and a forced (partial)
-// track anywhere beats the full-dialogue one it precedes.
-const findTrackByLanguage = (tracks: SubtitleTrack[], language?: string | null) => {
-    if (!language) {
-        return undefined;
-    }
-
-    return pickSubtitlesTrack(tracks, language) ?? undefined;
 };
 
 // The offset (% from the bottom) the subtitles lift to while the chrome is up,
@@ -202,23 +194,36 @@ const useSubtitles = ({
         currentVideo.setSubtitlesOutlineColor(currentSettings.subtitlesOutlineColor);
     }, [applyOffset]);
 
+    // Only EXPLICIT picks come through here (the menu, the toggle shortcut):
+    // the automatic default below never records anything, so it can never
+    // overwrite what the viewer chose. Two records: the track itself, by id,
+    // for this very source; and the series choice, by traits, which the core
+    // carries to the next episodes whatever they play from.
     const rememberTrack = useCallback((track: SubtitleTrack, embedded: boolean) => {
         lastSelectedTrack.current = { id: track.id, embedded };
         streamStateChanged({
             subtitleTrack: {
                 id: track.id,
                 embedded,
-                lang: track.lang,
+                language: trackLanguage(track) ?? undefined,
             },
+            subtitleChoice: describeTrack(track, embedded),
         });
+    }, [streamStateChanged]);
+
+    // "No subtitles" is a choice too, remembered for the series as off (it
+    // used to clear the record, which read back as "no choice" and brought
+    // the default language back on the next episode).
+    const rememberOff = useCallback(() => {
+        streamStateChanged({ subtitleTrack: null, subtitleChoice: OFF });
     }, [streamStateChanged]);
 
     const disableSubtitles = useCallback(() => {
         defaultTrackSelected.current = true;
         video.setSubtitlesTrack(null);
         video.setExtraSubtitlesTrack(null);
-        streamStateChanged({ subtitleTrack: null });
-    }, [streamStateChanged, video]);
+        rememberOff();
+    }, [rememberOff, video]);
 
     const selectEmbeddedTrack = useCallback((track: SubtitleTrack | null) => {
         if (!track) {
@@ -516,53 +521,56 @@ const useSubtitles = ({
         }
     }, [externalSubtitles, video.state.stream]);
 
+    // The series choice as stored by the core. An unreadable record (an older
+    // or damaged shape) is dropped to the global default, and said so.
+    const storedChoice = useMemo(() => readChoice(player.streamState?.subtitleChoice), [player.streamState?.subtitleChoice]);
+    useEffect(() => {
+        if (storedChoice.problem !== null) {
+            console.warn('useSubtitles: ignoring the remembered subtitle choice:', storedChoice.problem);
+        }
+    }, [storedChoice]);
+
+    // The default track for a freshly loaded stream (see decideDefault for
+    // the order). Re-decided as tracks arrive until an answer is final; it
+    // never records anything (only explicit picks do, see rememberTrack).
     useEffect(() => {
         if (defaultTrackSelected.current) {
             return;
         }
 
-        if (settings.subtitlesLanguage === null) {
-            video.setSubtitlesTrack(null);
-            video.setExtraSubtitlesTrack(null);
-            defaultTrackSelected.current = true;
-            return;
-        }
+        const decision = decideDefault({
+            savedTrack: player.streamState?.subtitleTrack ?? null,
+            choice: storedChoice.choice,
+            globalLang: settings.subtitlesLanguage,
+            embeddedTracks: video.state.subtitlesTracks,
+            extraTracks: video.state.extraSubtitlesTracks,
+            langEquals: langMatches,
+            pickByLanguage: pickSubtitlesTrack,
+        });
 
-        const savedTrack = player.streamState?.subtitleTrack;
-        const savedTrackId = savedTrack?.id;
-        const savedLanguage = savedTrack?.lang;
-        const savedExternalTrack = Boolean(savedTrackId && savedTrack?.embedded === false);
-        const embeddedTrack = savedTrackId ?
-            findTrackById(video.state.subtitlesTracks, savedTrackId)
-            :
-            findTrackByLanguage(video.state.subtitlesTracks, savedLanguage ?? settings.subtitlesLanguage);
-        const extraTrack = savedTrackId ?
-            findTrackById(video.state.extraSubtitlesTracks, savedTrackId)
-            :
-            findTrackByLanguage(video.state.extraSubtitlesTracks, savedLanguage ?? settings.subtitlesLanguage);
-
-        if (embeddedTrack?.id) {
-            if (video.state.selectedSubtitlesTrackId !== embeddedTrack.id ||
+        if (decision.action === 'off') {
+            if (video.state.selectedSubtitlesTrackId !== null || video.state.selectedExtraSubtitlesTrackId !== null) {
+                video.setSubtitlesTrack(null);
+                video.setExtraSubtitlesTrack(null);
+            }
+        } else if (decision.action === 'select' && decision.embedded) {
+            if (video.state.selectedSubtitlesTrackId !== decision.id ||
                 video.state.selectedExtraSubtitlesTrackId !== null) {
-                video.setSubtitlesTrack(embeddedTrack.id);
+                video.setSubtitlesTrack(decision.id);
             }
-
-            defaultTrackSelected.current = true;
-            return;
+        } else if (decision.action === 'select') {
+            if (video.state.selectedExtraSubtitlesTrackId !== decision.id ||
+                video.state.selectedSubtitlesTrackId !== null) {
+                video.setExtraSubtitlesTrack(decision.id);
+            }
         }
 
-        if (extraTrack?.id) {
-            if (video.state.selectedExtraSubtitlesTrackId !== extraTrack.id ||
-                video.state.selectedSubtitlesTrackId !== null) {
-                video.setExtraSubtitlesTrack(extraTrack.id);
-            }
-
-            if (savedExternalTrack) {
-                defaultTrackSelected.current = true;
-            }
+        if (decision.final) {
+            defaultTrackSelected.current = true;
         }
     }, [
         player.streamState,
+        storedChoice,
         settings.subtitlesLanguage,
         video.state.extraSubtitlesTracks,
         video.state.selectedExtraSubtitlesTrackId,
@@ -673,6 +681,8 @@ const useSubtitles = ({
         const subtitlesEnabled = video.state.selectedSubtitlesTrackId !== null ||
             video.state.selectedExtraSubtitlesTrackId !== null;
 
+        // The shortcut is an explicit pick like the menu: off is remembered
+        // as off, and turning back on remembers the track it restores.
         if (subtitlesEnabled) {
             if (video.state.selectedSubtitlesTrackId) {
                 lastSelectedTrack.current = {
@@ -686,22 +696,27 @@ const useSubtitles = ({
                 };
             }
 
-            video.setSubtitlesTrack(null);
-            video.setExtraSubtitlesTrack(null);
+            disableSubtitles();
             return;
         }
 
         const savedTrack = player.streamState?.subtitleTrack ?? lastSelectedTrack.current;
-        if (savedTrack?.id) {
-            savedTrack.embedded ?
-                video.setSubtitlesTrack(savedTrack.id)
-                :
-                video.setExtraSubtitlesTrack(savedTrack.id);
+        const track = savedTrack?.id ?
+            findTrackById(savedTrack.embedded ? video.state.subtitlesTracks : video.state.extraSubtitlesTracks, savedTrack.id)
+            :
+            undefined;
+        if (track !== undefined && savedTrack) {
+            savedTrack.embedded ? selectEmbeddedTrack(track) : selectExtraTrack(track);
         }
     }, [
+        disableSubtitles,
         player.streamState,
+        selectEmbeddedTrack,
+        selectExtraTrack,
+        video.state.extraSubtitlesTracks,
         video.state.selectedExtraSubtitlesTrackId,
         video.state.selectedSubtitlesTrackId,
+        video.state.subtitlesTracks,
     ], !menusOpen);
 
     onShortcut('subtitlesMenu', () => {
