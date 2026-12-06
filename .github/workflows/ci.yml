@@ -37,6 +37,11 @@ jobs:
       - name: Test streaming server
         working-directory: crates/streaming-server
         run: cargo test
+      # dial_permits needs the probe hooks (required-features = ["probe"]), so
+      # the plain run above skips it; the dial-permit regression gate runs here.
+      - name: Test dial permits (probe feature)
+        working-directory: crates/streaming-server
+        run: cargo test --features probe --test dial_permits
 
   desktop:
     runs-on: windows-latest
