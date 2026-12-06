@@ -2,7 +2,9 @@
 
 /**
  * The next-episode preload, shown on the next-episode button: a thin ring
- * around it fills with the episode's download (accent), and hovering or
+ * around it fills with the episode's download (accent); once the episode is
+ * ready the ring completes, fades out, and a small accent dot stays at the
+ * button's top-right (a ring drawn full forever read as a stray border). Hovering or
  * focusing the button tells which episode, how far, how fast, and what
  * "ready" means. Visible whenever the control bar is; nothing when no preload
  * runs. The numbers and their meaning come from preloadStatus.js.
@@ -33,6 +35,12 @@ const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 // the 0.25rem tooltip gap above it).
 const DETAILS_COLLISION_PADDING = 16;
 const DETAILS_SIDE_OFFSET = 40;
+
+// What is drawn per phase (jest-covered in tests/preloadStatus.spec.js).
+const { ringParts } = require('../preloadStatus');
+// The ring's fill, and on 'ready' its fade after the fill completes.
+const FILL_MS = 500;
+const FADE_MS = 600;
 
 type Props = {
     progress: PreloadProgress | null,
@@ -68,6 +76,10 @@ const PreloadRing = ({ progress, children }: Props) => {
     // Still looking (no bytes moving yet): the ring breathes instead of
     // pretending to progress.
     const searching = status.phase === 'starting' || status.phase === 'waitingPeers';
+    // On 'ready' the ring fills, then fades (FILL_MS, then FADE_MS), and the
+    // dot fades in after it (preloadStatus.ringParts).
+    const parts = ringParts(status.phase);
+    const fading = parts.ring === 'complete-then-fade';
     return (
         <span className={'relative inline-flex'} data-preload-ring={status.phase}>
             <Tooltip label={label} side={'top'} align={'start'} sideOffset={DETAILS_SIDE_OFFSET} collisionPadding={DETAILS_COLLISION_PADDING} delayDuration={150}>
@@ -78,7 +90,7 @@ const PreloadRing = ({ progress, children }: Props) => {
                 viewBox={`0 0 ${BOX} ${BOX}`}
                 className={cn('pointer-events-none absolute inset-0 size-full -rotate-90', searching && 'animate-pulse')}
             >
-                <circle cx={BOX / 2} cy={BOX / 2} r={RADIUS} fill={'none'} strokeWidth={STROKE} className={'stroke-surface-hover'} />
+                {parts.track ? <circle cx={BOX / 2} cy={BOX / 2} r={RADIUS} fill={'none'} strokeWidth={STROKE} className={'stroke-surface-hover'} /> : null}
                 <circle
                     cx={BOX / 2}
                     cy={BOX / 2}
@@ -88,13 +100,26 @@ const PreloadRing = ({ progress, children }: Props) => {
                     strokeLinecap={'round'}
                     strokeDasharray={CIRCUMFERENCE}
                     strokeDashoffset={status.phase === 'failed' ? 0 : CIRCUMFERENCE * (1 - percent / 100)}
+                    data-preload-ring-arc={parts.ring}
+                    style={{
+                        transition: fading ?
+                            `stroke-dashoffset ${FILL_MS}ms var(--ease-smooth), opacity ${FADE_MS}ms var(--ease-smooth) ${FILL_MS}ms`
+                            :
+                            `stroke-dashoffset ${FILL_MS}ms var(--ease-smooth)`,
+                    }}
                     className={cn(
-                        'transition-[stroke-dashoffset] duration-500 ease-(--ease-smooth)',
                         status.phase === 'failed' ? 'stroke-danger' : 'stroke-accent',
                         status.phase === 'paused' && 'opacity-50',
+                        fading && 'opacity-0',
                     )}
                 />
             </svg>
+            <span
+                aria-hidden={'true'}
+                data-preload-ready-dot={parts.dot ? 'shown' : 'hidden'}
+                style={{ transition: parts.dot ? `opacity ${FADE_MS}ms var(--ease-smooth) ${FILL_MS + FADE_MS / 2}ms` : 'none' }}
+                className={cn('pointer-events-none absolute right-0.5 top-0.5 size-2 rounded-full bg-primary', parts.dot ? 'opacity-100' : 'opacity-0')}
+            />
         </span>
     );
 };

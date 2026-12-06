@@ -1,6 +1,6 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-const { describePreload, isSettled, nextStats, GONE } = require('../src/routes/Player/preloadStatus');
+const { describePreload, isSettled, nextStats, GONE, ringParts } = require('../src/routes/Player/preloadStatus');
 
 const MB = 1000 * 1000;
 const stats = (over) => ({
@@ -94,5 +94,17 @@ describe('isSettled', () => {
         expect(isSettled({ phase: 'failed' })).toBe(true);
         expect(isSettled({ phase: 'downloading' })).toBe(false);
         expect(isSettled({ phase: 'waitingPeers' })).toBe(false);
+    });
+});
+
+describe('ringParts (the ring on the next-episode button)', () => {
+    it('draws the ring and its track only while the preload works or has stopped', () => {
+        for (const phase of ['starting', 'waitingPeers', 'downloading', 'paused', 'failed']) {
+            expect(ringParts(phase)).toEqual({ track: true, ring: 'shown', dot: false });
+        }
+    });
+
+    it('on ready the ring completes and fades, the track is hidden, and a dot stays', () => {
+        expect(ringParts('ready')).toEqual({ track: false, ring: 'complete-then-fade', dot: true });
     });
 });

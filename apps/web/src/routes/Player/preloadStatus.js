@@ -79,4 +79,14 @@ const describePreload = (run, stats) => {
 // Whether the numbers can still change, i.e. whether to keep asking.
 const isSettled = (status) => status.phase === 'hidden' || status.phase === 'ready' || status.phase === 'failed';
 
-module.exports = { PHASES, GONE, nextStats, describePreload, isSettled };
+// What the next-episode button draws for a phase (ControlBar/PreloadRing):
+// the progress ring and its background track while the preload works or has
+// stopped (starting, waitingPeers, downloading, paused, failed). On 'ready'
+// the ring completes, fades out, and a small accent dot stays at the
+// button's top-right: a ring drawn full forever read as a stray border.
+const ringParts = (phase) => {
+    const ready = phase === 'ready';
+    return { track: !ready, ring: ready ? 'complete-then-fade' : 'shown', dot: ready };
+};
+
+module.exports = { PHASES, GONE, nextStats, describePreload, isSettled, ringParts };
