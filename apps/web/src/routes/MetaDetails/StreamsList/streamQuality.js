@@ -63,18 +63,27 @@ const STANDARD_FRAMES = [
 ];
 
 // The resolution class of a file mpv read (the store's facts.video): the
-// larger of the class its width is nearest and the class its height is
-// nearest. Each side alone misjudges a common shape: a scope crop keeps the
-// width (1920x800 is 1080p, its height is near 720), a 4:3 frame keeps the
-// height (1440x1080 is 1080p, its width is near 1280). A side that was not
-// read is left out; null when neither side is usable.
+// larger of the class its LONG edge is nearest on the frames' widths and the
+// class its SHORT edge is nearest on the frames' heights. Each edge alone
+// misjudges a common shape: a scope crop keeps the long edge (1920x800 is
+// 1080p, its short edge is near 720), a 4:3 frame keeps the short edge
+// (1440x1080 is 1080p, its long edge is near 1280). Edges, not width and
+// height, so a portrait frame (1080x1920) classes like its landscape twin.
+// With one side read, it is taken as that side (width or height); null when
+// neither side is usable.
 const fileResolution = (video) => {
     const usable = (n) => typeof n === 'number' && Number.isFinite(n) && n > 0;
     if (!video || typeof video !== 'object') return null;
-    const classOf = (side) => STANDARD_FRAMES.reduce((best, frame) =>
-        (Math.abs(frame[side] - video[side]) < Math.abs(best[side] - video[side]) ? frame : best)).resolution;
-    const classes = ['width', 'height'].filter((side) => usable(video[side])).map(classOf);
-    return classes.length === 0 ? null : Math.max(...classes);
+    const nearest = (side, value) => STANDARD_FRAMES.reduce((best, frame) =>
+        (Math.abs(frame[side] - value) < Math.abs(best[side] - value) ? frame : best)).resolution;
+    const w = usable(video.width) ? video.width : null;
+    const h = usable(video.height) ? video.height : null;
+    if (w !== null && h !== null) {
+        return Math.max(nearest('width', Math.max(w, h)), nearest('height', Math.min(w, h)));
+    }
+    if (w !== null) return nearest('width', w);
+    if (h !== null) return nearest('height', h);
+    return null;
 };
 
 // Country (from a flag emoji) -> ISO 639-2 language code. Torrentio marks audio

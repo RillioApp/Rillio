@@ -59,6 +59,15 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// cancelled read keeps going before it lets go.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
+/// The most a probe of a torrent not in the cache may download while it
+/// reads: past it the read stops (the file stays unknown) and the torrent
+/// pauses. The read selects the whole file, so without this only the clock
+/// bounds it (60 s on a fast swarm is gigabytes). Measured 2026-12-04 on Big
+/// Buck Bunny, a busy torrent: reads that worked fetched 21 to 90 MB, so
+/// this leaves room for a slow head without letting a fast swarm run on.
+/// The settings copy names this number.
+pub(crate) const PROBE_BYTES_MAX: u64 = 256 * 1024 * 1024;
+
 /// The most of a stream's own trackers the IPC passes on (the engine keeps
 /// fewer, see `PROBE_TRACKERS_MAX` there).
 const TRACKERS_MAX: usize = 64;
@@ -211,13 +220,15 @@ pub async fn colour_probe(
             let runtime = runtime.clone();
             async move {
                 let claim = match engine.probe_claim(&info_hash, ProbeAsk::Automatic).await {
-                    Ok(Some(claim)) => claim,
+                    Ok(Some(claim)) => Held::new(&engine, &runtime, claim),
                     Ok(None) => return ProbeAnswer::new(Outcome::InCache, started),
                     Err(e) => return failed(started, format!("probe: claiming {info_hash} failed: {e:#}")),
                 };
-                let answer = read(&engine, runtime, &info_hash, file_idx, Some(&claim), &trackers, &cancelled, started, |_| {}).await;
+                let answer =
+                    read(&engine, runtime.clone(), &info_hash, file_idx, Some(claim.claim()), &trackers, &cancelled, started, |_| {})
+                        .await;
                 // The automatic probe keeps nothing.
-                release(&engine, &claim).await;
+                claim.release().await;
                 answer
             }
         })
@@ -288,15 +299,25 @@ pub async fn stream_info(
                     release(&engine, &claim).await;
                 }
                 let claim = match claimed {
-                    Ok(claim) => claim,
+                    Ok(claim) => claim.map(|claim| Held::new(&engine, &runtime, claim)),
                     Err(e) => {
                         let answer = failed(started, format!("stream info: claiming {info_hash} failed: {e:#}"));
                         leave_window(&cancelled);
                         return answer;
                     }
                 };
-                let mut answer =
-                    read(&engine, runtime, &info_hash, file_idx, claim.as_ref(), &trackers, &cancelled, started, stage).await;
+                let mut answer = read(
+                    &engine,
+                    runtime.clone(),
+                    &info_hash,
+                    file_idx,
+                    claim.as_ref().map(Held::claim),
+                    &trackers,
+                    &cancelled,
+                    started,
+                    stage,
+                )
+                .await;
                 if answer.outcome == Outcome::Probed || claim.is_none() {
                     answer.files = files_of(&engine, &info_hash, file_idx);
                 }
@@ -309,14 +330,14 @@ pub async fn stream_info(
                         let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
                         match window.as_mut() {
                             Some(w) if Arc::ptr_eq(&w.cancelled, &cancelled) && keep => {
-                                w.claim = Some(claim);
+                                w.claim = Some(claim.keep());
                                 None
                             }
                             _ => Some(claim),
                         }
                     };
                     if let Some(claim) = unkept {
-                        release(&engine, &claim).await;
+                        claim.release().await;
                     }
                 }
                 answer
@@ -412,11 +433,81 @@ async fn read(
     started: Instant,
     stage: impl Fn(&str),
 ) -> ProbeAnswer {
+    // Told on drop too: a read that panics or is dropped mid-way still ends,
+    // so its torrent pauses instead of downloading on unseen.
+    let reading = claim.map(|claim| ReadOpen { engine: engine.clone(), runtime: runtime.clone(), claim: Some(claim.clone()) });
     let answer = read_claimed(engine, runtime, info_hash, file_idx, claim, trackers, cancelled, started, stage).await;
-    if let Some(claim) = claim {
-        engine.probe_read_done(claim).await;
+    if let Some(reading) = reading {
+        reading.done().await;
     }
     answer
+}
+
+/// A claim the task holding it must let go: by [`Held::release`], or by
+/// [`Held::keep`] handing it on, and otherwise on drop (a panic in the task,
+/// a dropped future), so a probe torrent is never left held and hidden.
+struct Held {
+    engine: Engine,
+    runtime: tokio::runtime::Handle,
+    claim: Option<ProbeClaim>,
+}
+
+impl Held {
+    fn new(engine: &Engine, runtime: &tokio::runtime::Handle, claim: ProbeClaim) -> Self {
+        Self { engine: engine.clone(), runtime: runtime.clone(), claim: Some(claim) }
+    }
+
+    fn claim(&self) -> &ProbeClaim {
+        self.claim.as_ref().expect("a Held claim is present until it is released or kept")
+    }
+
+    async fn release(mut self) {
+        if let Some(claim) = self.claim.take() {
+            release(&self.engine, &claim).await;
+        }
+    }
+
+    /// Handed on to whoever releases it later (the info window's close or Play).
+    fn keep(mut self) -> ProbeClaim {
+        self.claim.take().expect("a Held claim is present until it is released or kept")
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(claim) = self.claim.take() {
+            tracing::warn!("probe: {} let go on drop (its task panicked or was dropped)", claim.info_hash());
+            let engine = self.engine.clone();
+            self.runtime.spawn(async move { release(&engine, &claim).await });
+        }
+    }
+}
+
+/// A read in progress on a claimed torrent: [`ReadOpen::done`] tells the
+/// engine it is over (pausing a torrent nobody reads any more), and so does
+/// a drop.
+struct ReadOpen {
+    engine: Engine,
+    runtime: tokio::runtime::Handle,
+    claim: Option<ProbeClaim>,
+}
+
+impl ReadOpen {
+    async fn done(mut self) {
+        if let Some(claim) = self.claim.take() {
+            self.engine.probe_read_done(&claim).await;
+        }
+    }
+}
+
+impl Drop for ReadOpen {
+    fn drop(&mut self) {
+        if let Some(claim) = self.claim.take() {
+            tracing::warn!("probe: {} read ended on drop (its task panicked or was dropped)", claim.info_hash());
+            let engine = self.engine.clone();
+            self.runtime.spawn(async move { engine.probe_read_done(&claim).await });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -477,14 +568,50 @@ async fn read_claimed(
         }
     };
     stage("reading");
+    // A probe's download is bounded by bytes as well as by the clock
+    // (PROBE_BYTES_MAX): a watcher stops the read once the swarm delivered
+    // that much since it began. The read itself sees one flag: the viewer's
+    // cancel or the cap.
+    let stop = Arc::new(AtomicBool::new(false));
+    let capped = Arc::new(AtomicBool::new(false));
+    let watcher = claim.map(|_| {
+        let (engine, info_hash) = (engine.clone(), info_hash.to_owned());
+        let (cancelled, stop, capped) = (cancelled.clone(), stop.clone(), capped.clone());
+        tokio::spawn(async move {
+            let base = engine.fetched_bytes(&info_hash).unwrap_or(0);
+            loop {
+                if cancelled.load(Ordering::SeqCst) {
+                    stop.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let fetched = engine.fetched_bytes(&info_hash).unwrap_or(base).saturating_sub(base);
+                if fetched > PROBE_BYTES_MAX {
+                    capped.store(true, Ordering::SeqCst);
+                    stop.store(true, Ordering::SeqCst);
+                    return;
+                }
+                tokio::time::sleep(CANCEL_POLL).await;
+            }
+        })
+    });
+    let reader_stop = if watcher.is_some() { stop.clone() } else { cancelled.clone() };
     let head = tokio::task::spawn_blocking({
         let engine = engine.clone();
         let info_hash = info_hash.to_owned();
-        let cancelled = cancelled.clone();
-        move || read_head(engine, runtime, &info_hash, file, started + PROBE_TIMEOUT, &cancelled)
+        move || read_head(engine, runtime, &info_hash, file, started + PROBE_TIMEOUT, &reader_stop)
     })
     .await;
+    if let Some(watcher) = watcher {
+        watcher.abort();
+    }
     let fetched = engine.fetched_bytes(info_hash);
+    if capped.load(Ordering::SeqCst) && !matches!(head, Ok(Ok(Head::Read(..)))) {
+        tracing::info!(
+            "probe: {info_hash}/{file_idx} fetched more than {} MB without a frame; stopped, it stays unknown",
+            PROBE_BYTES_MAX / (1024 * 1024)
+        );
+        return ProbeAnswer { fetched_bytes: fetched, ..ProbeAnswer::new(Outcome::Timeout, started) };
+    }
     let mut answer = match head {
         Ok(Ok(Head::Read(params, report))) => {
             let facts = crate::file_facts::facts_from(&report, crate::colour::file_len(engine, info_hash, file_idx));
@@ -630,5 +757,51 @@ fn read_head(
                 return Ok(Head::NoVideo);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IH: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c";
+
+    /// Review 2, P3: a probe task that panics (or is dropped) mid-read still
+    /// ends its read and lets go of its claim, so its torrent is never left
+    /// held, hidden and downloading.
+    #[test]
+    fn a_claim_and_its_read_are_let_go_when_the_probe_task_panics() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("rillio-probe-guard-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let engine = Engine::new(dir.clone()).await.unwrap();
+            let runtime = tokio::runtime::Handle::current();
+            let claim = engine.probe_claim(IH, ProbeAsk::Viewer).await.unwrap().expect("a claim on a hash nobody has");
+            assert!(engine.is_probe(IH));
+            let task = tokio::spawn({
+                let engine = engine.clone();
+                let runtime = runtime.clone();
+                async move {
+                    let held = Held::new(&engine, &runtime, claim);
+                    let _reading =
+                        ReadOpen { engine: engine.clone(), runtime: runtime.clone(), claim: Some(held.claim().clone()) };
+                    if !held.claim().info_hash().is_empty() {
+                        panic!("a probe task panics mid-read");
+                    }
+                    held.release().await;
+                }
+            });
+            assert!(task.await.expect_err("the task must panic").is_panic());
+            for _ in 0..100 {
+                if !engine.is_probe(IH) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!engine.is_probe(IH), "the panicked task's claim was never released");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

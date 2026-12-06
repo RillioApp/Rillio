@@ -166,8 +166,13 @@ describe('what the window shows', () => {
     });
 });
 
-describe('a file resolution is the larger of its width class and its height class', () => {
+describe('a file resolution is the larger of its long-edge class and its short-edge class', () => {
     it.each([
+        // Portrait classes like its landscape twin.
+        [{ width: 1080, height: 1920 }, 1080],
+        // 2.37:1 at 2560 wide: the long edge is a 1440p frame's width (a
+        // scope crop of 2560x1440 has exactly this size).
+        [{ width: 2560, height: 1080 }, 1440],
         [{ width: 3840, height: 2160 }, 2160],
         [{ width: 3840, height: 1600 }, 2160],
         [{ width: 1920, height: 800 }, 1080],
