@@ -960,7 +960,7 @@ fn spawn_event_loop(ctrl: Arc<Controller>, app: AppHandle) {
                         serde_json::json!({ "reason": reason_str, "error": err, "loadId": load_id }),
                     );
                 }
-                MpvEvent::Other | MpvEvent::Empty => {}
+                MpvEvent::FileLoaded | MpvEvent::Other | MpvEvent::Empty => {}
             }
             }
         })
