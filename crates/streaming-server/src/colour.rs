@@ -201,17 +201,23 @@ pub struct ColourStore {
     /// `Err` holds why the file could not be read; the store then refuses
     /// every operation with it (see the module doc).
     state: Mutex<Result<HashMap<String, ColourRecord>, String>>,
+    /// How many records it keeps: [`MAX_ENTRIES`]; a test opens a small one.
+    bound: usize,
 }
 
 impl ColourStore {
     /// Read the store from `cache_root`. An absent file is an empty store.
     pub fn open(cache_root: &Path) -> Self {
+        Self::open_bounded(cache_root, MAX_ENTRIES)
+    }
+
+    fn open_bounded(cache_root: &Path, bound: usize) -> Self {
         let path = cache_root.join(COLOUR_FILE);
         let state = read(&path);
         if let Err(reason) = &state {
             tracing::error!("colour store: {reason}; colour answers are off until it is dealt with (the file is left as it is)");
         }
-        Self { path, state: Mutex::new(state) }
+        Self { path, state: Mutex::new(state), bound }
     }
 
     /// The records for those keys that have one.
@@ -249,7 +255,7 @@ impl ColourStore {
         if !changed {
             return Ok(());
         }
-        while entries.len() > MAX_ENTRIES {
+        while entries.len() > self.bound {
             let oldest = entries
                 .iter()
                 .min_by(|a, b| a.1.at.cmp(&b.1.at).then_with(|| a.0.cmp(b.0)))
@@ -397,17 +403,23 @@ mod tests {
 
     #[test]
     fn the_bound_evicts_the_oldest() {
+        // The same code path as the real bound, at a size that runs in
+        // milliseconds (every record rewrites the file).
+        const BOUND: usize = 16;
         let d = dir("bound");
-        let store = ColourStore::open(&d);
-        for i in 0..(MAX_ENTRIES as i64 + 2) {
+        let store = ColourStore::open_bounded(&d, BOUND);
+        for i in 0..(BOUND as i64 + 2) {
             store.record(&[key(IH, i).unwrap()], rec(ColourKind::Sdr, Evidence::Probed, i as u64)).unwrap();
         }
-        let all: Vec<String> = (0..(MAX_ENTRIES as i64 + 2)).map(|i| key(IH, i).unwrap()).collect();
+        let all: Vec<String> = (0..(BOUND as i64 + 2)).map(|i| key(IH, i).unwrap()).collect();
         let kept = store.lookup(&all).unwrap();
-        assert_eq!(kept.len(), MAX_ENTRIES);
+        assert_eq!(kept.len(), BOUND);
         assert!(!kept.contains_key(&key(IH, 0).unwrap()));
         assert!(!kept.contains_key(&key(IH, 1).unwrap()));
-        assert!(kept.contains_key(&key(IH, MAX_ENTRIES as i64 + 1).unwrap()));
+        assert!(kept.contains_key(&key(IH, BOUND as i64 + 1).unwrap()));
+        // What was kept is what a reopen reads back.
+        assert_eq!(ColourStore::open_bounded(&d, BOUND).lookup(&all).unwrap(), kept);
+        assert_eq!(ColourStore::open(&d).lookup(&all).unwrap().len(), BOUND);
     }
 
     #[test]
