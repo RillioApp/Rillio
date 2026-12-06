@@ -1581,10 +1581,23 @@ impl Engine {
 
     /// Probe torrents a previous run left behind (it ended mid-probe): out
     /// through the ordinary removal, so they never surface as a download.
+    ///
+    /// Fail safe: a leftover with ANY sign of being the user's is never
+    /// removed. It is adopted instead (kept hidden and marked if even that
+    /// fails, and tried again at the next start). See
+    /// [`Engine::signs_of_the_user`].
     async fn remove_leftover_probes(&self) {
         let leftover: Vec<String> = self.probes.lock().map(|p| p.keys().cloned().collect()).unwrap_or_default();
         for ih in leftover {
             let _gate = self.gate.lock().await;
+            let signs = self.signs_of_the_user(&ih);
+            if !signs.is_empty() {
+                tracing::warn!("probes: {ih} is marked as a leftover probe but {}; kept as the user's, not removed", signs.join(", "));
+                if let Err(e) = self.adopt_gated(&ih).await {
+                    tracing::error!("probes: {ih} stays hidden (not removed): {e:#}");
+                }
+                continue;
+            }
             // Held by nobody (nothing runs yet), so the ordinary release step.
             match self.remove_probe_gated(&ih).await {
                 Ok(found) => tracing::info!("probes: removed {ih}, left by an interrupted colour probe (in the engine: {found})"),
@@ -1592,6 +1605,35 @@ impl Engine {
                 Err(e) => tracing::error!("probes: a leftover probe torrent could not be removed: {e:#}"),
             }
         }
+    }
+
+    /// Why a torrent marked as a probe may be the user's after all, empty
+    /// when nothing says so. A probe never gets any of these: an added date
+    /// (stamped only for the user's torrents and on adoption), a watched
+    /// mark, a pin or cache meta (set from the Cache page and the player),
+    /// or files anywhere but its own `<cache root>/probes/<infohash>/`.
+    fn signs_of_the_user(&self, info_hash: &str) -> Vec<String> {
+        let mut signs = Vec::new();
+        if self.added_at(info_hash).is_some() {
+            signs.push("it has an added date".to_owned());
+        }
+        if self.is_watched(info_hash) {
+            signs.push("it is marked watched".to_owned());
+        }
+        if self.is_pinned(info_hash) {
+            signs.push("it is pinned".to_owned());
+        }
+        if self.meta(info_hash).is_some() {
+            signs.push("it has cache meta".to_owned());
+        }
+        if let Some(folder) = self.output_folder(info_hash) {
+            let own = self.cache_root.join(PROBES_DIR).join(info_hash);
+            let inside = storage::absolutize(&folder).is_ok_and(|folder| folder.starts_with(&own));
+            if !inside {
+                signs.push(format!("its files are in {folder:?}, not in its probe folder"));
+            }
+        }
+        signs
     }
 
     /// The torrents currently set aside (see the unrestorable-entry guard),
@@ -2502,7 +2544,11 @@ impl Engine {
                     anyhow::bail!("{info_hash} is set aside; a probe does not restore it");
                 }
                 tracing::warn!("add {info_hash}: it is set aside; restoring it from its record instead of adding it anew");
-                return engine.restore_gated(&record, listed.torrent_bytes, listed.seen_peers).await;
+                let handle = engine.restore_gated(&record, listed.torrent_bytes, listed.seen_peers).await?;
+                // A probe left set aside by a crash, restored by the user's
+                // add: theirs now, like any other user add of a probe.
+                engine.adopt_gated(&info_hash).await?;
+                return Ok(handle);
             }
             let relative = relative?;
             match owner {
@@ -2576,7 +2622,13 @@ impl Engine {
             librqbit::AddTorrentResponse::AlreadyManaged(_, handle) => handle,
             librqbit::AddTorrentResponse::ListOnly(_) => anyhow::bail!("add_torrent returned list-only"),
         };
-        self.stamp_added_if_new(&Self::info_hash_hex(&handle));
+        // A probe torrent is not in the cache yet: it is stamped when (if)
+        // the user adopts it, so "has an added date" stays a sign of the
+        // user's own torrent (see remove_leftover_probes).
+        let info_hash = Self::info_hash_hex(&handle);
+        if !self.is_probe(&info_hash) {
+            self.stamp_added_if_new(&info_hash);
+        }
         Ok(handle)
     }
 
@@ -2783,12 +2835,29 @@ impl Engine {
         self.adopt_gated(info_hash).await
     }
 
-    /// [`Engine::adopt`] under the gate the caller holds. The mark leaves the
-    /// file FIRST: if that write fails the adoption fails, loudly, and the
-    /// torrent stays a probe (a mark left on disk for a torrent the user took
-    /// would remove it at the next start; on doubt, never delete). A probe
-    /// paused after its read is resumed: it downloads for the user now.
+    /// [`Engine::adopt`] under the gate the caller holds. Two steps, each
+    /// failing the adoption loudly and leaving the torrent a probe, so the
+    /// next play tries again:
+    /// 1. a probe paused after its read is RESUMED first. Resumed after the
+    ///    unmark, a failed resume would leave the user's torrent paused with
+    ///    nothing to resume it (every later play sees "not a probe" and goes
+    ///    straight to the handle): a silent stall instead of an error.
+    /// 2. the mark leaves the file, then memory: a mark left on disk for a
+    ///    torrent the user took would remove it at the next start (on doubt,
+    ///    never delete).
     async fn adopt_gated(&self, info_hash: &str) -> anyhow::Result<()> {
+        if !self.is_probe(info_hash) {
+            return Ok(());
+        }
+        let handle = self.get(info_hash);
+        if let Some(handle) = &handle {
+            if handle.is_paused() {
+                self.session
+                    .unpause(handle)
+                    .await
+                    .with_context(|| format!("{info_hash} could not be made the user's: resuming the paused probe torrent failed"))?;
+            }
+        }
         {
             let mut probes = self.probes.lock().map_err(|_| anyhow::anyhow!("probe lock poisoned"))?;
             if !probes.contains_key(info_hash) {
@@ -2799,25 +2868,32 @@ impl Engine {
             })?;
             probes.remove(info_hash);
         }
-        tracing::info!("probes: {info_hash} is the user's now (played or added during its probe); the probe will not remove it");
-        if let Some(handle) = self.get(info_hash) {
-            if handle.is_paused() {
-                self.session.unpause(&handle).await.with_context(|| format!("{info_hash}: resuming the adopted probe torrent"))?;
-            }
+        // In the cache from now on (a probe is not stamped, see register).
+        if handle.is_some() {
+            self.stamp_added_if_new(info_hash);
         }
+        tracing::info!("probes: {info_hash} is the user's now (played or added during its probe); the probe will not remove it");
         Ok(())
     }
 
     /// The mark of a probe torrent that is gone (removed, or never
-    /// registered). A failed write only leaves a stale mark for an absent
-    /// torrent, which the next start clears: logged, not fatal.
-    fn forget_probe_gated(&self, info_hash: &str) {
-        let Ok(mut probes) = self.probes.lock() else { return };
-        if probes.remove(info_hash).is_some() {
-            if let Err(e) = write_probes(&self.cache_root, probes.keys()) {
-                tracing::error!("probes: {info_hash} is gone, but {e:#}; the next start clears its mark");
-            }
+    /// registered). Memory and probes.json must say the same thing: the mark
+    /// leaves memory only once the file no longer lists it. A failed write
+    /// KEEPS the mark in memory and fails loudly. Dropping it from memory
+    /// alone would let a user add of the same hash skip its adoption (memory:
+    /// "no probe") while the file still says "probe", and the next start's
+    /// leftover removal would delete the user's torrent. Kept, the next user
+    /// add adopts it (writing the list again, or failing loudly itself).
+    fn forget_probe_gated(&self, info_hash: &str) -> anyhow::Result<()> {
+        let mut probes = self.probes.lock().map_err(|_| anyhow::anyhow!("probe lock poisoned"))?;
+        if !probes.contains_key(info_hash) {
+            return Ok(());
         }
+        write_probes(&self.cache_root, probes.keys().filter(|k| *k != info_hash)).with_context(|| {
+            format!("{info_hash} is gone, but the probe list could not be saved; it stays marked as a probe")
+        })?;
+        probes.remove(info_hash);
+        Ok(())
     }
 
     /// The first step of a colour probe: hold `info_hash` for `asked`.
@@ -3032,7 +3108,7 @@ impl Engine {
     async fn remove_probe_gated(&self, info_hash: &str) -> anyhow::Result<bool> {
         let removed = self.remove_gated(info_hash).await?;
         // Gone, or never registered: either way not a probe any more.
-        self.forget_probe_gated(info_hash);
+        self.forget_probe_gated(info_hash)?;
         Ok(removed)
     }
 
@@ -3211,12 +3287,14 @@ impl Engine {
         self.set_watched(info_hash, false);
         self.set_meta(info_hash, None);
         self.clear_added(info_hash);
-        // Gone, so not a probe any more either. The colour store is NOT
-        // cleared: what the file is outlives its bytes (crate::colour).
-        self.forget_probe_gated(info_hash);
         // A probe torrent (or one the user adopted from a probe) lived in a
         // folder of its own; its empty folders go with it.
         self.tidy_probe_folder(info_hash);
+        // Gone, so not a probe any more either (a failed save keeps the mark
+        // and fails the removal loudly, see forget_probe_gated). The colour
+        // store is NOT cleared: what the file is outlives its bytes
+        // (crate::colour).
+        self.forget_probe_gated(info_hash)?;
         Ok(true)
     }
 
@@ -4069,6 +4147,55 @@ mod tests {
         restarted.remove_leftover_probes().await;
         assert!(restarted.get(&ih).is_none());
         assert!(!restarted.is_probe(&ih));
+        assert!(persisted_probes(&restarted).is_empty());
+    }
+
+    /// Review 2, P2: a release whose probe-list save fails must not drop the
+    /// mark from memory alone. Memory would say "no probe" while the file
+    /// still says "probe": the user's add of the same torrent right after
+    /// (close the info window, Play) would skip its adoption, and the next
+    /// start would remove the user's torrent as a leftover probe.
+    #[tokio::test]
+    async fn a_release_whose_probe_list_cannot_be_saved_never_costs_the_user_their_torrent() {
+        let engine = offline_engine("probe-release-write", std::time::Duration::from_secs(2)).await;
+        set_probing(&engine, true);
+        let bytes = probe_torrent("release-unsaved.bin");
+        let (ih, claim) = add_as_probe(&engine, bytes.clone()).await;
+        // The temporary file's name taken by a folder: the save cannot happen.
+        let blocker = engine.cache_root().join("probes.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+        let released = engine.probe_release(&claim).await;
+        assert!(engine.get(&ih).is_none(), "the release must still take the probe torrent out");
+        std::fs::remove_dir_all(&blocker).unwrap();
+        // The user plays the same torrent right after.
+        engine.add_blob(bytes, Pick::Files(vec![0])).await.unwrap();
+        assert!(engine.get(&ih).is_some());
+        // The next start must keep it.
+        let restarted = Engine::from_session(engine.session.clone(), engine.cache_root().to_owned());
+        restarted.remove_leftover_probes().await;
+        assert!(restarted.get(&ih).is_some(), "the next start removed the user's torrent as a leftover probe");
+        assert!(!restarted.is_probe(&ih));
+        assert!(persisted_probes(&restarted).is_empty());
+        // And the failed save was not silent.
+        let err = released.expect_err("a release whose probe list could not be saved reported success");
+        assert!(format!("{err:#}").contains("could not be saved"), "{err:#}");
+    }
+
+    /// Review 2, P2: the next start never removes a leftover probe that
+    /// shows any sign of being the user's; it adopts it instead.
+    #[tokio::test]
+    async fn a_leftover_probe_with_a_sign_of_the_user_is_kept_at_the_next_start() {
+        let engine = offline_engine("probe-leftover-signs", std::time::Duration::from_secs(2)).await;
+        set_probing(&engine, true);
+        let (pinned, _a) = add_as_probe(&engine, probe_torrent("leftover-pinned.bin")).await;
+        let (plain, _b) = add_as_probe(&engine, probe_torrent("leftover-plain.bin")).await;
+        assert!(engine.added_at(&plain).is_none(), "a probe must not get an added date");
+        engine.set_pinned(&pinned, true);
+        let restarted = Engine::from_session(engine.session.clone(), engine.cache_root().to_owned());
+        restarted.remove_leftover_probes().await;
+        assert!(restarted.get(&pinned).is_some(), "a pinned leftover probe was removed");
+        assert!(!restarted.is_probe(&pinned), "a leftover with a sign of the user is the user's");
+        assert!(restarted.get(&plain).is_none(), "a plain leftover probe still goes");
         assert!(persisted_probes(&restarted).is_empty());
     }
 
