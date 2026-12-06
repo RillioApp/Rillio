@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { CONSTANTS, onFileDrop, onShortcut, useToast } from 'rillio/common';
 import { getTauri } from 'rillio/common/Platform/shell/isShell';
 import { langMatches, pickSubtitlesTrack } from './smartTracks';
+import type { AiModelsRequest } from './AiModelsDialog/AiModelsDialog';
 
 // The per-series subtitle choice: its shape, the matcher and the default
 // order (jest-covered in tests/subtitleChoice.spec.js).
@@ -20,11 +21,15 @@ type AutoSyncOutcome =
 
 const formatDelaySeconds = (ms: number) => `${ms >= 0 ? '+' : ''}${(ms / 1000).toFixed(2)}`;
 
-// What the shell's whisper worker sends on `subtitles-generate` (src-tauri transcribe.rs).
+// What the shell's AI subtitles worker sends on `subtitles-generate` (src-tauri transcribe.rs).
 type GeneratedSegment = { startMs: number, endMs: number, text: string };
 type GenerateEvent =
     | { kind: 'status', url: string, state: 'downloading' | 'loading' | 'running' | 'done' | 'idle' | 'error', detail: string | null, progress: number | null }
     | { kind: 'segments', url: string, language: string | null, segments: GeneratedSegment[] };
+
+// The start's refusal while the speech model is not installed (jest-covered
+// in tests/modelMissing.spec.js).
+const { modelMissingBytes, noGpuMessage } = require('./modelMissing');
 
 const GENERATED_TRACK_ID = 'GENERATED';
 
@@ -116,7 +121,7 @@ const useSubtitles = ({
     const loadedCues = useRef<{ trackId: string, cues: [number, number][] } | null>(null);
     const [cuesTrackId, setCuesTrackId] = useState<string | null>(null);
     const [autoSyncRunning, setAutoSyncRunning] = useState(false);
-    // Generated (whisper) subtitles: the shell transcribes ahead of the
+    // AI subtitles: the shell transcribes (on the GPU) ahead of the
     // playhead and streams lines; they accumulate here (keyed by start time,
     // so a re-sent batch never duplicates) and go to the renderer as one VTT.
     const [generate, setGenerate] = useState<SubtitlesGenerateState>(() => ({
@@ -356,6 +361,10 @@ const useSubtitles = ({
         );
     }, [t]);
 
+    // The model download's dialog: open while the viewer is asked (and,
+    // after the yes, while it downloads, until they hide it).
+    const [modelRequest, setModelRequest] = useState<AiModelsRequest | null>(null);
+
     const stopGenerate = useCallback(() => {
         const tauri = getTauri();
         if (tauri?.core?.invoke && generateRef.current.state !== 'idle') {
@@ -366,7 +375,10 @@ const useSubtitles = ({
         setGenerate((current) => ({ ...current, state: 'idle', progress: null, detail: null }));
     }, []);
 
-    const startGenerate = useCallback(() => {
+    // `manual`: the viewer picked the AI row (an auto-start never asks about
+    // the download, it just does not start). `download`: the viewer said yes
+    // to the model download.
+    const startGenerate = useCallback(({ manual, download = false }: { manual: boolean, download?: boolean }) => {
         const tauri = getTauri();
         const url = videoRef.current.state.stream?.url;
         if (!tauri?.core?.invoke || typeof url !== 'string') return;
@@ -383,12 +395,40 @@ const useSubtitles = ({
             videoRef.current.setExtraSubtitlesTrack(GENERATED_TRACK_ID);
         }
         setGenerate((current) => ({ ...current, state: 'loading', progress: null, detail: null }));
-        tauri.core.invoke('subtitles_generate_start', { url }).catch((error: unknown) => {
+        tauri.core.invoke('subtitles_generate_start', { url, download }).catch((error: unknown) => {
+            const message = String(error);
+            const missing = modelMissingBytes(message);
+            if (missing !== null) {
+                // Not installed: ask (the yes starts again with the download
+                // allowed); an auto-start stays quiet.
+                selectGeneratedWhenReady.current = false;
+                setGenerate((current) => ({ ...current, state: 'idle', progress: null, detail: null }));
+                if (manual) setModelRequest({ bytes: missing, installing: false, progress: null, error: null });
+                return;
+            }
+            const noGpu = noGpuMessage(message);
+            if (noGpu !== null && !manual) {
+                // No graphics card that can run it: an automatic start stays
+                // quiet (every stream without subtitles would toast it), a
+                // pick of AI says why.
+                selectGeneratedWhenReady.current = false;
+                setGenerate((current) => ({ ...current, state: 'idle', progress: null, detail: null }));
+                return;
+            }
+            const shown = noGpu ?? message;
             console.error('subtitles_generate_start failed', error);
-            setGenerate((current) => ({ ...current, state: 'error', progress: null, detail: String(error) }));
-            toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: String(error), timeout: 5000 });
+            setGenerate((current) => ({ ...current, state: 'error', progress: null, detail: shown }));
+            setModelRequest((current) => current === null ? null : { ...current, installing: false, error: shown });
+            toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: shown, timeout: 5000 });
         });
     }, [t, toast]);
+
+    const downloadModel = useCallback(() => {
+        setModelRequest((current) => current === null ? null : { ...current, installing: true, progress: 0, error: null });
+        startGenerate({ manual: true, download: true });
+    }, [startGenerate]);
+
+    const closeModelRequest = useCallback(() => setModelRequest(null), []);
 
     // AI subtitles are never the default while any other track exists. When
     // NOTHING is offered (no embedded track, no addon track, a few seconds into
@@ -423,7 +463,7 @@ const useSubtitles = ({
         if (!mayAutoGenerate({ hasTracks, globalLang: settings.subtitlesLanguage, choice: storedChoice.choice })) return;
         if (video.state.time - loadTime.current < 3000) return;
         autoStarted.current = true;
-        startGenerate();
+        startGenerate({ manual: false });
     }, [generate.supported, generate.state, hasTracks, settings.subtitlesLanguage, storedChoice.choice, startGenerate, video.state.stream, video.state.time]);
 
     // The "Generate with AI" row behaves like a language: pick it to start
@@ -432,7 +472,7 @@ const useSubtitles = ({
     const selectGenerate = useCallback(() => {
         const { state } = generateRef.current;
         if (state === 'idle' || state === 'error' || state === 'done') {
-            startGenerate();
+            startGenerate({ manual: true });
         } else if (generatedSegments.current.size > 0 &&
             videoRef.current.state.selectedExtraSubtitlesTrackId !== GENERATED_TRACK_ID) {
             selectGeneratedWhenReady.current = true;
@@ -457,6 +497,14 @@ const useSubtitles = ({
             if (typeof url !== 'string' || payload.url !== url) return;
             if (payload.kind === 'status') {
                 setGenerate((current) => ({ ...current, state: payload.state, progress: payload.progress, detail: payload.detail }));
+                // The download's dialog follows the run: its progress while
+                // downloading, closed once the model is in, the error kept.
+                setModelRequest((current) => {
+                    if (current === null || !current.installing) return current;
+                    if (payload.state === 'downloading') return { ...current, progress: payload.progress };
+                    if (payload.state === 'error') return { ...current, installing: false, error: payload.detail ?? '' };
+                    return null;
+                });
                 if (payload.state === 'error') {
                     toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: payload.detail ?? '', timeout: 6000 });
                 }
@@ -486,11 +534,14 @@ const useSubtitles = ({
     }, [pushGenerated, t, toast]);
 
     // A new stream: forget the old transcript and stop the worker. Also the
-    // unmount path (leaving the player must not leave whisper running).
+    // unmount path (leaving the player must not leave the recognizer running).
     useEffect(() => {
         generatedSegments.current = new Map();
         generatedLang.current = null;
         selectGeneratedWhenReady.current = false;
+        // The dialog belongs to the stream it was opened on: the stop below
+        // ends its download, which sends no further status to close it.
+        setModelRequest(null);
         return () => stopGenerate();
     }, [video.state.stream, stopGenerate]);
 
@@ -780,6 +831,7 @@ const useSubtitles = ({
         extraSubtitleTracks: video.state.extraSubtitlesTracks,
         selectedExtraSubtitleTrackId: video.state.selectedExtraSubtitlesTrackId,
         subtitlesMenuProps: menuProps,
+        subtitlesModelDialog: { request: modelRequest, onDownload: downloadModel, onCancel: closeModelRequest },
     };
 };
 

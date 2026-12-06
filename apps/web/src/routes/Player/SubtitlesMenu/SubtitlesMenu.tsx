@@ -53,7 +53,7 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
         return normalizeTracksLang(Array.isArray(props.extraSubtitlesTracks) ? props.extraSubtitlesTracks : []);
     }, [props.extraSubtitlesTracks]);
 
-    // The generated (whisper) track is its own entry in the Languages column
+    // The generated (AI) track is its own entry in the Languages column
     // (the "Generate with AI" row), never grouped under the language it
     // detected: otherwise both that language and the row light up at once.
     const allSubtitles = useMemo(() => {
@@ -225,7 +225,7 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
                         </Button>
                     ))}
                     {
-                        // Generated (whisper) subtitles: shell-only. A language
+                        // AI subtitles (the shell's GPU recognizer): shell-only. A language
                         // row of its own: picking it starts the worker (or selects
                         // the track it already made) and it shows the phase;
                         // picking any other language stops the worker.
@@ -248,8 +248,9 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
                                 <div className={'flex-1 truncate text-left text-[1.1rem] text-fg'}>
                                     {
                                         // Just "AI": the spinner says it is working, and the
-                                        // one slow phase (the one-time model download) shows
-                                        // its percentage. Any language: whisper detects it.
+                                        // one slow phase (the one-time model download, after
+                                        // the viewer's yes) shows its percentage. Any language:
+                                        // the recognizer names it.
                                         props.subtitlesGenerate.state === 'downloading' ?
                                             `${t('SUBTITLES_AI')} ${Math.round((props.subtitlesGenerate.progress ?? 0) * 100)}%`
                                             :

@@ -1,0 +1,28 @@
+[package]
+name = "qwen3-tts"
+version = "0.1.0"
+description = "Inference core for Qwen3-TTS-12Hz (CustomVoice): talker, code predictor and the 12 Hz codec decoder on candle."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# NVIDIA GPUs (candle's CUDA backend; needs the CUDA toolkit's nvcc at build time).
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The Qwen2 BPE text tokenizer (tokenizer.json), no default features: no network, no progress bars.
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+
+[dev-dependencies]
+hound = "3.5"
+
+# The bench example's peak-memory reading (already in the lock through the desktop app).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

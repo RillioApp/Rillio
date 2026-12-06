@@ -70,6 +70,14 @@ jobs:
         with:
           version: v0.13.1
 
+      # The shell's Cargo.lock carries hand pins the GPU recognizer needs
+      # (turso* 0.8.3, cubecl-hip-sys, combine 4.6.9, windows 0.62.2 under
+      # gpu-allocator): a lock that no longer matches Cargo.toml fails here,
+      # loudly, instead of re-resolving and breaking deep in the build.
+      - name: Check the desktop lock file
+        working-directory: apps/desktop/src-tauri
+        run: cargo metadata --locked --format-version 1 > $null
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -111,8 +119,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # whisper-rs-sys runs bindgen at build time (its bundled bindings are
-          # Linux-only); the runner's preinstalled LLVM provides libclang.
+          # turso_sdk_kit (under cubecl, the AI subtitles recognizer's GPU
+          # layer) runs bindgen at build time; the runner's preinstalled LLVM
+          # provides libclang.
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
         with:
           projectPath: apps/desktop/src-tauri

@@ -1,0 +1,23 @@
+[package]
+name = "qwen3-asr"
+version = "0.1.0"
+description = "Inference core for Qwen3-ASR-0.6B (speech to text): Whisper log-mel front end, the audio encoder, the Qwen3 text decoder (shared with qwen3-tts), the prompt and decode loop, a VAD and streaming transcription, on candle."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+# The Qwen3 decoder layer stack (pre-norm RMSNorm, GQA + q/k norm, RoPE, SwiGLU, KV cache) is the TTS
+# talker's: one implementation, `qwen3_tts::nn::Transformer`.
+qwen3-tts = { path = "../qwen3-tts" }
+serde_json = "1"
+# The Qwen2 BPE tokenizer (tokenizer.json exported from the model repo), no network.
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+
+[dev-dependencies]
+hound = "3.5"
+safetensors = "0.7"

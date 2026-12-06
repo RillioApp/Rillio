@@ -1,0 +1,19 @@
+# The workspace the copied NeuraWeave crates inherit their package keys from
+# (`edition.workspace = true` and the like in qwen3-asr and qwen3-tts). In
+# NeuraWeave these keys sit in its root Cargo.toml; this file stands in for it
+# so the crates stay byte-for-byte as copied (README.md beside each crate).
+# The values are NeuraWeave's root's.
+#
+# Rillio builds these crates only as path dependencies of the desktop shell
+# (apps/desktop/src-tauri), whose own workspace carries the `[patch]` for the
+# vendored cubecl-wgpu. qwen3-asr-gpu and qwen3-tts-gpu are workspaces of their
+# own (their `[workspace]` tables), as in NeuraWeave.
+[workspace]
+resolver = "3"
+members = ["qwen3-asr", "qwen3-tts"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+license = "UNLICENSED"
+publish = false

@@ -13,6 +13,9 @@ members = [
 # share a lockfile, the wasm build stays clean. Build it from its own dir.
 exclude = [
     "crates/streaming-server",
+    # NeuraWeave's speech recognizer (AI subtitles), native-only, built as a
+    # path dependency of the desktop shell; its own stand-in workspace.
+    "crates/neuraweave",
 ]
 
 [profile.release]

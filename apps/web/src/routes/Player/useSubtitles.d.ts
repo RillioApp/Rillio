@@ -95,7 +95,7 @@ type SubtitlesMenuProps = {
     // no decoder (hidden); embedded tracks expose no cues (disabled).
     subtitlesAutoSync: 'unsupported' | 'unavailable' | 'ready' | 'running',
     onSubtitlesAutoSync: () => void,
-    // Generated (whisper) subtitles: shell-only; the row shows the phase.
+    // AI subtitles (the shell's GPU recognizer): shell-only; the row shows the phase.
     subtitlesGenerate: SubtitlesGenerateState,
     onSubtitlesGenerateSelect: () => void,
     onSubtitlesTrackSelected: (track: SubtitleTrack | null) => void,
@@ -113,4 +113,10 @@ type UseSubtitlesResult = {
     extraSubtitleTracks: SubtitleTrack[],
     selectedExtraSubtitleTrackId: string | null,
     subtitlesMenuProps: SubtitlesMenuProps,
+    // AI subtitles' model download: asked before anything is fetched.
+    subtitlesModelDialog: {
+        request: import('./AiModelsDialog/AiModelsDialog').AiModelsRequest | null,
+        onDownload: () => void,
+        onCancel: () => void,
+    },
 };
