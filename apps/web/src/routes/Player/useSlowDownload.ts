@@ -21,34 +21,20 @@ const SLOW_SUSTAINED_MS = 25000;
 // above the slow-torrent threshold, below a typical broadband line.
 const HEALTHY_CONNECTION_BYTES_PER_SEC = 1.5 * 1024 * 1024;
 
-// The web's ultra-fast torrent profile (mirrors TORRENT_PROFILES['ultra fast']
-// in Settings/Streaming/useStreamingOptions). The slow-screen "Fast mode" action
-// reuses the EXISTING profile mechanism rather than inventing a parallel flag.
-const ULTRA_FAST_PROFILE = {
-    btDownloadSpeedHardLimit: 78643200,
-    btDownloadSpeedSoftLimit: 8388608,
-    btHandshakeTimeout: 25000,
-    btMaxConnections: 400,
-    btMinPeersForStable: 10,
-    btRequestTimeout: 6000,
-};
+// There is no "Fast mode" action here. The torrent profile it switched to
+// changes only the download speed cap (the engine has no other knob: see
+// BtProfile in crates/streaming-server/src/engine.rs), and this panel shows
+// only below SLOW_SPEED_BYTES_PER_SEC, far under every profile's cap, so the
+// cap is never what makes the stream slow here.
 
 type UseSlowDownloadArgs = {
-    core: { transport: CoreTransport } | null;
     infoHash: string | null;
     hasStatistics: boolean;
     peers?: number;
     speedBytesPerSec?: number;
-    streamingSettings: StreamingServerSettings | null;
 };
 
-const isUltraFast = (settings: StreamingServerSettings | null) => {
-    return !!settings &&
-        settings.btMaxConnections === ULTRA_FAST_PROFILE.btMaxConnections &&
-        settings.btDownloadSpeedHardLimit === ULTRA_FAST_PROFILE.btDownloadSpeedHardLimit;
-};
-
-const useSlowDownload = ({ core, infoHash, hasStatistics, peers, speedBytesPerSec, streamingSettings }: UseSlowDownloadArgs) => {
+const useSlowDownload = ({ infoHash, hasStatistics, peers, speedBytesPerSec }: UseSlowDownloadArgs) => {
     const [escalated, setEscalated] = React.useState(false);
     // null = not yet probed / probing; true = connection slow; false = connection healthy.
     const [connectionSlow, setConnectionSlow] = React.useState<boolean | null>(null);
@@ -122,25 +108,7 @@ const useSlowDownload = ({ core, infoHash, hasStatistics, peers, speedBytesPerSe
         };
     }, [escalated]);
 
-    const fastModeAvailable = !!streamingSettings && !isUltraFast(streamingSettings);
-
-    const switchToFastMode = React.useCallback(() => {
-        if (!core || !streamingSettings) {
-            return;
-        }
-        core.transport.dispatch({
-            action: 'StreamingServer',
-            args: {
-                action: 'UpdateSettings',
-                args: {
-                    ...streamingSettings,
-                    ...ULTRA_FAST_PROFILE,
-                },
-            },
-        });
-    }, [core, streamingSettings]);
-
-    return { escalated, connectionSlow, fastModeAvailable, switchToFastMode };
+    return { escalated, connectionSlow };
 };
 
 export default useSlowDownload;

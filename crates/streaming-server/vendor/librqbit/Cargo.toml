@@ -39,6 +39,8 @@ default-tls = [
     "librqbit-core/sha1-crypto-hash",
 ]
 disable-upload = []
+# Rillio: measurement hooks (src/rillio_probe.rs). Off in the app.
+rillio-probe = []
 http-api = [
     "axum",
     "tower-http",
@@ -315,6 +317,11 @@ features = ["v4"]
 
 [dependencies.walkdir]
 version = "2.5.0"
+
+# RILLIO (vendor/README-RILLIO.md, Change 5): FSCTL_SET_SPARSE.
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"]
 
 [dev-dependencies.tempfile]
 version = "3"

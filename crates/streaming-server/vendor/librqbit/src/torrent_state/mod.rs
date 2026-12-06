@@ -302,10 +302,13 @@ impl ManagedTorrent {
 
     /// peer_rx: the peer stream. If start_paused=false, must be set.
     /// start_paused: if set, the torrent will initialize (check file integrity), but will not start
+    /// port_rx: RILLIO (Change 7), what the session announces and the port
+    /// `peer_rx` was built with; a change of this torrent's port re-announces.
     pub(crate) fn start(
         self: &Arc<Self>,
         peer_rx: Option<PeerStream>,
         start_paused: bool,
+        port_rx: PortWatch,
     ) -> anyhow::Result<()> {
         fn _start<'a>(
             t: &'a Arc<ManagedTorrent>,
@@ -314,6 +317,7 @@ impl ManagedTorrent {
             session: Arc<Session>,
             g: Option<parking_lot::RwLockWriteGuard<'a, ManagedTorrentLocked>>,
             token: CancellationToken,
+            port_rx: PortWatch,
         ) -> anyhow::Result<()> {
             let mut g = g.unwrap_or_else(|| t.locked.write());
 
@@ -349,7 +353,7 @@ impl ManagedTorrent {
 
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
-                                    _start(&t, peer_rx, start_paused, session, Some(g), token)
+                                    _start(&t, peer_rx, start_paused, session, Some(g), token, port_rx)
                                 }
                                 Err(err) => {
                                     let result = anyhow::anyhow!("{:?}", err);
@@ -374,7 +378,14 @@ impl ManagedTorrent {
 
                     spawn_fatal_errors_receiver(t, rx, token);
                     if let Some(peer_rx) = peer_rx {
-                        spawn_peer_adder(&live, peer_rx);
+                        // RILLIO (Change 7): re-announce when the session's
+                        // listening port changes.
+                        let reannounce = Reannounce {
+                            port_rx,
+                            session: Arc::downgrade(&session),
+                            torrent: Arc::downgrade(t),
+                        };
+                        spawn_peer_adder(&live, peer_rx, reannounce);
                     }
                     Ok(())
                 }
@@ -393,7 +404,7 @@ impl ManagedTorrent {
                     t.state_change_notify.notify_waiters();
 
                     // Recurse.
-                    _start(t, peer_rx, start_paused, session, Some(g), token)
+                    _start(t, peer_rx, start_paused, session, Some(g), token, port_rx)
                 }
                 ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
             }
@@ -415,6 +426,7 @@ impl ManagedTorrent {
             session,
             Some(g),
             cancellation_token,
+            port_rx,
         )
     }
 
@@ -614,7 +626,23 @@ fn spawn_fatal_errors_receiver(
     );
 }
 
-fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
+/// RILLIO (vendor/README-RILLIO.md, Change 7): a subscription to what the
+/// session announces, and the port the torrent's current peer stream was
+/// built with (read from that same subscription, so no change is missed).
+pub(crate) struct PortWatch {
+    pub(crate) rx: tokio::sync::watch::Receiver<crate::rillio_incoming::Announced>,
+    pub(crate) announced: Option<u16>,
+}
+
+/// RILLIO (vendor/README-RILLIO.md, Change 7): what a peer adder needs to
+/// replace its peer stream when this torrent's announced port changes.
+struct Reannounce {
+    port_rx: PortWatch,
+    session: std::sync::Weak<Session>,
+    torrent: std::sync::Weak<ManagedTorrent>,
+}
+
+fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream, mut reannounce: Reannounce) {
     live.spawn(
         error_span!(parent: live.torrent().span.clone(), "external_peer_adder"),
         {
@@ -625,9 +653,39 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
                     drop(live);
                     weak
                 };
-
                 loop {
-                    match timeout(Duration::from_secs(5), peer_rx.next()).await {
+                    let next = tokio::select! {
+                        changed = reannounce.port_rx.rx.changed() => {
+                            if changed.is_err() {
+                                // The session is gone.
+                                return Ok(());
+                            }
+                            let (Some(session), Some(torrent)) =
+                                (reannounce.session.upgrade(), reannounce.torrent.upgrade())
+                            else {
+                                return Ok(());
+                            };
+                            let port = reannounce.port_rx.rx.borrow_and_update().port_for(&torrent.info_hash());
+                            if port == reannounce.port_rx.announced {
+                                // Another torrent's change, or none at all:
+                                // this one's announces stay as they are.
+                                continue;
+                            }
+                            match session.make_peer_rx_managed_torrent(&torrent, port) {
+                                Some(rx) => {
+                                    debug!(?port, "announced port changed, re-announcing");
+                                    // Dropping the old stream stops its
+                                    // tracker and DHT announces.
+                                    peer_rx = rx;
+                                    reannounce.port_rx.announced = port;
+                                }
+                                None => debug!(?port, "announced port changed, no peer source to re-announce on"),
+                            }
+                            continue;
+                        }
+                        next = timeout(Duration::from_secs(5), peer_rx.next()) => next,
+                    };
+                    match next {
                         Ok(Some(peer)) => {
                             trace!(?peer, "received peer from peer_rx");
                             let live = match live.upgrade() {

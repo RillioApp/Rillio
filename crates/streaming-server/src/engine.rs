@@ -1,11 +1,19 @@
 //! Torrent engine - a thin wrapper over one librqbit [`Session`] shared across
-//! the whole server. Quiet by default: DHT + injected trackers for peer
-//! discovery and batched disk writes, but NO inbound listen port and NO UPnP -
-//! we connect outbound to peers without advertising a reachable port, so we are
-//! not a discoverable seeder. `RILLIO_TORRENT_LISTEN=1` opts into the louder,
-//! marginally-faster-on-rare-titles inbound behavior. A bring-your-own SOCKS5
-//! proxy (RILLIO_SOCKS_PROXY) hides the client IP from peers and keeps the
-//! inbound port off (no real-IP leak past the proxy). See [`Engine::new`].
+//! the whole server: DHT + injected trackers for peer discovery and batched
+//! disk writes.
+//!
+//! Incoming connections (owner decision 2026-12-04): accepted by default,
+//! but only while someone wants a torrent's bytes (a player reading it, an
+//! add in progress, an explicit "download to cache"; [`Engine::wanted_now`])
+//! and only for those torrents. A listener (and a UPnP request to the router)
+//! exists from the moment a stream starts until shortly after nothing is
+//! wanted, so an idle Rillio has no open port. While it is open, the address
+//! and port are listed in tracker, DHT and peer-exchange answers for the
+//! wanted torrents, so more peers can find and reach this machine; the rest
+//! of the cache is neither announced nor served to incoming peers. A user
+//! who turns it off stays off; a bring-your-own SOCKS5 proxy
+//! (RILLIO_SOCKS_PROXY) keeps it off. See [`incoming_wanted`] and
+//! [`Engine::apply_incoming`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,6 +25,8 @@ use librqbit::{
     torrent_from_bytes, AddTorrent, ByteBuf, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig,
 };
+
+use librqbit_core::hash_id::Id20;
 
 use crate::{storage, types};
 
@@ -37,16 +47,21 @@ pub type Handle = Arc<ManagedTorrent>;
 /// otherwise wait on forever.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// Default public trackers injected into every torrent, mirroring the blob
-/// (server.js:71921 / getDefaults). Without these, DHT is the only peer source
-/// and less-popular content gets zero peers; the addon's own trackers are added
-/// on top. librqbit supports UDP trackers.
+/// Default public trackers announced to for every torrent, after the
+/// torrent's own (an addon stream's or magnet's trackers). Without them DHT is
+/// the only peer source for an infohash-only stream and less-popular content
+/// gets zero peers. The list began as the blob's (server.js:71921 /
+/// getDefaults). Pruned 2026-12-04 of the six whose names no longer resolve
+/// (checked against 1.1.1.1 and 8.8.8.8): open.demonoid.ch and
+/// run.publictracker.xyz (no such name), tracker.0x7c0.com, opentracker.io and
+/// bt.rer.lol (no address record), open.dstud.io (0.0.0.0). A name that
+/// resolves is no promise the tracker answers; re-check with
+/// `swarm_probe trackers` before adding one.
 ///
 /// These MUST reach a magnet through its `&tr=` params, not through
-/// `AddTorrentOptions::trackers` - see [`magnet_with_default_trackers`].
+/// `AddTorrentOptions::trackers` - see [`magnet_with_trackers`].
 const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.demonoid.ch:6969/announce",
     "udp://open.demonii.com:1337/announce",
     "udp://open.tracker.cl:1337/announce",
     "udp://open.stealth.si:80/announce",
@@ -55,52 +70,297 @@ const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.qu.ax:6969/announce",
     "udp://tracker.dler.org:6969/announce",
     "udp://tracker.bittor.pw:1337/announce",
-    "udp://tracker.0x7c0.com:6969/announce",
     "udp://tracker-udp.gbitt.info:80/announce",
-    "udp://run.publictracker.xyz:6969/announce",
-    "udp://opentracker.io:6969/announce",
-    "udp://open.dstud.io:6969/announce",
     "udp://leet-tracker.moe:1337/announce",
     "udp://explodie.org:6969/announce",
-    "udp://bt.rer.lol:6969/announce",
 ];
 
 /// Filename of the persisted torrent preferences, under the cache root. Written
-/// by `POST /torrent-settings` (the desktop "faster downloads" toggle), read
-/// once at [`Engine::new`].
+/// by `POST /torrent-settings` (the settings page toggles).
 const TORRENT_PREFS_FILE: &str = "torrent-settings.json";
 
-/// Read the persisted torrent preferences from the cache root. Absent /
-/// unreadable / malformed ⇒ defaults (listen off, streaming mode on, colour
-/// probing at its named default).
+/// The version this build writes. Files without a `version` key were written
+/// by 0.1.x up to this change; see [`parse_torrent_settings`].
+const TORRENT_PREFS_VERSION: u64 = 2;
+
+/// Read the persisted torrent preferences from the cache root. The engine
+/// does this ONCE, at start, and holds the result (see
+/// [`Engine::update_torrent_settings`], the one write path).
+///
+/// - No file: nothing was ever chosen, the defaults apply.
+/// - A file that exists but cannot be read, is empty or is not JSON (a crash
+///   mid-write by an older build, which wrote in place, or another program
+///   holding it): incoming connections are OFF, logged loudly, and streaming
+///   mode keeps its default. The file may hold a refusal this build cannot
+///   see, and only a refusal is safe to assume.
 pub fn read_torrent_settings(cache_dir: &Path) -> types::TorrentSettings {
-    std::fs::read(cache_dir.join(TORRENT_PREFS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<types::TorrentSettings>(&bytes).ok())
-        .unwrap_or(types::TorrentSettings {
-            listen_enabled: false,
-            streaming_mode: types::default_streaming_mode(),
-            probe_colour: types::PROBE_COLOUR_DEFAULT,
+    let path = cache_dir.join(TORRENT_PREFS_FILE);
+    let unreadable = |why: String| {
+        tracing::error!(
+            path = %path.display(),
+            "torrent settings unreadable ({why}); incoming connections stay OFF until the setting is chosen again"
+        );
+        types::TorrentSettings { listen_choice: Some(false), ..types::TorrentSettings::default() }
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) if value.is_object() => parse_torrent_settings(&value),
+            Ok(other) => unreadable(format!("not a JSON object: {other}")),
+            Err(e) => unreadable(format!("not JSON: {e:#}")),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => types::TorrentSettings::default(),
+        Err(e) => unreadable(format!("{e:#}")),
+    }
+}
+
+/// The file format, and how "never chose" is told apart from "chose off".
+///
+/// Version 2 (this build): `{"version":2, "listenChoice":bool (present only
+/// once the user chose), "listenEnabled":bool, "streamingMode":bool,
+/// "probeColour":bool}`. A file without `probeColour` (any older one) reads
+/// it as [`types::PROBE_COLOUR_DEFAULT`].
+/// `listenEnabled` is the effective value, written for an older app version
+/// reading the same cache root after a downgrade; this build ignores it in a
+/// v2 file.
+///
+/// No `version` key (every build before this one): `listenEnabled`, when
+/// present, IS the user's choice, whichever value it holds. Only a missing
+/// key means "never chose". Fail closed: since 0.1.24 either toggle wrote
+/// both keys, so a `false` there may be the old default carried along by a
+/// streaming-mode click rather than a refusal, and the file cannot tell which;
+/// it is kept as a refusal (review 2026-12-04, finding F1).
+pub fn parse_torrent_settings(value: &serde_json::Value) -> types::TorrentSettings {
+    let streaming_mode = value
+        .get("streamingMode")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(types::default_streaming_mode);
+    let key = if value.get("version").is_some() { "listenChoice" } else { "listenEnabled" };
+    let listen_choice = value.get(key).and_then(serde_json::Value::as_bool);
+    let probe_colour = value
+        .get("probeColour")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(types::PROBE_COLOUR_DEFAULT);
+    types::TorrentSettings { listen_choice, streaming_mode, probe_colour }
+}
+
+/// Persist the torrent preferences in the version 2 format, atomically: a
+/// temporary file in the same folder, renamed over the old one, so a reader
+/// (an older build, a crash) never sees half a file.
+pub fn write_torrent_settings(cache_dir: &Path, settings: &types::TorrentSettings) -> anyhow::Result<()> {
+    let mut body = serde_json::json!({
+        "version": TORRENT_PREFS_VERSION,
+        "listenEnabled": settings.listen_on(),
+        "streamingMode": settings.streaming_mode,
+        "probeColour": settings.probe_colour,
+    });
+    if let Some(choice) = settings.listen_choice {
+        body["listenChoice"] = serde_json::Value::Bool(choice);
+    }
+    write_durably(&cache_dir.join(TORRENT_PREFS_FILE), &serde_json::to_vec(&body).expect("JSON value serializes"))
+}
+
+/// The configured SOCKS proxy (`RILLIO_SOCKS_PROXY`), the one place it is read.
+/// A proxy keeps incoming connections off: a listener would publish the real
+/// address the proxy exists to hide.
+pub fn socks_proxy_from_env() -> Option<String> {
+    std::env::var("RILLIO_SOCKS_PROXY").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Why incoming connections are off, or `Ok` when they should be open now.
+/// The one rule behind the listener: the user did not refuse, no proxy is
+/// set, and someone wants a torrent's bytes now (see [`Engine::wanted_now`];
+/// an idle Rillio has no open port). Open is only for the torrents wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncomingOff {
+    Proxy,
+    Refused,
+    Idle,
+}
+
+pub fn incoming_wanted(listen_on: bool, proxy: bool, active: bool) -> Result<(), IncomingOff> {
+    if proxy {
+        Err(IncomingOff::Proxy)
+    } else if !listen_on {
+        Err(IncomingOff::Refused)
+    } else if !active {
+        Err(IncomingOff::Idle)
+    } else {
+        Ok(())
+    }
+}
+
+/// The ports tried for incoming connections, first free wins: BitTorrent's
+/// customary range (librqbit's and rqbit's default, and the range this engine
+/// used when the listener was a startup option).
+const INCOMING_PORTS: std::ops::Range<u16> = 6881..6889;
+
+/// How often the supervisor re-checks "is a torrent wanted" without being
+/// woken. A product choice, not a measurement: the longest a port may
+/// outlive the last reader or download (a stream closing, a finish or a pause
+/// inside librqbit has no hook to wake it from; and closing a moment late is
+/// cheaper than closing and reopening across a player's reconnect). Adds, a
+/// stream opening, pause, resume, removal and setting changes wake it at once.
+pub const INCOMING_RECHECK: Duration = Duration::from_secs(5);
+
+/// The engine side of incoming connections (vendored librqbit's Change 7:
+/// the session opens and closes its listener on request, for the torrents
+/// named). One rule, [`incoming_wanted`], applied by [`Engine::apply_incoming`].
+pub(crate) struct IncomingCtl {
+    /// What to open and the inputs fixed at start. `None` for an engine built
+    /// around a session it did not open (tests): nothing is ever opened.
+    plan: Option<IncomingPlan>,
+    /// Wakes the supervisor early.
+    poke: tokio::sync::Notify,
+    /// Adds in progress, by torrent, from the moment the metadata is in hand
+    /// until the torrent's initial check is over (see `add_source`). An add
+    /// is a play or an explicit download, so it is wanted; counting it keeps
+    /// the port from closing and reopening between registration and live.
+    starting: Mutex<HashMap<Id20, usize>>,
+    /// Held by [`Engine::apply_incoming`] from decision to applied.
+    applying: tokio::sync::Mutex<()>,
+    /// The last decision and bind failure, for the view and to log changes
+    /// once instead of every pass.
+    last: Mutex<IncomingLast>,
+}
+
+#[derive(Clone)]
+struct IncomingPlan {
+    cfg: librqbit::IncomingConfig,
+    /// A SOCKS proxy is configured ([`socks_proxy_from_env`]).
+    proxy: bool,
+    /// `RILLIO_TORRENT_LISTEN=1|0`, a developer override of the user's choice.
+    env_override: Option<bool>,
+}
+
+/// The engine's inputs from the process environment, read in one place.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct EngineEnv {
+    /// `RILLIO_SOCKS_PROXY`: bring-your-own SOCKS5 proxy (privacy): peers see
+    /// the proxy's address, not yours. We never ship a curated proxy list: a
+    /// stranger's free proxy sees your address and all traffic, and often
+    /// cannot carry UDP (breaks DHT). Trust is the user's to bring.
+    pub socks_proxy: Option<String>,
+    /// `RILLIO_TORRENT_LISTEN=1|true|0|false`: overrides the user's choice
+    /// (a developer switch; a dev shell sets 0 to avoid the firewall prompt).
+    pub listen_override: Option<bool>,
+    /// `RILLIO_INCOMING_BIND`: the address the engine receives on (the
+    /// incoming-peer listener and the DHT socket). All interfaces by default.
+    /// Tests do not read it: they build their engines with
+    /// [`EngineEnv::local_only`] (a socket on all interfaces makes Windows
+    /// ask the user to allow every new test binary).
+    pub incoming_bind: std::net::IpAddr,
+    /// The ports tried, first free wins. [`INCOMING_PORTS`] in the app; a
+    /// test gives each engine its own so parallel tests cannot answer on
+    /// each other's port.
+    pub incoming_ports: std::ops::Range<u16>,
+    /// Ask the router to forward the port (UPnP). Derived: on unless the
+    /// listener is on the loopback address, which no router can forward to
+    /// (so tests never touch the network's router).
+    pub upnp: bool,
+    /// Where a source's own trackers may point ([`crate::trackers`]):
+    /// public addresses in the app; loopback too for a local-only engine.
+    pub tracker_reach: crate::trackers::TrackerReach,
+}
+
+impl EngineEnv {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let listen_override = match std::env::var("RILLIO_TORRENT_LISTEN") {
+            Err(_) => None,
+            Ok(v) => match v.trim() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                "" => None,
+                other => anyhow::bail!("RILLIO_TORRENT_LISTEN={other:?}: expected 1, true, 0 or false"),
+            },
+        };
+        let incoming_bind = match std::env::var("RILLIO_INCOMING_BIND") {
+            Err(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            Ok(v) => v.trim().parse().with_context(|| format!("RILLIO_INCOMING_BIND={v:?} is not an IP address"))?,
+        };
+        Ok(Self {
+            socks_proxy: socks_proxy_from_env(),
+            listen_override,
+            incoming_bind,
+            incoming_ports: INCOMING_PORTS,
+            upnp: !incoming_bind.is_loopback(),
+            tracker_reach: crate::trackers::TrackerReach::Public,
         })
+    }
+
+    /// Reachable from this machine only, and nothing read from the
+    /// environment: the DHT socket and the listener (when the rule opens it)
+    /// are on the loopback address, on ports the system picks, with no UPnP. Tests and tools
+    /// build engines this way, so no test binary ever listens on the network,
+    /// raises a firewall prompt or asks the router for a mapping.
+    pub fn local_only() -> Self {
+        Self {
+            socks_proxy: None,
+            listen_override: None,
+            incoming_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            incoming_ports: LOCAL_ONLY_PORTS,
+            upnp: false,
+            tracker_reach: crate::trackers::TrackerReach::PublicAndLoopback,
+        }
+    }
 }
 
-/// Persist the torrent preferences.
-pub fn write_torrent_settings(cache_dir: &Path, settings: &types::TorrentSettings) -> std::io::Result<()> {
-    let body = serde_json::to_vec(settings).expect("TorrentSettings serializes");
-    std::fs::write(cache_dir.join(TORRENT_PREFS_FILE), body)
+/// How many MiB of downloaded blocks may wait in memory for the disk
+/// (librqbit's `defer_writes_up_to`). Past it, the download waits for the
+/// disk instead of growing the queue.
+///
+/// Measured 2026-12-04 (scratch bench, a 2 GiB stream over loopback from a
+/// local seeder, cache on E: = Samsung 870 QVO, download cap lifted, about
+/// 210 MB/s, 2-4 alternating runs each): complete 9.6-11.9 s at 32, 9.7-10.6 s
+/// at 256, 9.7-11.0 s with the old unbounded queue, inside each other's
+/// spread; first byte 0.17-0.28 s for all; peak working set 56-65 MiB at
+/// 32, about 295 MiB at 256, 297-640 MiB unbounded (it grows with how far
+/// the download outruns the disk). The 2 GiB stayed inside the drive's SLC
+/// cache, so sustained QLC writes were not reached.
+const DEFER_WRITES_MIB: usize = 32;
+
+/// "Any free port" (port 0: the system picks one when the listener opens).
+const LOCAL_ONLY_PORTS: std::ops::Range<u16> = 0..1;
+
+#[derive(Default)]
+struct IncomingLast {
+    decision: Option<Result<(), IncomingOff>>,
+    error: Option<String>,
 }
 
-/// The "inbound listen port + UPnP" preference. Takes effect at [`Engine::new`]
-/// (librqbit fixes the listener at session construction).
-pub fn read_listen_pref(cache_dir: &Path) -> bool {
-    read_torrent_settings(cache_dir).listen_enabled
+impl IncomingCtl {
+    fn inert() -> Self {
+        Self::with_plan(None)
+    }
+
+    fn with_plan(plan: Option<IncomingPlan>) -> Self {
+        Self {
+            plan,
+            poke: tokio::sync::Notify::new(),
+            starting: Mutex::new(HashMap::new()),
+            applying: tokio::sync::Mutex::new(()),
+            last: Mutex::new(IncomingLast::default()),
+        }
+    }
 }
 
-/// Persist the listen preference, keeping the other settings intact.
-pub fn write_listen_pref(cache_dir: &Path, listen_enabled: bool) -> std::io::Result<()> {
-    let mut settings = read_torrent_settings(cache_dir);
-    settings.listen_enabled = listen_enabled;
-    write_torrent_settings(cache_dir, &settings)
+/// Counts one add of `.1` as starting while it lives; dropping it wakes the
+/// supervisor, which closes the port if nothing else is wanted.
+struct StartingGuard(Arc<IncomingCtl>, Id20);
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        {
+            let mut starting = self.0.starting.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = starting.get_mut(&self.1) {
+                *n -= 1;
+                if *n == 0 {
+                    starting.remove(&self.1);
+                }
+            }
+        }
+        self.0.poke.notify_one();
+    }
 }
 
 /// Parse a KiB/s rate limit from an env var into librqbit's bytes-per-second
@@ -113,7 +373,12 @@ fn rate_limit_from_env(var: &str) -> Option<std::num::NonZeroU32> {
         .and_then(std::num::NonZeroU32::new)
 }
 
-/// Append [`DEFAULT_TRACKERS`] to a magnet link as `&tr=` params.
+/// The one rule for the trackers a fresh add announces to, whichever way the
+/// torrent arrives (the stream route's `?tr=`, a `/create` `tracker:` source,
+/// a recovery record): the source's own trackers first, in their order, then
+/// [`DEFAULT_TRACKERS`], each url once. Returned as the magnet the add
+/// resolves, with every tracker a `&tr=` param. `own` must already be vetted
+/// ([`Engine::vetted_trackers`]): this only builds the uri.
 ///
 /// librqbit 8.1.1 honours `AddTorrentOptions::trackers` ONLY on the `.torrent`
 /// bytes path (session.rs extends the announce-list with them). The MAGNET path
@@ -125,14 +390,15 @@ fn rate_limit_from_env(var: &str) -> Option<std::num::NonZeroU32> {
 /// DEFAULT_TRACKERS doc warns about). Putting them in the URI is the only channel
 /// librqbit reads. Values are percent-encoded; `Magnet::parse` reads them back
 /// through `url::Url::query_pairs`, which decodes.
-fn magnet_with_default_trackers(magnet: &str) -> String {
-    // Every magnet we build or accept already carries `?xt=`, so `&tr=` appends
-    // cleanly. Duplicates (an addon magnet that already lists one of ours) are
-    // harmless: librqbit dedups trackers into a set before announcing.
-    let mut out = String::from(magnet);
-    for tracker in DEFAULT_TRACKERS {
-        out.push_str("&tr=");
-        out.extend(form_urlencoded::byte_serialize(tracker.as_bytes()));
+fn magnet_with_trackers(info_hash: &str, own: &[String]) -> String {
+    let mut out = format!("magnet:?xt=urn:btih:{info_hash}");
+    let mut seen = std::collections::HashSet::new();
+    let own = own.iter().map(|t| t.trim()).filter(|t| !t.is_empty());
+    for tracker in own.chain(DEFAULT_TRACKERS.iter().copied()) {
+        if seen.insert(tracker) {
+            out.push_str("&tr=");
+            out.extend(form_urlencoded::byte_serialize(tracker.as_bytes()));
+        }
     }
     out
 }
@@ -311,6 +577,8 @@ pub struct Engine {
     /// swarm. [`METADATA_TIMEOUT`] always; a field only so the tests can
     /// shorten it instead of waiting minutes.
     resolve_timeout: Duration,
+    /// Where a source's own trackers may point (see [`EngineEnv::tracker_reach`]).
+    tracker_reach: crate::trackers::TrackerReach,
     /// Absolute cache root; torrents whose files would escape it are refused.
     cache_root: Arc<PathBuf>,
     /// Last time each torrent (by lowercase hex infohash) was streamed or queried.
@@ -330,6 +598,12 @@ pub struct Engine {
     /// stored for `/settings` reporting and the stats `opts` echo. See
     /// [`BtProfile`] and [`Engine::apply_bt_profile`].
     bt: Arc<Mutex<BtProfile>>,
+    /// The torrent preferences (`torrent-settings.json`): read once at start,
+    /// changed only through [`Engine::update_torrent_settings`], which writes
+    /// the file first and this copy after. Every reader (the incoming rule,
+    /// the ephemeral sweeper, the settings page) reads this, never the file,
+    /// so a write in progress or a damaged file cannot change a decision.
+    torrent_settings: Arc<Mutex<types::TorrentSettings>>,
     /// Lowercase hex infohashes the user chose to KEEP ("download to cache"):
     /// the cache-cap sweeper never evicts these. Persisted to
     /// [`PINS_FILE`] in the cache root, loaded at [`Engine::new`].
@@ -458,6 +732,9 @@ pub struct Engine {
     /// so a probe torrent a crash left behind is removed at the next start
     /// instead of turning up in the cache as a download nobody made.
     probes: Arc<Mutex<HashSet<String>>>,
+    /// Incoming connections: open while a torrent is active, the user did not
+    /// refuse, and no proxy is configured. See [`Engine::apply_incoming`].
+    incoming: Arc<IncomingCtl>,
 }
 
 /// Filename of the persisted probe set (see [`Engine::probes`]), under the
@@ -1317,7 +1594,25 @@ impl Engine {
     /// confined under `cache_dir` (path-traversal guard) and created
     /// non-executable. There is no per-torrent size cap - a streaming server
     /// plays a window of a torrent regardless of its total size.
+    ///
+    /// This engine is reachable from this machine only ([`EngineEnv::local_only`]):
+    /// what tests and tools build. The app builds its engine with
+    /// [`Engine::new_from_env`].
     pub async fn new(cache_dir: PathBuf) -> anyhow::Result<Self> {
+        Self::new_with_env(cache_dir, EngineEnv::local_only()).await
+    }
+
+    /// The app's engine: [`Engine::new`] with the incoming-connection inputs
+    /// read from the environment ([`EngineEnv::from_env`]): all interfaces
+    /// and UPnP by default, a SOCKS proxy if one is set.
+    pub async fn new_from_env(cache_dir: PathBuf) -> anyhow::Result<Self> {
+        Self::new_with_env(cache_dir, EngineEnv::from_env()?).await
+    }
+
+    /// [`Engine::new`] with the environment's inputs given instead of read,
+    /// so a test can run engines with different ones in one process.
+    #[doc(hidden)]
+    pub async fn new_with_env(cache_dir: PathBuf, env: EngineEnv) -> anyhow::Result<Self> {
         let cache_root = storage::absolutize(&cache_dir)?;
 
         // DIAGNOSIS AID, off unless RILLIO_HOLD_CONNECT_MS is a positive number:
@@ -1336,34 +1631,17 @@ impl Engine {
             librqbit::rillio_test_hooks::hold_outgoing_connects(Duration::from_millis(ms));
         }
 
-        // Bring-your-own SOCKS5 proxy (privacy): peers see the proxy's IP, not
-        // yours. Off unless RILLIO_SOCKS_PROXY is set. NOTE: we never ship a
-        // curated proxy list - a stranger's free proxy sees your IP + all traffic
-        // and often can't carry UDP (breaks DHT/uTP). Trust is the user's to bring.
-        let socks_proxy = std::env::var("RILLIO_SOCKS_PROXY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        // Inbound listen port + UPnP make us reachable by NAT'd/passive seeders -
-        // more peers, faster especially on less-seeded titles. But being reachable
-        // is also what makes a client a discoverable SEEDER: anti-piracy monitors
-        // join a swarm and connect INBOUND to log distributors. Outbound-only
-        // leeching still saturates the pipe on well-seeded content (BitTorrent is
-        // already multi-source), so the download-speed cost of staying quiet is
-        // small while the exposure saved is large. OFF by default.
-        //
-        // Resolved as: RILLIO_TORRENT_LISTEN env (explicit on/off, a dev escape
-        // hatch) ⇒ else the persisted "faster downloads" toggle from the cache
-        // root ⇒ else off. A SOCKS5 proxy only tunnels OUTBOUND, so a
-        // real-interface listener would leak the real IP past it - the proxy keeps
-        // the listener off regardless of the above.
-        let listen_requested = match std::env::var("RILLIO_TORRENT_LISTEN").as_deref() {
-            Ok("1") | Ok("true") => true,
-            Ok("0") | Ok("false") => false,
-            _ => read_listen_pref(&cache_dir),
+        // Incoming connections are NOT a session option any more: the
+        // supervisor started below opens and closes them on the live session
+        // (see `apply_incoming`). A SOCKS5 proxy only tunnels OUTBOUND, so a
+        // listener would publish the real address past it; the proxy keeps
+        // incoming off, decided in `incoming_wanted`.
+        let plan = IncomingPlan {
+            cfg: librqbit::IncomingConfig { bind: env.incoming_bind, ports: env.incoming_ports, upnp: env.upnp },
+            proxy: env.socks_proxy.is_some(),
+            env_override: env.listen_override,
         };
-        let listen_enabled = socks_proxy.is_none() && listen_requested;
+        let socks_proxy = env.socks_proxy;
 
         let opts = SessionOptions {
             // DHT on: with trackers off it is the only peer source for a magnet.
@@ -1372,13 +1650,20 @@ impl Engine {
             // persisted peer cache, and the shared cache path otherwise serializes
             // multiple Session instances (e.g. concurrent tests) onto one file.
             disable_dht_persistence: true,
-            listen_port_range: if listen_enabled { Some(6881..6889) } else { None },
-            enable_upnp_port_forwarding: listen_enabled,
+            // The DHT receives where incoming peers do: all interfaces in the
+            // app, loopback for a local-only engine (tests never receive from
+            // the network or raise a firewall prompt).
+            dht_listen_ip: Some(env.incoming_bind),
+            listen_port_range: None,
+            enable_upnp_port_forwarding: false,
             socks_proxy_url: socks_proxy,
             // Batch disk writes (hold up to 32 MiB in memory before flushing) so
             // per-write fsync stalls don't cap throughput once a well-seeded title
-            // starts saturating the pipe.
-            defer_writes_up_to: Some(32 * 1024 * 1024),
+            // starts saturating the pipe. The unit is MiB: librqbit sizes the
+            // write queue as `mb * 1024 * 1024 / (CHUNK_SIZE + 300)` items
+            // (vendor session.rs), so this was `32 * 1024 * 1024` (about 2.1e9
+            // queue slots, no bound at all) until review round 1.
+            defer_writes_up_to: Some(DEFER_WRITES_MIB),
             // Drop dead/slow peers faster so their connection slots recycle to live
             // ones instead of sitting idle on a stalled handshake.
             peer_opts: Some(librqbit::PeerConnectionOptions {
@@ -1434,6 +1719,7 @@ impl Engine {
         invalidate_stale_fastresume(&session_dir);
         let session = Session::new_with_opts(cache_dir, opts).await?;
         let mut engine = Self::from_session(session, cache_root);
+        engine.tracker_reach = env.tracker_reach;
         engine.cache_lock = Arc::new(Mutex::new(Some(cache_lock)));
         {
             // The lock belongs to the running session, not to the last clone of
@@ -1445,6 +1731,17 @@ impl Engine {
             tokio::spawn(async move {
                 stop.cancelled().await;
                 held.lock().unwrap_or_else(|e| e.into_inner()).take();
+            });
+        }
+        engine.incoming = Arc::new(IncomingCtl::with_plan(Some(plan)));
+        {
+            let supervisor = engine.clone();
+            let stop = engine.session.cancellation_token().clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    _ = supervisor.supervise_incoming() => {}
+                }
             });
         }
         engine.set_aside_at_start =
@@ -1603,12 +1900,10 @@ impl Engine {
         let bytes = match held {
             Ok(bytes) => bytes,
             Err(_) => {
-                let mut magnet = format!("magnet:?xt=urn:btih:{ih}");
-                for tracker in &record.trackers {
-                    magnet.push_str("&tr=");
-                    magnet.extend(form_urlencoded::byte_serialize(tracker.as_bytes()));
-                }
-                let magnet = magnet_with_default_trackers(&magnet);
+                // A record written by an older build may hold trackers that
+                // were never vetted.
+                let own = self.vetted_trackers(&record.trackers).await;
+                let magnet = magnet_with_trackers(ih, &own);
                 self.resolve_metadata(AddTorrent::from_url(magnet)).await?.torrent_bytes.to_vec()
             }
         };
@@ -1722,6 +2017,7 @@ impl Engine {
         let added = read_added(&cache_root);
         let probes = read_probes(&cache_root);
         let colour = crate::colour::ColourStore::open(&cache_root);
+        let torrent_settings = read_torrent_settings(&cache_root);
         let cache_root_session = cache_root.join("session");
         Self {
             session,
@@ -1730,6 +2026,7 @@ impl Engine {
             last_access: Arc::new(Mutex::new(HashMap::new())),
             prefetched: Arc::new(Mutex::new(HashSet::new())),
             bt: Arc::new(Mutex::new(BtProfile::ULTRA_FAST)),
+            torrent_settings: Arc::new(Mutex::new(torrent_settings)),
             pinned: Arc::new(Mutex::new(pinned)),
             watched: Arc::new(Mutex::new(watched)),
             meta: Arc::new(Mutex::new(meta)),
@@ -1742,6 +2039,181 @@ impl Engine {
             cache_lock: Arc::new(Mutex::new(None)),
             probes: Arc::new(Mutex::new(probes)),
             colour: Arc::new(colour),
+            incoming: Arc::new(IncomingCtl::inert()),
+            tracker_reach: crate::trackers::TrackerReach::Public,
+        }
+    }
+
+    /// Re-apply the incoming rule whenever woken (a poke, a file stream
+    /// opening), and every [`INCOMING_RECHECK`] regardless.
+    async fn supervise_incoming(&self) {
+        let mut streams_opened = self.session.subscribe_streams_opened();
+        loop {
+            self.apply_incoming().await;
+            tokio::select! {
+                _ = self.incoming.poke.notified() => {}
+                changed = streams_opened.changed() => {
+                    if changed.is_err() {
+                        return; // the session is gone
+                    }
+                }
+                _ = tokio::time::sleep(INCOMING_RECHECK) => {}
+            }
+        }
+    }
+
+    /// Wake the supervisor: something that decides "wanted" or the user's
+    /// choice changed.
+    pub(crate) fn poke_incoming(&self) {
+        self.incoming.poke.notify_one();
+    }
+
+    /// The torrents someone wants bytes of right now, the one owner of that
+    /// quantity (incoming connections are open for exactly these):
+    ///
+    /// - an add in progress (a play or an explicit download; see
+    ///   [`IncomingCtl::starting`]);
+    /// - a live (not paused) torrent whose selected files are not complete and
+    ///   that either has a file stream open on it (a player reading, a seek
+    ///   preview: librqbit's own count of readers) or is pinned (an explicit
+    ///   "download to cache", including the next-episode preload, in
+    ///   progress).
+    ///
+    /// Not wanted: a finished torrent (it stays live for as long as it is
+    /// cached), and an unfinished one nobody reads. librqbit restores every
+    /// unpaused torrent at launch and it downloads its selection again in the
+    /// background, so a half-downloaded title or a dead swarm would otherwise
+    /// open the port at every launch before anything is played.
+    pub fn wanted_now(&self) -> HashSet<Id20> {
+        let mut wanted: HashSet<Id20> =
+            self.incoming.starting.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let pinned = self.pinned.lock().map(|p| p.clone()).unwrap_or_default();
+        let downloading_for_someone: Vec<Id20> = self.session.with_torrents(|it| {
+            it.map(|(_, h)| h)
+                .filter(|h| {
+                    h.with_state(|s| matches!(s, librqbit::ManagedTorrentState::Live(_)))
+                        && !h.stats().finished
+                        && (h.open_streams() > 0 || pinned.contains(&Self::info_hash_hex(h)))
+                })
+                .map(|h| h.info_hash())
+                .collect()
+        });
+        wanted.extend(downloading_for_someone);
+        wanted
+    }
+
+    /// Apply the one rule ([`incoming_wanted`]) to the session now. Logs a
+    /// change of decision, and a bind failure, once each. Public for the
+    /// tests, which use it as their gate instead of waiting on the supervisor.
+    #[doc(hidden)]
+    pub async fn apply_incoming(&self) {
+        let Some(plan) = self.incoming.plan.clone() else { return };
+        // Decide and apply as one step: two passes interleaved could apply an
+        // older decision last (the supervisor's "idle" after an add's "wanted").
+        let _applying = self.incoming.applying.lock().await;
+        let listen_on = plan.env_override.unwrap_or_else(|| self.torrent_settings().listen_on());
+        let wanted = self.wanted_now();
+        let decision = incoming_wanted(listen_on, plan.proxy, !wanted.is_empty());
+        let result = self.session.set_incoming(decision.is_ok().then(|| plan.cfg.clone()), wanted).await;
+        let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        let mut last = self.incoming.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.decision != Some(decision) {
+            match (decision, &result) {
+                (Ok(()), Ok(Some(port))) => tracing::info!("incoming connections: open on port {port}"),
+                (Ok(()), _) => {}
+                (Err(why), _) => tracing::info!("incoming connections: closed ({why:?})"),
+            }
+        }
+        if error != last.error {
+            match &error {
+                Some(e) => tracing::error!("incoming connections: no port could be opened: {e}"),
+                None if last.error.is_some() => tracing::info!("incoming connections: a port opened after all"),
+                None => {}
+            }
+        }
+        *last = IncomingLast { decision: Some(decision), error };
+    }
+
+    /// Count an add of `info_hash` as starting (see [`IncomingCtl::starting`])
+    /// and apply the rule before it registers, so its first announces carry
+    /// the port.
+    async fn incoming_starting(&self, info_hash: Id20) -> StartingGuard {
+        *self.incoming.starting.lock().unwrap_or_else(|e| e.into_inner()).entry(info_hash).or_default() += 1;
+        let guard = StartingGuard(self.incoming.clone(), info_hash);
+        self.apply_incoming().await;
+        guard
+    }
+
+    /// What incoming connections are doing right now, for the settings page.
+    pub fn incoming_view(&self) -> types::IncomingView {
+        let status = self.session.incoming_status();
+        let last = self.incoming.last.lock().unwrap_or_else(|e| e.into_inner());
+        let state = match (status.port, last.decision, &last.error) {
+            (Some(_), _, _) => "open",
+            (None, Some(Err(IncomingOff::Proxy)), _) => "proxy",
+            (None, Some(Err(IncomingOff::Refused)), _) => "off",
+            (None, Some(Err(IncomingOff::Idle)), _) => "waiting",
+            (None, _, Some(_)) => "failed",
+            // Not applied yet (the first pass runs at start), or an engine
+            // that never opens anything.
+            (None, _, None) => if self.incoming.plan.is_some() { "waiting" } else { "off" },
+        };
+        let (upnp, upnp_detail) = match status.upnp {
+            librqbit::UpnpStatus::Off => ("off", None),
+            librqbit::UpnpStatus::Searching => ("searching", None),
+            librqbit::UpnpStatus::Mapped { gateway } => ("mapped", Some(gateway)),
+            librqbit::UpnpStatus::NoRouter => ("no-router", None),
+            librqbit::UpnpStatus::Refused { reason } => ("refused", Some(reason)),
+        };
+        types::IncomingView {
+            state,
+            port: status.port,
+            upnp,
+            upnp_detail,
+            peers_connected: status.accepted,
+            error: last.error.clone(),
+        }
+    }
+
+    /// The torrent preferences as the engine holds them.
+    pub fn torrent_settings(&self) -> types::TorrentSettings {
+        *self.torrent_settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The one write path for the torrent preferences: merge `patch`, write
+    /// the file (atomically), and only once it is on disk change the copy
+    /// every reader uses, then apply incoming connections. A failed write
+    /// changes nothing and is returned. Writes are serialized by the lock on
+    /// the held copy, so two changes cannot lose each other.
+    pub async fn update_torrent_settings(&self, patch: types::TorrentSettingsPatch) -> anyhow::Result<()> {
+        {
+            let mut held = self.torrent_settings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = *held;
+            if let Some(choice) = patch.listen_enabled {
+                next.listen_choice = Some(choice);
+            }
+            if let Some(streaming_mode) = patch.streaming_mode {
+                next.streaming_mode = streaming_mode;
+            }
+            if let Some(probe_colour) = patch.probe_colour {
+                next.probe_colour = probe_colour;
+            }
+            write_torrent_settings(&self.cache_root, &next).context("saving the torrent settings")?;
+            *held = next;
+        }
+        self.apply_incoming().await;
+        Ok(())
+    }
+
+    /// The settings page's view: the stored preferences and the truth.
+    pub fn torrent_settings_view(&self) -> types::TorrentSettingsView {
+        let settings = self.torrent_settings();
+        types::TorrentSettingsView {
+            listen_enabled: settings.listen_on(),
+            listen_chosen: settings.listen_choice.is_some(),
+            streaming_mode: settings.streaming_mode,
+            probe_colour: settings.probe_colour,
+            incoming: self.incoming_view(),
         }
     }
 
@@ -1859,6 +2331,8 @@ impl Engine {
                 write_pins(&self.cache_root, &p);
             }
         }
+        // A pin is an explicit download: it decides "wanted".
+        self.poke_incoming();
     }
 
     /// Whether the player marked this torrent watched (streaming mode).
@@ -1903,11 +2377,11 @@ impl Engine {
     /// "rewatch that scene" and the previous-episode-while-the-next-plays cases
     /// survive. Never touches pinned ("kept") torrents, anything streamed or
     /// queried within `grace` (active playback), and does nothing at all while
-    /// streaming mode is off (checked from the settings file each sweep, so
+    /// streaming mode is off (read from the held settings each sweep, so
     /// flipping the toggle applies live). Watched marks whose torrent is gone
     /// (deleted manually) are pruned so the map cannot grow stale entries.
     pub async fn sweep_watched(&self, ttl: Duration, grace: Duration) {
-        if !read_torrent_settings(&self.cache_root).streaming_mode {
+        if !self.torrent_settings().streaming_mode {
             return;
         }
         let watched = self.watched.lock().map(|w| w.clone()).unwrap_or_default();
@@ -1965,7 +2439,9 @@ impl Engine {
         if handle.is_paused() {
             return Ok(());
         }
-        self.session.pause(handle).await.context("pause failed")
+        let paused = self.session.pause(handle).await.context("pause failed");
+        self.poke_incoming();
+        paused
     }
 
     /// For the operations that make librqbit rewrite a torrent's session entry
@@ -1992,7 +2468,9 @@ impl Engine {
         if !handle.is_paused() {
             return Ok(());
         }
-        self.session.unpause(handle).await.context("unpause failed")
+        let resumed = self.session.unpause(handle).await.context("unpause failed");
+        self.poke_incoming();
+        resumed
     }
 
     /// Make sure `file_idx` is downloading: the invariant every playback entry
@@ -2300,6 +2778,11 @@ impl Engine {
     /// does for any torrent that already exists).
     async fn add_source(&self, add: AddTorrent<'_>, pick: Pick<'_>) -> anyhow::Result<Handle> {
         let listed = self.resolve_metadata(add).await?;
+        // Wanted from here until the torrent's initial check is over
+        // (incoming connections, see `incoming_starting`). Not earlier: the
+        // metadata resolution above announces no port whatever the state
+        // (librqbit's list_only add never does).
+        let starting = self.incoming_starting(listed.info_hash).await;
         let info_hash = listed.info_hash.as_string();
         // What a NEW torrent would download, worked out here because the
         // caller's `pick` borrows and cannot go into the task below. It is a
@@ -2332,7 +2815,7 @@ impl Engine {
         // torrent a second way; left on the caller's future, a request dropped
         // inside librqbit's add would end the transaction half-way.
         let engine = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let _gate = engine.gate.clone().lock_owned().await;
             // A concurrent add of the same torrent may have landed while we
             // resolved: its selection stands, and re-adding would only come
@@ -2350,7 +2833,30 @@ impl Engine {
                 .await
         })
         .await
-        .context("the registration task ended abnormally")?
+        .context("the registration task ended abnormally")??;
+        // Still starting while librqbit checks the files (a checking torrent
+        // has no reader yet), and after that until a reader takes over or
+        // one recheck interval passes: the caller (the stream route, the
+        // byte plane) opens its stream only once the torrent is live, and
+        // without the hand-over the port closed and reopened in between,
+        // re-announcing twice (seen in the incoming test's log, 2026-12-04).
+        // An add nobody reads (a pinned download counts on its own) lets go
+        // after the interval.
+        let checked = handle.clone();
+        let mut opened = self.session.subscribe_streams_opened();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(METADATA_TIMEOUT, checked.wait_until_initialized()).await;
+            let handed_over = async {
+                while checked.open_streams() == 0 {
+                    if opened.changed().await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(INCOMING_RECHECK, handed_over).await;
+            drop(starting);
+        });
+        Ok(handle)
     }
 
     /// Hand a torrent whose metadata is in hand to librqbit: `selection` is
@@ -2452,35 +2958,47 @@ impl Engine {
         Ok(())
     }
 
-    /// Get-or-create a torrent from a magnet URL (`POST /:ih/create`, and the
-    /// auto-create behind [`Engine::get_or_create_for_file`]), downloading only
-    /// `pick` if it is new. An already-managed torrent is returned as it is,
-    /// selection untouched and WITHOUT re-adding (see
-    /// [`Engine::get_or_create_for_file`] for why a re-add is harmful), which
-    /// also skips a pointless metadata round trip to the swarm. Waits, bounded,
-    /// for the hash check so files are available for index resolution.
-    pub async fn add_magnet(&self, magnet: &str, pick: Pick<'_>) -> anyhow::Result<Handle> {
-        let handle = self.add_magnet_unadopted(magnet, pick).await?;
+    /// A source's own trackers that may be announced to
+    /// ([`crate::trackers::vetted`]; the defaults are left out, they are
+    /// added anyway).
+    async fn vetted_trackers(&self, own: &[String]) -> Vec<String> {
+        crate::trackers::vetted(own, DEFAULT_TRACKERS, self.tracker_reach).await
+    }
+
+    /// Get-or-create a torrent from its infohash and the source's own trackers
+    /// (`POST /:ih/create`, and the auto-create behind
+    /// [`Engine::get_or_create_for_file`]), downloading only `pick` if it is
+    /// new. The trackers announced to are decided by [`magnet_with_trackers`].
+    /// An already-managed torrent is returned as it is, selection and trackers
+    /// untouched and WITHOUT re-adding (see [`Engine::get_or_create_for_file`]
+    /// for why a re-add is harmful), which also skips a pointless metadata
+    /// round trip to the swarm. Waits, bounded, for the hash check so files
+    /// are available for index resolution. The torrent is the user's from
+    /// then on ([`Engine::adopt`]).
+    pub async fn add_magnet(
+        &self,
+        info_hash: &str,
+        own_trackers: &[String],
+        pick: Pick<'_>,
+    ) -> anyhow::Result<Handle> {
+        let handle = self.add_magnet_unadopted(info_hash, own_trackers, pick).await?;
         self.adopt(&Self::info_hash_hex(&handle));
         Ok(handle)
     }
 
     /// [`Engine::add_magnet`] without adopting a probe torrent: the colour
     /// probe's own add, which must leave its mark in place.
-    async fn add_magnet_unadopted(&self, magnet: &str, pick: Pick<'_>) -> anyhow::Result<Handle> {
-        let info_hash = librqbit::Magnet::parse(magnet)
-            .context("not a valid magnet url")?
-            .as_id20()
-            .context("magnet has no BTv1 infohash")?
-            .as_string();
-        let handle = match self.get(&info_hash) {
+    async fn add_magnet_unadopted(
+        &self,
+        info_hash: &str,
+        own_trackers: &[String],
+        pick: Pick<'_>,
+    ) -> anyhow::Result<Handle> {
+        let handle = match self.get(info_hash) {
             Some(handle) => handle,
             None => {
-                // The defaults ride in the URI, the only channel librqbit reads
-                // for a magnet; an addon magnet's own trackers are preserved and
-                // ours are added on top, which is what the DEFAULT_TRACKERS doc
-                // always claimed happened.
-                let magnet = magnet_with_default_trackers(magnet);
+                let own = self.vetted_trackers(own_trackers).await;
+                let magnet = magnet_with_trackers(info_hash, &own);
                 self.add_source(AddTorrent::from_url(magnet), pick).await?
             }
         };
@@ -2506,10 +3024,15 @@ impl Engine {
     /// again on a live torrent resets it to the `initializing` state
     /// (`overwrite: true` re-runs storage init), which makes the concurrent
     /// stream reads fail with "invalid state: initializing" and playback abort.
+    ///
+    /// `own_trackers` are the source's own (the stream url's `tr=` params),
+    /// used only by a fresh add, the same way `/create` uses its `tracker:`
+    /// sources (see [`magnet_with_trackers`]).
     pub async fn get_or_create_for_file(
         &self,
         info_hash: &str,
         file: FileRef<'_>,
+        own_trackers: &[String],
     ) -> anyhow::Result<(Handle, usize)> {
         let handle = match self.get(info_hash) {
             Some(handle) => {
@@ -2519,13 +3042,12 @@ impl Engine {
                 handle
             }
             None => {
-                let magnet = format!("magnet:?xt=urn:btih:{info_hash}");
                 let decide = |files: &[types::File]| file.resolve(files).map(|i| vec![i]);
                 let pick = match &file {
                     FileRef::Index(i) => Pick::Files(vec![*i]),
                     FileRef::Resolve(_) => Pick::Decide(&decide),
                 };
-                self.add_magnet(&magnet, pick).await?
+                self.add_magnet(info_hash, own_trackers, pick).await?
             }
         };
         let files = Self::files(&handle);
@@ -2566,7 +3088,7 @@ impl Engine {
     /// streams the viewer did not choose to play, so the engine refuses a
     /// probe add while it is off, whatever asked.
     pub fn probing_enabled(&self) -> bool {
-        read_torrent_settings(&self.cache_root).probe_colour
+        self.torrent_settings().probe_colour
     }
 
     /// Whether this torrent is in the engine only for a colour probe.
@@ -2612,13 +3134,13 @@ impl Engine {
             Some(i) => FileRef::Index(i),
             None => FileRef::Resolve(&main_file),
         };
-        let magnet = format!("magnet:?xt=urn:btih:{info_hash}");
         let decide = |files: &[types::File]| file.resolve(files).map(|i| vec![i]);
         let pick = match &file {
             FileRef::Index(i) => Pick::Files(vec![*i]),
             FileRef::Resolve(_) => Pick::Decide(&decide),
         };
-        let handle = self.add_magnet_unadopted(&magnet, pick).await?;
+        // No trackers of its own: the probe announces to the defaults only.
+        let handle = self.add_magnet_unadopted(info_hash, &[], pick).await?;
         let files = Self::files(&handle);
         if files.is_empty() {
             anyhow::bail!("{info_hash}: metadata not resolved (no files)");
@@ -2730,7 +3252,9 @@ impl Engine {
         let info_hash = info_hash.to_owned();
         tokio::spawn(async move {
             let _gate = engine.gate.clone().lock_owned().await;
-            engine.remove_gated(&info_hash).await
+            let removed = engine.remove_gated(&info_hash).await;
+            engine.poke_incoming();
+            removed
         })
         .await
         .context("the removal task ended abnormally")?
@@ -2998,26 +3522,18 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{
-        magnet_with_default_trackers, mark_prefetch_in, read_listen_pref, write_listen_pref,
-        DEFAULT_TRACKERS, TORRENT_PREFS_FILE,
+        magnet_with_trackers, mark_prefetch_in, parse_torrent_settings, read_torrent_settings,
+        write_torrent_settings, DEFAULT_TRACKERS, TORRENT_PREFS_FILE,
     };
+    use crate::types::TorrentSettings;
 
     // The contract that matters is not the string we build, it is what librqbit
     // parses back out of it - that is the step where opts.trackers was silently
     // dropped and left every infohash-only add on DHT alone.
     #[test]
     fn librqbit_parses_our_default_trackers_out_of_a_bare_magnet() {
-        let bare = format!("magnet:?xt=urn:btih:{}", "a".repeat(40));
-        assert!(
-            librqbit::Magnet::parse(&bare)
-                .unwrap()
-                .trackers
-                .is_empty(),
-            "precondition: a bare magnet carries no trackers"
-        );
-
         let parsed =
-            librqbit::Magnet::parse(&magnet_with_default_trackers(&bare)).unwrap();
+            librqbit::Magnet::parse(&magnet_with_trackers(&"a".repeat(40), &[])).unwrap();
         assert_eq!(
             parsed.trackers,
             DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
@@ -3026,15 +3542,19 @@ mod tests {
     }
 
     #[test]
-    fn an_addon_magnets_own_trackers_survive_and_ours_are_added_on_top() {
-        let magnet = format!(
-            "magnet:?xt=urn:btih:{}&tr=udp%3A%2F%2Faddon.example%3A1337%2Fannounce",
-            "b".repeat(40)
-        );
+    fn a_sources_own_trackers_come_first_and_each_url_is_announced_once() {
+        let own = vec![
+            "udp://addon.example:1337/announce".to_owned(),
+            // One of ours, listed by the addon too.
+            DEFAULT_TRACKERS[1].to_owned(),
+            " udp://addon.example:1337/announce ".to_owned(),
+            String::new(),
+        ];
         let parsed =
-            librqbit::Magnet::parse(&magnet_with_default_trackers(&magnet)).unwrap();
-        assert_eq!(parsed.trackers[0], "udp://addon.example:1337/announce");
-        assert_eq!(parsed.trackers.len(), 1 + DEFAULT_TRACKERS.len());
+            librqbit::Magnet::parse(&magnet_with_trackers(&"b".repeat(40), &own)).unwrap();
+        let mut expected = vec!["udp://addon.example:1337/announce".to_owned(), DEFAULT_TRACKERS[1].to_owned()];
+        expected.extend(DEFAULT_TRACKERS.iter().filter(|t| **t != DEFAULT_TRACKERS[1]).map(|t| t.to_string()));
+        assert_eq!(parsed.trackers, expected);
     }
 
     #[test]
@@ -3052,33 +3572,138 @@ mod tests {
         assert!(!mark_prefetch_in(&set, "def", 0));
     }
 
-    /// Each test gets its own dir so parallel runs don't clobber the shared file.
+    /// Each test gets its own dir, unique per process too, so parallel runs
+    /// (and other worktrees' runs) don't clobber the shared file.
     fn fresh_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rillio-torrent-prefs-{tag}"));
+        let dir = std::env::temp_dir().join(format!("rillio-torrent-prefs-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
+    fn settings_from(json: &str) -> TorrentSettings {
+        parse_torrent_settings(&serde_json::from_str(json).unwrap())
+    }
+
+    /// Both defaults: the rule must hold whichever one `INCOMING_DEFAULT` is.
+    const DEFAULTS: [bool; 2] = [true, false];
+
     #[test]
-    fn absent_pref_is_quiet_default() {
-        assert!(!read_listen_pref(&fresh_dir("absent")));
+    fn no_file_means_never_chosen_so_the_default_applies() {
+        let dir = fresh_dir("absent");
+        let s = read_torrent_settings(&dir);
+        assert_eq!(s, TorrentSettings { listen_choice: None, streaming_mode: true, ..TorrentSettings::default() });
+        for default in DEFAULTS {
+            assert_eq!(s.listen_on_with(default), default);
+        }
+        assert_eq!(s.listen_on(), crate::types::INCOMING_DEFAULT, "the one default is the one read");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn pref_roundtrips_both_ways() {
+    fn a_choice_roundtrips_both_ways_and_keeps_streaming_mode() {
         let dir = fresh_dir("roundtrip");
-        write_listen_pref(&dir, true).unwrap();
-        assert!(read_listen_pref(&dir));
-        write_listen_pref(&dir, false).unwrap();
-        assert!(!read_listen_pref(&dir));
+        write_torrent_settings(&dir, &TorrentSettings { listen_choice: None, streaming_mode: false, ..TorrentSettings::default() }).unwrap();
+        assert_eq!(read_torrent_settings(&dir).listen_choice, None, "writing other settings is not a choice");
+        for choice in [false, true] {
+            write_torrent_settings(&dir, &TorrentSettings { listen_choice: Some(choice), streaming_mode: false, ..TorrentSettings::default() })
+                .unwrap();
+            let read = read_torrent_settings(&dir);
+            assert_eq!(read, TorrentSettings { listen_choice: Some(choice), streaming_mode: false, ..TorrentSettings::default() });
+            for default in DEFAULTS {
+                assert_eq!(read.listen_on_with(default), choice, "a choice beats either default");
+            }
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from(TORRENT_PREFS_FILE)], "the write leaves no temp file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn malformed_pref_falls_back_to_off() {
-        let dir = fresh_dir("malformed");
-        std::fs::write(dir.join(TORRENT_PREFS_FILE), b"{ not valid json").unwrap();
-        assert!(!read_listen_pref(&dir));
+    fn colour_probing_roundtrips_and_an_older_file_reads_its_default() {
+        let dir = fresh_dir("probe-colour");
+        for on in [true, false] {
+            let wanted = TorrentSettings { probe_colour: on, listen_choice: Some(false), ..TorrentSettings::default() };
+            write_torrent_settings(&dir, &wanted).unwrap();
+            assert_eq!(read_torrent_settings(&dir), wanted, "probe_colour {on} survives the file and keeps the rest");
+        }
+        for older in [serde_json::json!({ "listenEnabled": false, "streamingMode": true }), serde_json::json!({ "version": 2 })] {
+            assert_eq!(parse_torrent_settings(&older).probe_colour, crate::types::PROBE_COLOUR_DEFAULT, "{older}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_v2_file_tells_an_older_build_the_effective_value() {
+        let dir = fresh_dir("v2-compat");
+        write_torrent_settings(&dir, &TorrentSettings::default()).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(TORRENT_PREFS_FILE)).unwrap()).unwrap();
+        assert_eq!(raw["version"], 2);
+        assert_eq!(raw["listenEnabled"], crate::types::INCOMING_DEFAULT);
+        assert!(raw.get("listenChoice").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The legacy rule (see `parse_torrent_settings`): in a file without a
+    /// version, `listenEnabled` is the choice in every shape; only a missing
+    /// key is "never chose".
+    #[test]
+    fn legacy_files_keep_listen_enabled_as_the_choice_in_every_shape() {
+        for (json, choice) in [
+            (r#"{"listenEnabled":false}"#, Some(false)),
+            (r#"{"listenEnabled":true}"#, Some(true)),
+            (r#"{"listenEnabled":true,"streamingMode":false}"#, Some(true)),
+            // 0.1.24 on: maybe the old default carried along, maybe a refusal.
+            // Kept as a refusal (fail closed).
+            (r#"{"listenEnabled":false,"streamingMode":false}"#, Some(false)),
+            (r#"{"listenEnabled":false,"streamingMode":true}"#, Some(false)),
+            (r#"{"streamingMode":false}"#, None),
+            (r#"{}"#, None),
+        ] {
+            let read = settings_from(json);
+            assert_eq!(read.listen_choice, choice, "{json}");
+            for default in DEFAULTS {
+                assert_eq!(read.listen_on_with(default), choice.unwrap_or(default), "{json}, default {default}");
+            }
+        }
+        // A v2 file is read as written, whatever its effective value says.
+        assert_eq!(settings_from(r#"{"version":2,"listenEnabled":true,"streamingMode":true}"#).listen_choice, None);
+        assert_eq!(
+            settings_from(r#"{"version":2,"listenChoice":false,"listenEnabled":false,"streamingMode":true}"#)
+                .listen_choice,
+            Some(false)
+        );
+    }
+
+    /// A file that exists but cannot be used reads as incoming OFF, never as
+    /// the default: it may hold a refusal. Streaming mode keeps its default.
+    #[test]
+    fn a_damaged_file_reads_as_incoming_off() {
+        let dir = fresh_dir("damaged");
+        for bytes in [&b""[..], b"{ not valid json", b"{\"version\":2,\"listenCho", b"null", b"[true]"] {
+            std::fs::write(dir.join(TORRENT_PREFS_FILE), bytes).unwrap();
+            let read = read_torrent_settings(&dir);
+            assert_eq!(
+                read,
+                TorrentSettings { listen_choice: Some(false), streaming_mode: crate::types::default_streaming_mode(), ..TorrentSettings::default() },
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
+            for default in DEFAULTS {
+                assert!(!read.listen_on_with(default));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_one_rule_a_proxy_beats_a_choice_beats_activity() {
+        use super::{incoming_wanted, IncomingOff};
+        assert_eq!(incoming_wanted(true, false, true), Ok(()));
+        assert_eq!(incoming_wanted(true, false, false), Err(IncomingOff::Idle));
+        assert_eq!(incoming_wanted(false, false, true), Err(IncomingOff::Refused));
+        assert_eq!(incoming_wanted(true, true, true), Err(IncomingOff::Proxy));
+        assert_eq!(incoming_wanted(false, true, true), Err(IncomingOff::Proxy));
     }
 
     // -----------------------------------------------------------------------
@@ -3242,7 +3867,7 @@ mod tests {
     // Metadata resolution is bounded
     // -----------------------------------------------------------------------
 
-    use super::{read_probes, read_torrent_settings, write_torrent_settings, Engine, FileRef, Pick, ProbeAsk};
+    use super::{read_probes, Engine, FileRef, Pick, ProbeAsk};
 
     /// An engine that can never reach anything outside this machine: no DHT,
     /// no listener, no persistence, and a short resolve bound so a test does
@@ -3318,9 +3943,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn set_probing(engine: &Engine, on: bool) {
-        let mut settings = read_torrent_settings(engine.cache_root());
-        settings.probe_colour = on;
-        write_torrent_settings(engine.cache_root(), &settings).unwrap();
+        engine.torrent_settings.lock().unwrap().probe_colour = on;
     }
 
     /// A torrent the engine can hold offline (metadata from the bytes, no
@@ -3390,7 +4013,7 @@ mod tests {
         set_probing(&engine, true);
         // Played: the playback entry point finds the probe's live torrent.
         let played = add_as_probe(&engine, probe_torrent("played.bin")).await;
-        engine.get_or_create_for_file(&played, FileRef::Index(0)).await.unwrap();
+        engine.get_or_create_for_file(&played, FileRef::Index(0), &[]).await.unwrap();
         // Added: the user's own add of the same torrent.
         let bytes = probe_torrent("added.bin");
         let added = add_as_probe(&engine, bytes.clone()).await;

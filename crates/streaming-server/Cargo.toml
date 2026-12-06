@@ -90,6 +90,18 @@ optional = true
 # The bin needs a tracing subscriber; the embeddable lib does not pull one in.
 default = ["bin"]
 bin = ["dep:tracing-subscriber"]
+# Measurement hooks (vendor librqbit `rillio_probe`: the event sink and the
+# RILLIO_PROBE_BIND_IP bind). Only the swarm probe and the tests that measure
+# with it enable it; the app's binary has neither.
+probe = ["librqbit/rillio-probe"]
+
+[[example]]
+name = "swarm_probe"
+required-features = ["probe"]
+
+[[test]]
+name = "dial_permits"
+required-features = ["probe"]
 
 [dev-dependencies]
 # Oracle-diff harness + hermetic local origins for proxy tests.

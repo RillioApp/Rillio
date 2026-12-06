@@ -8,7 +8,9 @@ import { serverFetch } from 'rillio/common/serverFetch';
 // fetch (an external server, or a browser with no server) hides the control.
 // Each POST carries this one field; the server merges it over the others.
 
-export type TorrentSettingField = 'listenEnabled' | 'probeColour';
+// Incoming connections have their own hook (useFasterDownloads): they carry a
+// live status, not just a switch.
+export type TorrentSettingField = 'probeColour';
 
 export type TorrentSettingMessages = {
     on: string,
