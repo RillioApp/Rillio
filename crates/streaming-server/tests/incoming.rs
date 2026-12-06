@@ -15,7 +15,7 @@ use std::time::Duration;
 use librqbit::{AddTorrent, AddTorrentOptions};
 use librqbit_sha1_wrapper::{ISha1, Sha1};
 use rillio_streaming_server::engine::{write_torrent_settings, EngineEnv, Handle, Pick};
-use rillio_streaming_server::types::{TorrentSettings, TorrentSettingsPatch};
+use rillio_streaming_server::types::{TorrentSettings, TorrentSettingsPatch, INCOMING_DEFAULT};
 use rillio_streaming_server::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -148,10 +148,11 @@ async fn opens_for_a_reader_exchanges_data_with_an_inbound_peer_and_closes_when_
     let data = payload("open");
     let torrent = make_torrent(name, &data);
 
-    // The engine under test: never chose, so incoming is on. Holds the first half.
+    // The engine under test: incoming chosen on. Holds the first half.
     let a_dir = fresh_dir("a");
     let b_dir = fresh_dir("b");
     let _cleanup = Cleanup(vec![a_dir.clone(), b_dir.clone()]);
+    chose_before_start(&a_dir, true);
     write_part(&a_dir, name, &data, 0..PIECES / 2);
     let a = Engine::new_with_env(a_dir, loopback_env()).await.unwrap();
     let mut announced = a.session().subscribe_incoming();
@@ -224,6 +225,7 @@ async fn opens_for_a_reader_exchanges_data_with_an_inbound_peer_and_closes_when_
 async fn a_restored_download_nobody_reads_keeps_the_port_closed() {
     let dir = fresh_dir("restored");
     let _cleanup = Cleanup(vec![dir.clone()]);
+    chose_before_start(&dir, true);
     let first = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
     let handle = added(&first, never_finishing("restored")).await;
     let ih = handle.info_hash();
@@ -278,6 +280,7 @@ async fn only_the_wanted_torrent_is_announced_and_served() {
 
     let dir = fresh_dir("only-wanted");
     let _cleanup = Cleanup(vec![dir.clone()]);
+    chose_before_start(&dir, true);
     let engine = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
 
     // The idle one: added (its add is wanted, so it announces the port);
@@ -331,6 +334,7 @@ async fn a_bind_that_keeps_failing_wakes_no_torrent() {
 
     let dir = fresh_dir("storm");
     let _cleanup = Cleanup(vec![dir.clone()]);
+    chose_before_start(&dir, true);
     let engine = Engine::new_with_env(dir.clone(), EngineEnv { incoming_ports: port..port + 1, ..loopback_env() })
         .await
         .unwrap();
@@ -353,6 +357,31 @@ async fn a_bind_that_keeps_failing_wakes_no_torrent() {
     engine.apply_incoming().await;
     assert_eq!(engine.incoming_view().port, Some(port));
     assert_eq!(next_port(&mut ports).await, port);
+    drop(reader);
+    engine.session().stop().await;
+}
+
+/// A user who never chose gets [`INCOMING_DEFAULT`], whichever way it is
+/// set (the other tests choose explicitly, so they test the mechanics, not
+/// the default).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_who_never_chose_gets_the_default() {
+    let dir = fresh_dir("never-chose");
+    let _cleanup = Cleanup(vec![dir.clone()]);
+    let engine = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
+    assert_eq!(engine.torrent_settings().listen_choice, None, "no file: never chose");
+
+    let handle = added(&engine, never_finishing("never")).await;
+    let reader = read(&handle);
+    engine.apply_incoming().await;
+    let view = engine.incoming_view();
+    if INCOMING_DEFAULT {
+        assert_eq!(view.state, "open");
+        assert!(view.port.is_some());
+    } else {
+        assert_eq!((view.state, view.port), ("off", None));
+    }
+
     drop(reader);
     engine.session().stop().await;
 }
@@ -424,6 +453,7 @@ async fn a_damaged_or_unwritable_settings_file_never_opens_the_port() {
     std::fs::write(dir.join(SETTINGS_FILE), b"").unwrap();
     let restarted = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
     assert_eq!(restarted.torrent_settings().listen_choice, Some(false));
+    assert!(!restarted.torrent_settings().streaming_mode, "and streaming mode off: the sweeper keeps everything");
     restarted.apply_incoming().await;
     assert_eq!(restarted.incoming_view().state, "off");
     restarted.session().stop().await;
@@ -467,6 +497,7 @@ async fn trackers_hear_the_real_port_and_hear_again_when_it_changes() {
 
     let dir = fresh_dir("announce");
     let _cleanup = Cleanup(vec![dir.clone()]);
+    chose_before_start(&dir, true);
     let engine = Engine::new_with_env(dir.clone(), loopback_env()).await.unwrap();
     let handle = engine.add_blob(with_tracker(&never_finishing("announce"), &url), Pick::Files(vec![0])).await.unwrap();
     // The first announce already carries the port: the add opened it first.

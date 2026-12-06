@@ -90,17 +90,19 @@ const TORRENT_PREFS_VERSION: u64 = 2;
 /// - No file: nothing was ever chosen, the defaults apply.
 /// - A file that exists but cannot be read, is empty or is not JSON (a crash
 ///   mid-write by an older build, which wrote in place, or another program
-///   holding it): incoming connections are OFF, logged loudly, and streaming
-///   mode keeps its default. The file may hold a refusal this build cannot
-///   see, and only a refusal is safe to assume.
+///   holding it): incoming connections and streaming mode are both OFF,
+///   logged loudly. The file may hold a choice this build cannot see, so
+///   each reads as its safe side: no open port, and nothing swept from the
+///   cache (streaming mode deletes watched titles; a user who turned it off
+///   asked to keep them).
 pub fn read_torrent_settings(cache_dir: &Path) -> types::TorrentSettings {
     let path = cache_dir.join(TORRENT_PREFS_FILE);
     let unreadable = |why: String| {
         tracing::error!(
             path = %path.display(),
-            "torrent settings unreadable ({why}); incoming connections stay OFF until the setting is chosen again"
+            "torrent settings unreadable ({why}); incoming connections and streaming mode stay OFF until chosen again"
         );
-        types::TorrentSettings { listen_choice: Some(false), ..types::TorrentSettings::default() }
+        types::TorrentSettings { listen_choice: Some(false), streaming_mode: false, ..types::TorrentSettings::default() }
     };
     match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -3675,20 +3677,20 @@ mod tests {
         );
     }
 
-    /// A file that exists but cannot be used reads as incoming OFF, never as
-    /// the default: it may hold a refusal. Streaming mode keeps its default.
+    /// A file that exists but cannot be used reads as incoming OFF and
+    /// streaming mode OFF, never as the defaults: it may hold a refusal of
+    /// either, and OFF is the safe side of both (no open port; the sweeper
+    /// deletes nothing a user who turned streaming mode off asked to keep).
     #[test]
-    fn a_damaged_file_reads_as_incoming_off() {
+    fn a_damaged_file_reads_as_incoming_off_and_streaming_mode_off() {
         let dir = fresh_dir("damaged");
+        assert!(crate::types::default_streaming_mode(), "the default is ON, so OFF here is the damaged-file rule");
         for bytes in [&b""[..], b"{ not valid json", b"{\"version\":2,\"listenCho", b"null", b"[true]"] {
             std::fs::write(dir.join(TORRENT_PREFS_FILE), bytes).unwrap();
             let read = read_torrent_settings(&dir);
-            assert_eq!(
-                read,
-                TorrentSettings { listen_choice: Some(false), streaming_mode: crate::types::default_streaming_mode(), ..TorrentSettings::default() },
-                "{:?}",
-                String::from_utf8_lossy(bytes)
-            );
+            let what = String::from_utf8_lossy(bytes);
+            assert_eq!(read.listen_choice, Some(false), "{what:?}");
+            assert!(!read.streaming_mode, "{what:?}: streaming mode reads OFF");
             for default in DEFAULTS {
                 assert!(!read.listen_on_with(default));
             }

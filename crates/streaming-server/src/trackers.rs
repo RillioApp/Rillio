@@ -19,6 +19,7 @@
 //! between (DNS rebinding) is not stopped by this check; an IP literal is.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -29,9 +30,11 @@ use url::{Host, Url};
 pub const MAX_OWN_TRACKERS: usize = 32;
 /// A longer tracker url is refused. Real announce urls are well under 200.
 pub const MAX_TRACKER_URL_LEN: usize = 512;
-/// The longest the vetting waits on one name's resolution (all of a
-/// source's trackers resolve at once). A name not resolved by then is refused.
-pub const TRACKER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest the vetting of one source's trackers may take, all names
+/// together (they resolve at once): a fresh stream's add waits on it, so it
+/// bounds what the vetting can add to time-to-first-byte. A name not
+/// resolved by then is refused.
+pub const TRACKER_VET_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Which addresses a source's own trackers may point at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,19 +93,27 @@ fn check_ip(ip: IpAddr, reach: TrackerReach) -> Result<(), Refused> {
     Ok(())
 }
 
+/// The system resolver. `lookup_host` runs `getaddrinfo` on the blocking
+/// pool the engine's dials and file work share, and a timeout drops only the
+/// future, not the thread, which is why [`vetted`] resolves at most
+/// [`MAX_OWN_TRACKERS`] names per source.
+async fn system_resolve(name: String) -> std::io::Result<Vec<IpAddr>> {
+    // The port does not matter for the lookup.
+    Ok(tokio::net::lookup_host((name.as_str(), 0)).await?.map(|a| a.ip()).collect())
+}
+
 /// Every address the url's host stands for must be allowed.
-async fn check_destination(url: &Url, reach: TrackerReach) -> Result<(), Refused> {
+async fn check_destination<F, Fut>(url: &Url, reach: TrackerReach, resolve: &F) -> Result<(), Refused>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
+{
     match url.host() {
         None => Err(Refused::NoHost),
         Some(Host::Ipv4(v4)) => check_ip(IpAddr::V4(v4), reach),
         Some(Host::Ipv6(v6)) => check_ip(IpAddr::V6(v6), reach),
         Some(Host::Domain(name)) => {
-            // The port does not matter for the lookup.
-            let addrs: Vec<IpAddr> = tokio::net::lookup_host((name, 0))
-                .await
-                .map_err(|_| Refused::Unresolved)?
-                .map(|a| a.ip())
-                .collect();
+            let addrs = resolve(name.to_owned()).await.map_err(|_| Refused::Unresolved)?;
             if addrs.is_empty() {
                 return Err(Refused::Unresolved);
             }
@@ -114,40 +125,62 @@ async fn check_destination(url: &Url, reach: TrackerReach) -> Result<(), Refused
 /// One tracker's verdict, the network part included.
 pub async fn vet(raw: &str, reach: TrackerReach) -> Result<Url, Refused> {
     let url = check_form(raw)?;
-    check_destination(&url, reach).await?;
+    tokio::time::timeout(TRACKER_VET_DEADLINE, check_destination(&url, reach, &system_resolve))
+        .await
+        .unwrap_or(Err(Refused::Unresolved))?;
     Ok(url)
 }
 
 /// The source's own trackers that may be announced to, in its order: `dht:`
-/// sources and blanks skipped, `tracker:` prefixes removed, the ones in
-/// `always` (the engine's defaults, announced to anyway) and repeats
-/// (compared on the parsed, lowercased url) dropped, then each vetted, and
-/// the first [`MAX_OWN_TRACKERS`] allowed ones kept.
+/// sources and blanks skipped, `tracker:` prefixes removed, malformed ones,
+/// the ones in `always` (the engine's defaults, announced to anyway) and
+/// repeats (compared on the parsed, lowercased url) dropped, then the first
+/// [`MAX_OWN_TRACKERS`] of what is left vetted, all at once, within
+/// [`TRACKER_VET_DEADLINE`]. The rest are refused unresolved, so a source
+/// listing thousands costs at most [`MAX_OWN_TRACKERS`] lookups.
 pub async fn vetted(own: &[String], always: &[&str], reach: TrackerReach) -> Vec<String> {
+    vetted_with(own, always, reach, system_resolve).await
+}
+
+async fn vetted_with<F, Fut>(own: &[String], always: &[&str], reach: TrackerReach, resolve: F) -> Vec<String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
+{
     let always: HashSet<String> = always.iter().map(|t| t.to_ascii_lowercase()).collect();
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
+    let mut over_cap = 0usize;
     for raw in own {
         let Some(tracker) = as_tracker(raw) else { continue };
         match check_form(tracker) {
             Err(why) => tracing::warn!("tracker {tracker:.80}: refused ({why:?})"),
             Ok(url) => {
                 let key = url.as_str().to_ascii_lowercase();
-                if !always.contains(&key) && seen.insert(key) {
+                if always.contains(&key) || !seen.insert(key) {
+                    continue;
+                }
+                if candidates.len() < MAX_OWN_TRACKERS {
                     candidates.push((tracker.to_owned(), url));
+                } else {
+                    over_cap += 1;
                 }
             }
         }
     }
+    if over_cap > 0 {
+        tracing::warn!("{over_cap} trackers past the first {MAX_OWN_TRACKERS}: refused ({:?})", Refused::OverCap);
+    }
+    let deadline = tokio::time::Instant::now() + TRACKER_VET_DEADLINE;
+    let resolve = &resolve;
     let verdicts = futures_util::future::join_all(candidates.iter().map(|(_, url)| async move {
-        tokio::time::timeout(TRACKER_RESOLVE_TIMEOUT, check_destination(url, reach))
+        tokio::time::timeout_at(deadline, check_destination(url, reach, resolve))
             .await
             .unwrap_or(Err(Refused::Unresolved))
     }))
     .await;
     let mut kept = Vec::new();
     for ((tracker, _), verdict) in candidates.into_iter().zip(verdicts) {
-        let verdict = verdict.and_then(|()| if kept.len() < MAX_OWN_TRACKERS { Ok(()) } else { Err(Refused::OverCap) });
         match verdict {
             Ok(()) => kept.push(tracker),
             Err(why) => tracing::warn!("tracker {tracker:.80}: refused ({why:?})"),
@@ -246,6 +279,50 @@ mod tests {
         let own: Vec<String> = (0..MAX_OWN_TRACKERS + 8).map(|i| format!("udp://93.184.216.34:{}/announce", 1000 + i)).collect();
         let kept = vetted(&own, &[], TrackerReach::Public).await;
         assert_eq!(kept, own[..MAX_OWN_TRACKERS].to_vec(), "the first ones, in order");
+    }
+
+    /// A resolver stub: records every name asked, answers a public address,
+    /// and never answers a name starting with `slow`.
+    fn recording_resolver(
+        asked: &std::sync::Mutex<Vec<String>>,
+    ) -> impl Fn(String) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send>> + '_ {
+        move |name: String| {
+            asked.lock().unwrap().push(name.clone());
+            Box::pin(async move {
+                if name.starts_with("slow") {
+                    std::future::pending::<()>().await;
+                }
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thousand_trackers_cost_at_most_the_cap_in_lookups() {
+        let own: Vec<String> = (0..1000).map(|i| format!("tracker:udp://t{i}.example:80/announce")).collect();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let kept = vetted_with(&own, &[], TrackerReach::Public, recording_resolver(&asked)).await;
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(asked.len(), MAX_OWN_TRACKERS, "only the capped candidates are resolved");
+        let first: Vec<String> = (0..MAX_OWN_TRACKERS).map(|i| format!("t{i}.example")).collect();
+        assert_eq!(asked, first, "the first ones, in order");
+        let expected: Vec<String> = own[..MAX_OWN_TRACKERS].iter().map(|t| t["tracker:".len()..].to_owned()).collect();
+        assert_eq!(kept, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_not_resolved_by_the_deadline_is_refused_and_the_rest_are_kept() {
+        let own = vec![
+            "udp://fast1.example:80/announce".to_owned(),
+            "udp://slow.example:80/announce".to_owned(),
+            "udp://fast2.example:80/announce".to_owned(),
+        ];
+        let asked = std::sync::Mutex::new(Vec::new());
+        let started = tokio::time::Instant::now();
+        let kept = vetted_with(&own, &[], TrackerReach::Public, recording_resolver(&asked)).await;
+        assert_eq!(kept, vec![own[0].clone(), own[2].clone()]);
+        // Paused time: the vetting ended exactly at the one shared deadline.
+        assert_eq!(started.elapsed(), TRACKER_VET_DEADLINE);
     }
 
     #[tokio::test]

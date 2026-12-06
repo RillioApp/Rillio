@@ -106,4 +106,5 @@ required-features = ["probe"]
 [dev-dependencies]
 # Oracle-diff harness + hermetic local origins for proxy tests.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+# test-util: paused time, so a deadline is tested without waiting on the clock.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "test-util"] }
