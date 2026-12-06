@@ -389,7 +389,8 @@ fn worker(job: Job) {
 /// audio the shadow could not, so this stream's audio never will: the run
 /// ends with the error and the engine gives the card back. A region that is
 /// not here yet (a torrent) stalls the player too, and a paused player does
-/// not move, so neither ever ends the run.
+/// not move, so neither ever ends the run. Only hard failures count; a
+/// timeout (audio not downloaded yet) never does ([`DecodeFailure`]).
 #[derive(Default)]
 struct DecodeWatch {
     decoded_any: bool,
@@ -433,11 +434,32 @@ impl DecodeWatch {
     }
 }
 
+/// Why a decode failed (review 3 R3-P3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeFailure {
+    /// mpv neither finished nor failed in time: the audio is not downloaded
+    /// yet. On a torrent only just faster than playback the player plays on
+    /// while the shadow times out, so this never counts toward the give-up.
+    Timeout,
+    /// mpv reported an error, or no valid WAV came back.
+    Hard,
+}
+
+impl DecodeFailure {
+    fn of(error: &str) -> Self {
+        if error == crate::autosync::DECODE_TIMED_OUT {
+            DecodeFailure::Timeout
+        } else {
+            DecodeFailure::Hard
+        }
+    }
+}
+
 /// A chunk failed to decode with the playhead at `playhead_ms`: it waits
 /// `RETRY_AFTER` before `next_chunk` hands it out again. True when the run
 /// should end instead ([`DecodeWatch`]).
-fn decode_failed(inner: &mut Inner, watch: &mut DecodeWatch, chunk: u32, playhead_ms: i64) -> bool {
-    if watch.failed(playhead_ms) {
+fn decode_failed(inner: &mut Inner, watch: &mut DecodeWatch, chunk: u32, kind: DecodeFailure, playhead_ms: i64) -> bool {
+    if kind == DecodeFailure::Hard && watch.failed(playhead_ms) {
         return true;
     }
     inner.retry_after.insert(chunk, Instant::now() + RETRY_AFTER);
@@ -635,7 +657,7 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
             tracing::debug!("transcribe: chunk {chunk} decode: {e}");
             let playhead_ms = crate::shell::player_time_pos(app).map_or(0, |s| (s * 1000.0) as i64);
             let give_up = match arc.lock() {
-                Ok(mut inner) => decode_failed(&mut inner, &mut stats.decodes, chunk, playhead_ms),
+                Ok(mut inner) => decode_failed(&mut inner, &mut stats.decodes, chunk, DecodeFailure::of(&e), playhead_ms),
                 Err(_) => return Err("transcribe: poisoned".into()),
             };
             if give_up {
@@ -1076,9 +1098,14 @@ mod tests {
     /// The worker's loop with a decode that always fails: each step reads the
     /// playhead (`playhead_ms(step)`), asks `next_chunk` for work the way
     /// `run` does, and reports the failure the way `transcribe_chunk` does.
-    /// `decoded_once`: one chunk decoded before the failures began. Returns
-    /// the step the run gave up at, if it did.
+    /// `decoded_once`: one chunk decoded before the failures began. Every
+    /// decode fails hard. Returns the step the run gave up at, if it did.
     fn drive_undecodable(steps: u32, playhead_ms: impl Fn(u32) -> i64, decoded_once: bool) -> Option<u32> {
+        drive_failing(steps, playhead_ms, decoded_once, DecodeFailure::Hard)
+    }
+
+    /// [`drive_undecodable`] with every decode failing as `kind`.
+    fn drive_failing(steps: u32, playhead_ms: impl Fn(u32) -> i64, decoded_once: bool, kind: DecodeFailure) -> Option<u32> {
         let mut inner = Inner { end_chunk: Some(60), ..Inner::default() };
         let mut watch = DecodeWatch::default();
         if decoded_once {
@@ -1088,7 +1115,7 @@ mod tests {
             let playhead = playhead_ms(step);
             let first = (playhead / CHUNK_MS) as u32;
             if let Some(chunk) = inner.next_chunk(first) {
-                if decode_failed(&mut inner, &mut watch, chunk, playhead) {
+                if decode_failed(&mut inner, &mut watch, chunk, kind, playhead) {
                     return Some(step);
                 }
             }
@@ -1116,6 +1143,19 @@ mod tests {
         let seek_then_stall = |step: u32| if step < 10 { 0 } else { 600_000 };
         assert_eq!(drive_undecodable(500, seek_then_stall, false), None, "a seek is not playing");
         assert_eq!(drive_undecodable(120, |step| step as i64 * 1000, true), None, "decoded once");
+    }
+
+    /// Review 3 R3-P3: on a torrent that downloads only just faster than
+    /// playback the shadow decode times out while the player plays on. Only
+    /// timeouts, however long the player plays, never end the run; the
+    /// timeout text is the one `decode_pcm` returns.
+    #[test]
+    fn decode_timeouts_while_the_player_plays_on_never_end_the_run() {
+        assert_eq!(DecodeFailure::of(crate::autosync::DECODE_TIMED_OUT), DecodeFailure::Timeout);
+        assert_eq!(DecodeFailure::of("autosync: decode failed: unrecognized file format"), DecodeFailure::Hard);
+        assert_eq!(DecodeFailure::of("autosync: not a WAV (0 bytes)"), DecodeFailure::Hard);
+        let playing = |step: u32| step as i64 * 1000;
+        assert_eq!(drive_failing(600, playing, false, DecodeFailure::Timeout), None, "timeouts only");
     }
 
     /// Review 1 P3-1: a worker that dies by a panic still frees its slot, so
