@@ -1,7 +1,7 @@
 // Copyright (C) 2017-2023 Smart code 203358507
 
 import React from 'react';
-import { useParams, useNavigate } from 'react-router';
+import { useParams, useNavigate, useLocation } from 'react-router';
 import { useSearchParams } from 'react-router-dom';
 import debounce from 'lodash.debounce';
 import { useTranslation } from 'react-i18next';
@@ -245,6 +245,11 @@ const Player = () => {
         }
         navigate(`/metadetails/${segments.join('/')}`);
     }, [type, id, videoId, navigate]);
+    // An episode pick that played the recommended stream on its own
+    // (StreamsList's auto-pick) marks the navigation; only then is the
+    // "Choose another source" pill offered while it loads.
+    const location = useLocation();
+    const autoPicked = (location.state as { autoPicked?: unknown } | null)?.autoPicked === true;
 
     const overlayHidden = React.useMemo(() => {
         // Hides while PAUSED too (paused !== null only guards the not-yet-loaded
@@ -1168,6 +1173,7 @@ const Player = () => {
                         connectionSlow={slowDownload.connectionSlow}
                         onTryDifferentSource={onTryDifferentSource}
                         incomingChoice={incomingChoice}
+                        onChooseSource={autoPicked ? onTryDifferentSource : undefined}
                     />
                     :
                     null

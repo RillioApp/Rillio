@@ -43,7 +43,17 @@ type Props = {
     // Offered beside "Try a different source" when incoming connections are
     // off by the user's (or the default's) choice, not by a proxy.
     incomingChoice?: IncomingChoice,
+    // Set when this stream was picked automatically (an episode pick plays
+    // the recommended stream): the streams list stays one quiet click away
+    // the whole time it loads, not only once it is found to be slow.
+    onChooseSource?: () => void,
 };
+
+// The panel's action pills share one shape; only the colour says which one
+// is the suggestion (accent) and which are quiet alternatives.
+const PILL = 'rounded-full px-4 py-2 text-sm font-semibold transition hover:brightness-110 disabled:opacity-60';
+const PILL_PRIMARY = cn(PILL, 'bg-accent text-bg');
+const PILL_QUIET = cn(PILL, 'bg-surface-hover text-fg');
 
 // Pre-playback status panel for torrent streams. When a torrent has been added
 // but playback has not started yet, the bare pulsing logo does not explain why,
@@ -51,7 +61,7 @@ type Props = {
 // how much has downloaded, the current speed, and how many peers we are pulling
 // from. All stats are optional-chained with defaults, so missing stats fall
 // back to a plain "Buffering" without numbers rather than crashing.
-const Buffering = forwardRef<HTMLDivElement, Props>(({ className, logo, title, progress, infoHash, loaded, hasStatistics, peers, speed, completed, escalated, connectionSlow, onTryDifferentSource, incomingChoice }, ref) => {
+const Buffering = forwardRef<HTMLDivElement, Props>(({ className, logo, title, progress, infoHash, loaded, hasStatistics, peers, speed, completed, escalated, connectionSlow, onTryDifferentSource, incomingChoice, onChooseSource }, ref) => {
     const { t } = useTranslation();
     // 'idle': not asked here; 'pending': the choice is on its way; 'done': the
     // server took it, so its real state is shown instead of the offer.
@@ -102,6 +112,23 @@ const Buffering = forwardRef<HTMLDivElement, Props>(({ className, logo, title, p
         'Your internet connection looks slow, so this may not improve with another source. Improving your connection will help.'
         :
         'This source is downloading slowly. Try a different source.';
+
+    const showIncomingButton = incomingPhase !== 'done' && (offerIncoming || incomingPhase === 'pending');
+    // Quiet and there the whole time an auto-picked stream loads. Once the
+    // download escalates, the accent "Try a different source" does the same
+    // thing louder, so this pill steps aside instead of doubling it.
+    const chooseSourceRow = typeof onChooseSource === 'function' && !loaded && escalated !== true ?
+        <div className="pointer-events-auto mt-1 flex flex-wrap items-center justify-center gap-2">
+            <button
+                type="button"
+                onClick={onChooseSource}
+                className={PILL_QUIET}
+            >
+                {t('PLAYER_CHOOSE_ANOTHER_SOURCE')}
+            </button>
+        </div>
+        :
+        null;
 
     return (
         <div ref={ref} className={cn('flex items-center justify-center', className)}>
@@ -158,48 +185,65 @@ const Buffering = forwardRef<HTMLDivElement, Props>(({ className, logo, title, p
                                     <div className="text-xs leading-relaxed text-warning">
                                         {escalatedMessage}
                                     </div>
-                                    <button
-                                        type="button"
-                                        onClick={onTryDifferentSource}
-                                        className="rounded-full bg-accent px-4 py-2 text-sm font-semibold text-bg transition hover:brightness-110"
-                                    >
-                                        Try a different source
-                                    </button>
+                                    <div className="flex flex-wrap items-center justify-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={onTryDifferentSource}
+                                            className={PILL_PRIMARY}
+                                        >
+                                            Try a different source
+                                        </button>
+                                        {
+                                            showIncomingButton ?
+                                                <button
+                                                    type="button"
+                                                    onClick={onLetPeersConnect}
+                                                    disabled={incomingPhase === 'pending'}
+                                                    className={PILL_QUIET}
+                                                >
+                                                    {t('SETTINGS_INCOMING')}
+                                                </button>
+                                                :
+                                                null
+                                        }
+                                    </div>
                                     {
                                         incomingPhase === 'done' && incomingChoice?.incoming ?
                                             <div className="text-xs leading-relaxed text-fg">
                                                 {incomingStatusText(t, incomingChoice.incoming)}
                                             </div>
                                             :
-                                            offerIncoming || incomingPhase === 'pending' ?
-                                                <div className="flex flex-col items-center gap-1.5">
-                                                    <button
-                                                        type="button"
-                                                        onClick={onLetPeersConnect}
-                                                        disabled={incomingPhase === 'pending'}
-                                                        className="rounded-full bg-surface-hover px-4 py-2 text-sm font-semibold text-fg transition hover:brightness-110 disabled:opacity-60"
-                                                    >
-                                                        {t('SETTINGS_INCOMING')}
-                                                    </button>
-                                                    <div className="text-xs leading-relaxed text-fg-subtle">
-                                                        {t('PLAYER_INCOMING_EXPLAIN')}
-                                                    </div>
+                                            showIncomingButton ?
+                                                <div className="text-xs leading-relaxed text-fg-subtle">
+                                                    {t('PLAYER_INCOMING_EXPLAIN')}
                                                 </div>
                                                 :
                                                 null
                                     }
                                 </div>
                                 :
-                                slow ?
-                                    <div className="text-xs leading-relaxed text-warning">
-                                        This source is downloading slowly, playback will start once enough has buffered.
-                                    </div>
-                                    :
-                                    null
+                                <>
+                                    {
+                                        slow ?
+                                            <div className="text-xs leading-relaxed text-warning">
+                                                This source is downloading slowly, playback will start once enough has buffered.
+                                            </div>
+                                            :
+                                            null
+                                    }
+                                    {chooseSourceRow}
+                                </>
                         }
                     </div>
                     :
-                    null
+                    chooseSourceRow !== null ?
+                        // A direct (non-torrent) stream has no status panel,
+                        // only the pill, at the same place.
+                        <div className="absolute bottom-[16%] left-1/2 -translate-x-1/2">
+                            {chooseSourceRow}
+                        </div>
+                        :
+                        null
             }
         </div>
     );
