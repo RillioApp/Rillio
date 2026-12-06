@@ -143,7 +143,9 @@ const OptionsMenu = memo(forwardRef<HTMLDivElement, Props>(function OptionsMenu(
 
     const downloadToCache = useCacheDownload();
     const onKeepInCacheClick = useCallback(() => {
-        downloadToCache(stream);
+        // A failure was already logged and shown by useCacheDownload's own
+        // toast; there is nothing more for this button to do with it.
+        downloadToCache(stream)?.catch(() => undefined);
     }, [downloadToCache, stream]);
 
     const onDownloadSubtitlesClick = useCallback(() => {

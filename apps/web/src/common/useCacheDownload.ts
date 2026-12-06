@@ -9,12 +9,19 @@ import { serverFetch } from 'rillio/common/serverFetch';
 // "Download to cache": ask the local streaming server to fetch a torrent
 // stream in the background and PIN it (the cache sweeper never evicts pinned
 // torrents) - watch-later without having to stream it now. Returns a callback
-// that accepts a stream-like object ({ infoHash, fileIdx? }) and reports
-// whether it could act on it (false = not a torrent stream / no server).
+// that accepts a stream-like object ({ infoHash, fileIdx? }). It answers null
+// when it could not act (not a torrent stream / no server), otherwise a
+// promise of the file the server fetches, rejected with the reason when the
+// request failed. `quiet` leaves the started/failed toasts to the caller (the
+// next-episode preload words its own); the not-a-torrent toast always shows.
+// (Not exported: this module is `export =`, which allows no other export.)
+type CacheDownloadStarted = { fileIdx: number };
+
 const useCacheDownload = () => {
     const profile = useProfile();
     const toast = useToast();
-    return React.useCallback((stream: any): boolean => {
+    return React.useCallback((stream: any, options: { quiet?: boolean } = {}): Promise<CacheDownloadStarted> | null => {
+        const quiet = options.quiet === true;
         const serverUrl = profile.settings.streamingServerUrl;
         if (!stream || typeof stream.infoHash !== 'string' || typeof serverUrl !== 'string') {
             // FAIL LOUD. This used to return false in silence, so a caller handed an
@@ -30,41 +37,50 @@ const useCacheDownload = () => {
                     'This source is not a torrent.',
                 timeout: 4000,
             });
-            return false;
+            return null;
         }
         const body: { infoHash: string; fileIdx?: number } = { infoHash: stream.infoHash };
         if (typeof stream.fileIdx === 'number') {
             body.fileIdx = stream.fileIdx;
         }
-        serverFetch(new URL('cache/download', serverUrl), {
+        return serverFetch(new URL('cache/download', serverUrl), {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(body),
         })
-            .then((resp) => {
+            .then(async (resp) => {
                 if (!resp.ok) {
                     throw new Error(`cache/download responded ${resp.status}`);
                 }
-                toast.show({
-                    type: 'success',
-                    title: 'Downloading to cache',
-                    message: 'Track progress on the Cache page.',
-                    timeout: 4000,
-                });
+                const answer = await resp.json();
+                if (typeof answer?.fileIdx !== 'number') {
+                    throw new Error(`cache/download answered no fileIdx: ${JSON.stringify(answer)}`);
+                }
+                if (!quiet) {
+                    toast.show({
+                        type: 'success',
+                        title: 'Downloading to cache',
+                        message: 'Track progress on the Cache page.',
+                        timeout: 4000,
+                    });
+                }
                 // A new download is live: light the top-nav dot now rather than on
                 // that hook's next lazy tick.
                 notifyCacheChanged();
+                return { fileIdx: answer.fileIdx };
             })
             .catch((error) => {
                 console.error('cache/download failed', error);
-                toast.show({
-                    type: 'error',
-                    title: 'Download failed to start',
-                    message: 'The streaming service is not reachable.',
-                    timeout: 4000,
-                });
+                if (!quiet) {
+                    toast.show({
+                        type: 'error',
+                        title: 'Download failed to start',
+                        message: 'The streaming service is not reachable.',
+                        timeout: 4000,
+                    });
+                }
+                throw error;
             });
-        return true;
     }, [profile.settings.streamingServerUrl]);
 };
 
