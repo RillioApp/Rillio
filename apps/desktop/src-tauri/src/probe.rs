@@ -5,9 +5,11 @@
 //!
 //! Two callers, one read ([`read`]):
 //! - [`stream_info`], the stream info window: the viewer's click, like Play,
-//!   so no setting gates it. Its torrent stays after the read (Play from the
-//!   window plays it with no second add or metadata fetch) and goes when the
-//!   window closes ([`stream_info_close`]) unless the viewer played it.
+//!   so no setting gates it. Its torrent stays after the read, PAUSED (Play
+//!   from the window plays it with no second add or metadata fetch, and
+//!   resumes it), and goes when the window closes ([`stream_info_close`]),
+//!   whatever the read was doing. Play makes it the viewer's
+//!   ([`stream_info_play`]): an ordinary download from then on, in the Cache.
 //! - [`colour_probe`], the picker's automatic probe: only while the viewer
 //!   turned "Check HDR before playing" on (the engine refuses it otherwise),
 //!   one at a time ([`AUTO`]; a probe joins a swarm the viewer did not choose
@@ -15,20 +17,27 @@
 //!   cancelled by any play ([`cancel`]): it never competes with playback. Its
 //!   torrent goes when the read ends.
 //!
+//! Who holds a probe torrent is the engine's business
+//! ([`Engine::probe_claim`]): each read claims it, every claim is released,
+//! and the torrent goes with its last holder (the window and the automatic
+//! probe never tear down each other's torrent). A play of it adopts it under
+//! the same lock a release removes under, so a release never removes a
+//! torrent being played.
+//!
 //! Every read is time-boxed ([`PROBE_TIMEOUT`]); past it the answer is a
 //! timeout, logged once, never a user error. A probe torrent is hidden from
 //! the cache, never counted as played or watched (the headless open neither
-//! adopts nor touches it, [`crate::stream_cb::ProbeSources`]), and removed with
-//! its bytes through the engine's own removal. A torrent already in the cache
-//! is never added, adopted or removed: the automatic probe leaves it alone,
-//! the info window only reads it.
+//! adopts nor touches it, [`crate::stream_cb::ProbeSources`]), lives in a
+//! folder of its own, and is removed with its bytes through the engine's own
+//! removal. A torrent already in the cache is never added, adopted or
+//! removed: the automatic probe leaves it alone, the info window only reads it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rillio_streaming_server::colour::{ColourRecord, Evidence};
-use rillio_streaming_server::engine::{ProbeAsk, ProbeStart};
+use rillio_streaming_server::engine::{ProbeAsk, ProbeClaim};
 use rillio_streaming_server::Engine;
 use serde::Serialize;
 use tauri::Emitter;
@@ -50,11 +59,25 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// cancelled read keeps going before it lets go.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
+/// The most of a stream's own trackers the IPC passes on (the engine keeps
+/// fewer, see `PROBE_TRACKERS_MAX` there).
+const TRACKERS_MAX: usize = 64;
+
 /// The automatic probe running now, if any: its cancel flag.
 static AUTO: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
-/// The info window's read running now, if any: its torrent and cancel flag.
-static INFO: Mutex<Option<(String, Arc<AtomicBool>)>> = Mutex::new(None);
+/// The info window's read: its torrent, the flag that ends the read, and
+/// (once the read is over and kept its torrent for Play) its claim.
+struct Window {
+    info_hash: String,
+    cancelled: Arc<AtomicBool>,
+    claim: Option<ProbeClaim>,
+}
+
+/// The one info window's read, if any. Every way out of it (the read
+/// ending, the window closing, Play, a new read) goes through this lock, so
+/// exactly one of them lets the claim go.
+static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 
 /// How a read ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -135,6 +158,17 @@ fn store_key(info_hash: &str, file_idx: i64) -> Result<String, String> {
         .ok_or_else(|| format!("{info_hash}/{file_idx} is not a torrent file"))
 }
 
+/// The stream's own trackers as the web sends them (its sources), bounded.
+/// The engine keeps only tracker urls and says what it left out.
+fn bounded(trackers: Option<Vec<String>>) -> Vec<String> {
+    let mut trackers = trackers.unwrap_or_default();
+    if trackers.len() > TRACKERS_MAX {
+        tracing::warn!("probe: the stream lists {} trackers; passing on the first {TRACKERS_MAX}", trackers.len());
+        trackers.truncate(TRACKERS_MAX);
+    }
+    trackers
+}
+
 fn files_of(engine: &Engine, info_hash: &str, file_idx: i64) -> Vec<FileEntry> {
     let Some(handle) = engine.get(info_hash) else { return vec![] };
     let played = usize::try_from(file_idx).ok().or_else(|| engine.main_file(info_hash));
@@ -145,12 +179,18 @@ fn files_of(engine: &Engine, info_hash: &str, file_idx: i64) -> Vec<FileEntry> {
 }
 
 /// The picker's automatic probe of one torrent file (`file_idx` -1: the
-/// stream that names no file).
+/// stream that names no file). `trackers`: the stream's own.
 #[tauri::command]
-pub async fn colour_probe(app: tauri::AppHandle, info_hash: String, file_idx: i64) -> Result<ProbeAnswer, String> {
+pub async fn colour_probe(
+    app: tauri::AppHandle,
+    info_hash: String,
+    file_idx: i64,
+    trackers: Option<Vec<String>>,
+) -> Result<ProbeAnswer, String> {
     let started = Instant::now();
     let key = store_key(&info_hash, file_idx)?;
     let info_hash = info_hash.to_ascii_lowercase();
+    let trackers = bounded(trackers);
     let server = server(&app)?;
     if let Some(record) = server.engine.colour().get(&key)? {
         return Ok(ProbeAnswer { record: Some(record), ..ProbeAnswer::new(Outcome::Known, started) });
@@ -170,9 +210,14 @@ pub async fn colour_probe(app: tauri::AppHandle, info_hash: String, file_idx: i6
         .spawn({
             let runtime = runtime.clone();
             async move {
-                let answer = read(&engine, runtime, &info_hash, file_idx, ProbeAsk::Automatic, &cancelled, started, |_| {}).await;
+                let claim = match engine.probe_claim(&info_hash, ProbeAsk::Automatic).await {
+                    Ok(Some(claim)) => claim,
+                    Ok(None) => return ProbeAnswer::new(Outcome::InCache, started),
+                    Err(e) => return failed(started, format!("probe: claiming {info_hash} failed: {e:#}")),
+                };
+                let answer = read(&engine, runtime, &info_hash, file_idx, Some(&claim), &trackers, &cancelled, started, |_| {}).await;
                 // The automatic probe keeps nothing.
-                release(&engine, &info_hash).await;
+                release(&engine, &claim).await;
                 answer
             }
         })
@@ -185,11 +230,19 @@ pub async fn colour_probe(app: tauri::AppHandle, info_hash: String, file_idx: i6
 /// The stream info window: what the store knows of this torrent file, or
 /// (none known, or `refresh`) what a read of it finds now. Emits
 /// `stream-info-stage` (`connecting`, then `reading`) as the read goes.
+/// `trackers`: the stream's own.
 #[tauri::command]
-pub async fn stream_info(app: tauri::AppHandle, info_hash: String, file_idx: i64, refresh: bool) -> Result<ProbeAnswer, String> {
+pub async fn stream_info(
+    app: tauri::AppHandle,
+    info_hash: String,
+    file_idx: i64,
+    refresh: bool,
+    trackers: Option<Vec<String>>,
+) -> Result<ProbeAnswer, String> {
     let started = Instant::now();
     let key = store_key(&info_hash, file_idx)?;
     let info_hash = info_hash.to_ascii_lowercase();
+    let trackers = bounded(trackers);
     let server = server(&app)?;
     if !refresh {
         // A read with mpv's report opens at once; one from before the report
@@ -203,14 +256,15 @@ pub async fn stream_info(app: tauri::AppHandle, info_hash: String, file_idx: i64
         }
     }
     let cancelled = Arc::new(AtomicBool::new(false));
-    {
-        let mut info = INFO.lock().unwrap_or_else(|e| e.into_inner());
-        // One window, one read: a new ask ends the one before (its own
-        // path releases its torrent).
-        if let Some((_, flag)) = info.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        *info = Some((info_hash.clone(), cancelled.clone()));
+    // One window, one read: this one ends the one before. That read's claim
+    // is let go only after this read claimed, so "Read again" of the same
+    // file keeps its torrent (this claim takes the window's slot).
+    let previous = WINDOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(Window { info_hash: info_hash.clone(), cancelled: cancelled.clone(), claim: None });
+    if let Some(previous) = &previous {
+        previous.cancelled.store(true, Ordering::SeqCst);
     }
     // The viewer's read goes first: an automatic probe would only compete.
     cancel();
@@ -225,65 +279,154 @@ pub async fn stream_info(app: tauri::AppHandle, info_hash: String, file_idx: i64
             }
         }
     };
-    let answer = runtime
+    runtime
         .spawn({
             let runtime = runtime.clone();
-            let cancelled = cancelled.clone();
             async move {
-                let mut answer = read(&engine, runtime, &info_hash, file_idx, ProbeAsk::Viewer, &cancelled, started, stage).await;
-                if answer.outcome == Outcome::Probed {
-                    // Kept for Play; the window's close releases it.
+                let claimed = engine.probe_claim(&info_hash, ProbeAsk::Viewer).await;
+                if let Some(claim) = previous.and_then(|p| p.claim) {
+                    release(&engine, &claim).await;
+                }
+                let claim = match claimed {
+                    Ok(claim) => claim,
+                    Err(e) => {
+                        let answer = failed(started, format!("stream info: claiming {info_hash} failed: {e:#}"));
+                        leave_window(&cancelled);
+                        return answer;
+                    }
+                };
+                let mut answer =
+                    read(&engine, runtime, &info_hash, file_idx, claim.as_ref(), &trackers, &cancelled, started, stage).await;
+                if answer.outcome == Outcome::Probed || claim.is_none() {
                     answer.files = files_of(&engine, &info_hash, file_idx);
-                } else {
-                    release(&engine, &info_hash).await;
+                }
+                if let Some(claim) = claim {
+                    // Kept for Play when the read worked and the window is
+                    // still this read's; let go otherwise (closed, replaced,
+                    // or nothing to play).
+                    let keep = answer.outcome == Outcome::Probed;
+                    let unkept = {
+                        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                        match window.as_mut() {
+                            Some(w) if Arc::ptr_eq(&w.cancelled, &cancelled) && keep => {
+                                w.claim = Some(claim);
+                                None
+                            }
+                            _ => Some(claim),
+                        }
+                    };
+                    if let Some(claim) = unkept {
+                        release(&engine, &claim).await;
+                    }
                 }
                 answer
             }
         })
         .await
-        .map_err(|e| format!("stream info: the read task died: {e}"));
-    let mut info = INFO.lock().unwrap_or_else(|e| e.into_inner());
-    if info.as_ref().is_some_and(|(_, flag)| Arc::ptr_eq(flag, &cancelled)) {
-        *info = None;
-    }
-    answer
+        .map_err(|e| format!("stream info: the read task died: {e}"))
 }
 
-/// The info window closed: end its read if it still runs (that read releases
-/// its own torrent once its add has finished), otherwise release the torrent
-/// now. A torrent the viewer played meanwhile is theirs and stays; one that
-/// was in the cache before was never a probe and stays.
+/// This read's window entry goes (it has nothing kept).
+fn leave_window(cancelled: &Arc<AtomicBool>) {
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if window.as_ref().is_some_and(|w| Arc::ptr_eq(&w.cancelled, cancelled)) {
+        *window = None;
+    }
+}
+
+/// The window's entry for `info_hash`, taken out, its read told to stop.
+fn take_window(info_hash: &str) -> Option<Window> {
+    let taken = {
+        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        if window.as_ref().is_some_and(|w| w.info_hash == info_hash) {
+            window.take()
+        } else {
+            None
+        }
+    };
+    if let Some(w) = &taken {
+        w.cancelled.store(true, Ordering::SeqCst);
+    }
+    taken
+}
+
+/// The info window closed: its read stops, and its torrent goes (unless
+/// played meanwhile, or in the cache before), whatever the read was doing.
+/// A read still running lets go of its own claim as it ends (it finds the
+/// window gone); a read already over left its claim here.
 #[tauri::command]
 pub async fn stream_info_close(app: tauri::AppHandle, info_hash: String) -> Result<(), String> {
     let info_hash = info_hash.to_ascii_lowercase();
-    {
-        let info = INFO.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((running, flag)) = info.as_ref() {
-            if *running == info_hash {
-                flag.store(true, Ordering::SeqCst);
-                return Ok(());
-            }
-        }
-    }
+    let Some(window) = take_window(&info_hash) else { return Ok(()) };
+    let Some(claim) = window.claim else { return Ok(()) };
     let server = server(&app)?;
     let engine = server.engine.clone();
     server
         .runtime
-        .spawn(async move { release(&engine, &info_hash).await })
+        .spawn(async move { release(&engine, &claim).await })
         .await
         .map_err(|e| format!("stream info: the release task died: {e}"))
 }
 
-/// The one read both callers share: add the torrent for the probe (or find
-/// it in the cache), open its file headless, wait for mpv's report, and
-/// remember what it says. Releasing is the caller's.
+/// Play from the info window: the torrent is the viewer's now (an ordinary
+/// download, shown in the Cache), resumed if its read paused it. Any read
+/// still running stops; its claim then lets go of nothing.
+#[tauri::command]
+pub async fn stream_info_play(app: tauri::AppHandle, info_hash: String) -> Result<(), String> {
+    let info_hash = info_hash.to_ascii_lowercase();
+    if info_hash.len() != 40 || !info_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{info_hash} is not an infohash"));
+    }
+    let window = take_window(&info_hash);
+    let server = server(&app)?;
+    let engine = server.engine.clone();
+    server
+        .runtime
+        .spawn(async move {
+            let adopted = engine.adopt(&info_hash).await.map_err(|e| format!("stream info: {e:#}"));
+            // Adopted: this lets go of nothing. Not adopted: the window's hold
+            // still ends here (the play adds the torrent its own way).
+            if let Some(claim) = window.and_then(|w| w.claim) {
+                release(&engine, &claim).await;
+            }
+            adopted
+        })
+        .await
+        .map_err(|e| format!("stream info: the play task died: {e}"))?
+}
+
+/// The one read both callers share: fetch the claimed torrent (or, with no
+/// claim, read the cached one where it is), open its file headless, wait for
+/// mpv's report, and remember what it says. Releasing the claim is the
+/// caller's; telling the engine the read is over (which pauses a probe
+/// torrent nobody reads any more) is done here, whatever the outcome.
 #[allow(clippy::too_many_arguments)]
 async fn read(
     engine: &Engine,
     runtime: tokio::runtime::Handle,
     info_hash: &str,
     file_idx: i64,
-    asked: ProbeAsk,
+    claim: Option<&ProbeClaim>,
+    trackers: &[String],
+    cancelled: &Arc<AtomicBool>,
+    started: Instant,
+    stage: impl Fn(&str),
+) -> ProbeAnswer {
+    let answer = read_claimed(engine, runtime, info_hash, file_idx, claim, trackers, cancelled, started, stage).await;
+    if let Some(claim) = claim {
+        engine.probe_read_done(claim).await;
+    }
+    answer
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_claimed(
+    engine: &Engine,
+    runtime: tokio::runtime::Handle,
+    info_hash: &str,
+    file_idx: i64,
+    claim: Option<&ProbeClaim>,
+    trackers: &[String],
     cancelled: &Arc<AtomicBool>,
     started: Instant,
     stage: impl Fn(&str),
@@ -291,55 +434,47 @@ async fn read(
     let deadline = tokio::time::Instant::from_std(started + PROBE_TIMEOUT);
     let requested = usize::try_from(file_idx).ok();
     stage("connecting");
-    let mut add = tokio::spawn({
-        let engine = engine.clone();
-        let info_hash = info_hash.to_owned();
-        async move { engine.probe_add(&info_hash, requested, asked).await }
-    });
-    // The add, raced against the deadline and the cancel flag.
-    let added = loop {
-        tokio::select! {
-            joined = &mut add => break Some(joined),
-            _ = tokio::time::sleep_until(deadline) => break None,
-            _ = tokio::time::sleep(CANCEL_POLL) => {
-                if cancelled.load(Ordering::SeqCst) { break None; }
-            }
-        }
-    };
-    let Some(joined) = added else {
-        // A still-running add would put the torrent back after a release:
-        // wait for it here (the answer goes now), then release.
-        let outcome = if cancelled.load(Ordering::SeqCst) { Outcome::Cancelled } else { Outcome::NoPeers };
-        if outcome == Outcome::NoPeers {
-            tracing::info!("probe: {info_hash}/{file_idx}: no metadata within {PROBE_TIMEOUT:?}; nobody reachable shares it");
-        }
-        let engine = engine.clone();
-        let ih = info_hash.to_owned();
-        tokio::spawn(async move {
-            let _ = add.await;
-            release(&engine, &ih).await;
-        });
-        return ProbeAnswer::new(outcome, started);
-    };
-    let file = match joined {
-        Ok(Ok(ProbeStart::Added { file, .. })) => file,
-        Ok(Ok(ProbeStart::AlreadyInCache)) => match asked {
-            ProbeAsk::Automatic => return ProbeAnswer::new(Outcome::InCache, started),
-            // The viewer asked: read it where it is, touching nothing.
-            ProbeAsk::Viewer => match requested.or_else(|| engine.main_file(info_hash)) {
-                Some(file) => file,
-                None => return failed(started, format!("probe: {info_hash} is in the cache without its file list")),
-            },
+    let file = match claim {
+        // In the cache (only the viewer reads it): where it is, touching nothing.
+        None => match requested.or_else(|| engine.main_file(info_hash)) {
+            Some(file) => file,
+            None => return failed(started, format!("probe: {info_hash} is in the cache without its file list")),
         },
-        Ok(Err(e)) => {
-            let message = format!("{e:#}");
-            if message.contains("metadata") {
-                tracing::info!("probe: {info_hash}/{file_idx}: {message}");
-                return ProbeAnswer::new(Outcome::NoPeers, started);
+        Some(claim) => {
+            // The add, raced against the deadline and the cancel flag.
+            // Dropping it mid-way is clean: a metadata fetch adds nothing,
+            // and a registration that already started finds the claim
+            // released once the caller lets go.
+            let fetch = engine.probe_fetch(claim, requested, trackers);
+            tokio::pin!(fetch);
+            let fetched = loop {
+                tokio::select! {
+                    fetched = &mut fetch => break Some(fetched),
+                    _ = tokio::time::sleep_until(deadline) => break None,
+                    _ = tokio::time::sleep(CANCEL_POLL) => {
+                        if cancelled.load(Ordering::SeqCst) { break None; }
+                    }
+                }
+            };
+            match fetched {
+                None => {
+                    let outcome = if cancelled.load(Ordering::SeqCst) { Outcome::Cancelled } else { Outcome::NoPeers };
+                    if outcome == Outcome::NoPeers {
+                        tracing::info!("probe: {info_hash}/{file_idx}: no metadata within {PROBE_TIMEOUT:?}; nobody reachable shares it");
+                    }
+                    return ProbeAnswer::new(outcome, started);
+                }
+                Some(Ok((_, file))) => file,
+                Some(Err(e)) => {
+                    let message = format!("{e:#}");
+                    if message.contains("metadata") {
+                        tracing::info!("probe: {info_hash}/{file_idx}: {message}");
+                        return ProbeAnswer::new(Outcome::NoPeers, started);
+                    }
+                    return failed(started, format!("probe: adding {info_hash} failed: {message}"));
+                }
             }
-            return failed(started, format!("probe: adding {info_hash} failed: {message}"));
         }
-        Err(e) => return failed(started, format!("probe: the add task died: {e}")),
     };
     stage("reading");
     let head = tokio::task::spawn_blocking({
@@ -388,8 +523,9 @@ fn failed(started: Instant, reason: String) -> ProbeAnswer {
     ProbeAnswer::new(Outcome::Failed, started)
 }
 
-async fn release(engine: &Engine, info_hash: &str) {
-    match engine.probe_release(info_hash).await {
+async fn release(engine: &Engine, claim: &ProbeClaim) {
+    let info_hash = claim.info_hash();
+    match engine.probe_release(claim).await {
         Ok(removed) => tracing::info!("probe: {info_hash} released (removed: {removed})"),
         Err(e) => tracing::error!("probe: releasing {info_hash} failed: {e:#}; the next start removes it"),
     }
