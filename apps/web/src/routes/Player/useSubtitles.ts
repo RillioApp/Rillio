@@ -9,7 +9,7 @@ import { langMatches, pickSubtitlesTrack } from './smartTracks';
 
 // The per-series subtitle choice: its shape, the matcher and the default
 // order (jest-covered in tests/subtitleChoice.spec.js).
-const { describeTrack, readChoice, decideDefault, trackLanguage, OFF } = require('./subtitleChoice');
+const { describeTrack, readChoice, decideDefault, mayAutoGenerate, trackLanguage, OFF } = require('./subtitleChoice');
 
 // What the shell's `subtitles_autosync` command answers (src-tauri autosync.rs).
 type AutoSyncOutcome =
@@ -396,6 +396,15 @@ const useSubtitles = ({
     // subtitles at all (a language set), generation starts on its own, once
     // per stream.
     const autoStarted = useRef(false);
+    // The series choice as stored by the core. An unreadable record (an older
+    // or damaged shape) is dropped to the global default, and said so. Read
+    // here, before the auto-start: a series set to Off never auto-generates.
+    const storedChoice = useMemo(() => readChoice(player.streamState?.subtitleChoice), [player.streamState?.subtitleChoice]);
+    useEffect(() => {
+        if (storedChoice.problem !== null) {
+            console.warn('useSubtitles: ignoring the remembered subtitle choice:', storedChoice.problem);
+        }
+    }, [storedChoice]);
     // The position playback was at when this stream loaded: the "few seconds"
     // are counted from there, not from zero, because a resumed stream starts
     // mid-film and its tracks are still being reported at that moment.
@@ -411,11 +420,11 @@ const useSubtitles = ({
             return;
         }
         if (autoStarted.current || !generate.supported || generate.state !== 'idle') return;
-        if (hasTracks || settings.subtitlesLanguage === null) return;
+        if (!mayAutoGenerate({ hasTracks, globalLang: settings.subtitlesLanguage, choice: storedChoice.choice })) return;
         if (video.state.time - loadTime.current < 3000) return;
         autoStarted.current = true;
         startGenerate();
-    }, [generate.supported, generate.state, hasTracks, settings.subtitlesLanguage, startGenerate, video.state.stream, video.state.time]);
+    }, [generate.supported, generate.state, hasTracks, settings.subtitlesLanguage, storedChoice.choice, startGenerate, video.state.stream, video.state.time]);
 
     // The "Generate with AI" row behaves like a language: pick it to start
     // (or, while a run is in flight, to come back to its track). Stopping is
@@ -520,15 +529,6 @@ const useSubtitles = ({
             video.addExtraSubtitlesTracks(externalSubtitles);
         }
     }, [externalSubtitles, video.state.stream]);
-
-    // The series choice as stored by the core. An unreadable record (an older
-    // or damaged shape) is dropped to the global default, and said so.
-    const storedChoice = useMemo(() => readChoice(player.streamState?.subtitleChoice), [player.streamState?.subtitleChoice]);
-    useEffect(() => {
-        if (storedChoice.problem !== null) {
-            console.warn('useSubtitles: ignoring the remembered subtitle choice:', storedChoice.problem);
-        }
-    }, [storedChoice]);
 
     // The default track for a freshly loaded stream (see decideDefault for
     // the order). Re-decided as tracks arrive until an answer is final; it

@@ -4,7 +4,7 @@
 // default-selection order (same-source track, series choice, global
 // language).
 
-const { describeTrack, readChoice, matchChoice, decideDefault } = require('../src/routes/Player/subtitleChoice');
+const { describeTrack, readChoice, matchChoice, decideDefault, mayAutoGenerate } = require('../src/routes/Player/subtitleChoice');
 
 // The app injects smartTracks.langMatches; this stand-in knows the spellings
 // the cases use.
@@ -165,5 +165,23 @@ describe('decideDefault', () => {
 
     it('nothing yet: wait', () => {
         expect(decideDefault(base)).toEqual({ action: 'wait', final: false });
+    });
+});
+
+describe('mayAutoGenerate (AI subtitles starting on their own)', () => {
+    const track = { kind: 'track', language: 'eng', embedded: true, forced: false, hearingImpaired: false, titleWords: [] };
+
+    it('a series set to Off never auto-generates, even with a global language', () => {
+        expect(mayAutoGenerate({ hasTracks: false, globalLang: 'eng', choice: { kind: 'off' } })).toBe(false);
+    });
+
+    it('no tracks, a global language and no Off: generates', () => {
+        expect(mayAutoGenerate({ hasTracks: false, globalLang: 'eng', choice: null })).toBe(true);
+        expect(mayAutoGenerate({ hasTracks: false, globalLang: 'eng', choice: track })).toBe(true);
+    });
+
+    it('any offered track, or no global language: does not generate', () => {
+        expect(mayAutoGenerate({ hasTracks: true, globalLang: 'eng', choice: null })).toBe(false);
+        expect(mayAutoGenerate({ hasTracks: false, globalLang: null, choice: null })).toBe(false);
     });
 });

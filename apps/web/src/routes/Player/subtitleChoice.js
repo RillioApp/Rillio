@@ -208,4 +208,13 @@ const decideDefault = ({ savedTrack, choice, globalLang, embeddedTracks, extraTr
     return { action: 'wait', final: false };
 };
 
-module.exports = { describeTrack, readChoice, matchChoice, decideDefault, trackLanguage, OFF };
+/**
+ * Whether AI subtitles may start on their own for a stream: only when it
+ * offers no track at all, the viewer wants subtitles (a global language),
+ * and the series choice is not "Off" (an explicit Off outranks the global
+ * language here exactly as it does for the default track).
+ */
+const mayAutoGenerate = ({ hasTracks, globalLang, choice }) =>
+    !hasTracks && globalLang !== null && !(choice !== null && choice.kind === 'off');
+
+module.exports = { describeTrack, readChoice, matchChoice, decideDefault, mayAutoGenerate, trackLanguage, OFF };
