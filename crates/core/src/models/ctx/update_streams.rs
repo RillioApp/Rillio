@@ -54,6 +54,9 @@ pub fn update_streams<E: Env + 'static>(
                 _ => streams.items.get(&key),
             };
             let last_stream_state = last_stream_item.and_then(|item| item.adjusted_state(stream));
+            // The subtitle and audio choices follow the series' NEWEST choice,
+            // not the nearest episode's (see StreamsBucket::series_choices).
+            let last_stream_state = streams.series_choices(meta_id).apply(last_stream_state);
 
             let streams_item = StreamsItem {
                 stream: stream.to_owned(),
@@ -81,10 +84,12 @@ pub fn update_streams<E: Env + 'static>(
                 meta_id: meta_id.to_owned(),
                 video_id: video_id.to_owned(),
             };
-            let entry = streams
-                .items
-                .entry(key)
-                .and_modify(|item| item.state = Some(state.to_owned()));
+            let entry = streams.items.entry(key).and_modify(|item| {
+                item.state = Some(state.to_owned());
+                // `mtime` is the modification time: a state change is a
+                // modification, and series_choices reads recency from it.
+                item.mtime = E::now();
+            });
             match entry {
                 Entry::Occupied(_) => Effects::msg(Msg::Internal(Internal::StreamsChanged(false))),
                 _ => Effects::none().unchanged(),
