@@ -417,7 +417,8 @@ pub(crate) struct DownloadBody {
 /// episode of the pack being watched adds that episode and keeps the current
 /// one). Without it, the file is the one the player would open for that stream
 /// (`/{ih}/-1`, the largest media file). Fetching more of a torrent is the
-/// Cache page's explicit per-file `/cache/select`.
+/// Cache page's explicit per-file `/cache/select`. Answers
+/// `{ success: true, fileIdx }`, the index of that file.
 pub(crate) async fn download(
     State(engine): State<Engine>,
     Json(body): Json<DownloadBody>,
@@ -433,8 +434,8 @@ pub(crate) async fn download(
     };
     // The request carries no trackers of the stream's own; a fresh add
     // announces to the defaults (and DHT).
-    let handle = match engine.get_or_create_for_file(&info_hash, file, &[]).await {
-        Ok((h, _)) => h,
+    let (handle, file_idx) = match engine.get_or_create_for_file(&info_hash, file, &[]).await {
+        Ok(found) => found,
         Err(e) => {
             tracing::error!("cache/download {info_hash} fileIdx={:?}: {e:#}", body.file_idx);
             return (
@@ -453,7 +454,10 @@ pub(crate) async fn download(
     }
     engine.touch(&info_hash);
     engine.set_pinned(&info_hash, true);
-    Json(serde_json::json!({ "success": true })).into_response()
+    // The file it fetches, resolved here when the request named none, so a
+    // caller that shows progress reads that file's stats (the next-episode
+    // preload does) instead of guessing which file the engine chose.
+    Json(serde_json::json!({ "success": true, "fileIdx": file_idx })).into_response()
 }
 
 #[derive(Deserialize)]
