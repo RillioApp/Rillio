@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCore } from 'rillio/core';
-import { CONSTANTS, languageNames, useLanguageSorting, usePlatform } from 'rillio/common';
+import { CONSTANTS, languageNames, useLanguageSorting, usePlatform, useToast } from 'rillio/common';
 import { getPreloadPromptEnabled, setPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
 import { getAutoPickPreference, setAutoPickPreference, type AutoPickPreference } from 'rillio/common/autoPickPrefs';
 
@@ -11,6 +11,7 @@ const usePlayerOptions = (profile: Profile) => {
     const { t } = useTranslation();
     const core = useCore();
     const platform = usePlatform();
+    const toast = useToast();
 
     const languageOptions = useMemo(() => Object.keys(LANGUAGES_NAMES).map((code) => ({
         value: code,
@@ -277,10 +278,15 @@ const usePlayerOptions = (profile: Profile) => {
         ],
         value: autoPickPreference,
         onSelect: (value: AutoPickPreference) => {
-            setAutoPickPreference(value);
-            setAutoPickPreferenceState(value);
+            // Shown only once saved: a failed save says so and the select
+            // keeps the value that is really in effect.
+            if (setAutoPickPreference(value)) {
+                setAutoPickPreferenceState(value);
+            } else {
+                toast.show({ type: 'error', title: t('SETTINGS_AUTO_PICK_SAVE_FAILED'), timeout: 5000 });
+            }
         }
-    }), [autoPickPreference, t]);
+    }), [autoPickPreference, t, toast]);
 
     const playInBackgroundToggle = useMemo(() => ({
         checked: profile.settings.playInBackground,

@@ -27,7 +27,7 @@ import { ModalRoute } from 'rillio/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from 'rillio/components/ui/popover';
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from 'rillio/components/ui/command';
 import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
-import { curateStreams, recommendStream, autoPickStream, onDeviceShare, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
+import { curateStreams, recommendStream, autoPickStream, rankingComparator, onDeviceShare, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
 import type { CachedStream } from './useCachedStreams';
 import { StreamInfoButton } from './StreamInfo';
 import { useRememberedColours, useProbingEnabled, useColourProbes, type Colours, type ColourRecord } from './useStreamColours';
@@ -219,12 +219,19 @@ const LanguagePicker = ({ value, options, onSelect }: { value: string; options: 
 // `candidates` is the tier's own ranked list (entry === candidates[0]); when it
 // holds more than one stream, a hover-reveal switch control cycles the tile
 // through them, wrapping around. The cycle position is per-tile local state and
-// resets whenever the candidate list itself changes (new stream list, new
-// language), because `candidates` is a fresh memoized array in that case.
+// resets whenever the candidate list's CONTENT changes (other streams, or the
+// same ones in another order: new stream list, new language). A new array of
+// the same streams in the same order (a re-render that recomputes the
+// ranking, e.g. each cache poll) keeps the position.
+const sameStreams = (a: any[], b: any[]) => a.length === b.length && a.every((entry, i) => entry.stream === b[i].stream);
 const Tile = ({ label, entry, candidates, highlighted }: { label: string; entry: any; candidates?: any[]; highlighted: boolean }) => {
     const list: any[] = Array.isArray(candidates) && candidates.length > 0 ? candidates : [entry];
     const [index, setIndex] = React.useState(0);
-    React.useEffect(() => { setIndex(0); }, [candidates]);
+    const shownList = React.useRef(list);
+    React.useEffect(() => {
+        if (!sameStreams(shownList.current, list)) setIndex(0);
+        shownList.current = list;
+    }, [list]);
     const shown = list[index % list.length];
     const { stream, quality } = shown;
     const size = formatSize(quality.size);
@@ -312,17 +319,16 @@ const StreamCard = ({ entry }: { entry: any }) => {
 
 // Sort orders for the all-streams modal. Auto keeps the curated, language-aware
 // order the list arrives in (picks first, then the rest sorted by language then
-// size, exactly as the inline list used to read).
-const sortEntries = (entries: any[], sort: string): any[] => {
+// size, exactly as the inline list used to read). Speed is THE Speed ranking
+// (streamQuality.rankingComparator), the same order the Speed preset uses.
+const sortEntries = (entries: any[], sort: string, bySpeed: (a: any, b: any) => number): any[] => {
     if (sort === 'quality') {
         return entries.slice().sort((a, b) =>
             ((b.quality.resolution || 0) - (a.quality.resolution || 0)) ||
             ((b.quality.size || 0) - (a.quality.size || 0)));
     }
     if (sort === 'speed') {
-        return entries.slice().sort((a, b) =>
-            ((b.quality.seeders || 0) - (a.quality.seeders || 0)) ||
-            ((b.quality.resolution || 0) - (a.quality.resolution || 0)));
+        return entries.slice().sort(bySpeed);
     }
     return entries;
 };
@@ -331,9 +337,9 @@ const sortEntries = (entries: any[], sort: string): any[] => {
 // same Auto / Quality / Speed toggle treatment as the preset switch. The grid
 // scrolls inside the modal (its own focusable overflow container), never the
 // page.
-const AllStreamsModal = ({ open, onClose, entries }: { open: boolean; onClose: () => void; entries: any[] }) => {
+const AllStreamsModal = ({ open, onClose, entries, bySpeed }: { open: boolean; onClose: () => void; entries: any[]; bySpeed: (a: any, b: any) => number }) => {
     const [sort, setSort] = React.useState('auto');
-    const sorted = React.useMemo(() => sortEntries(entries, sort), [entries, sort]);
+    const sorted = React.useMemo(() => sortEntries(entries, sort, bySpeed), [entries, sort, bySpeed]);
     return (
         <ModalRoute open={open} onClose={onClose} size="full" title={`All ${entries.length} streams`} className="gap-3">
             <ToggleGroup
@@ -401,26 +407,38 @@ const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
     }, [autoPick, bestKey, recheck]);
 };
 
-const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, preset: initialPreset, cached = [] }: {
+const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
     streams: any[];
     leading?: React.ReactNode;
     // The torrent this title was last played from (the core's lastStream)
     // and the episode on this page: the ranking's continuity term.
     watching?: { infoHash: string, season: number | null, episode: number | null } | null;
     autoPick?: AutoPick | null;
-    // The preset the page opens on: the viewer's auto-pick preference
-    // (autoPick.presetForPreference), so the highlighted stream is the one an
-    // episode pick plays.
-    preset: string;
+    // The preset of the viewer's auto-pick preference
+    // (autoPick.presetForPreference), read per pick request: what auto-pick
+    // ranks with, and the preset the page shows (it switches to it whenever
+    // the preference changes), so the highlighted stream is the one played.
+    autoPickPreset: string;
     // Files of this title already on this device (useCachedStreams): the
-    // Speed ranking's onDevice key.
+    // Speed ranking's on-device keys.
     cached?: CachedStream[];
 }) => {
     const core = useCore();
     const profile = useProfile();
     const screen = useScreenCapability();
-    const [preset, setPreset] = React.useState(initialPreset);
-    const onDevice = React.useMemo(() => onDeviceShare(cached), [cached]);
+    const [preset, setPreset] = React.useState(autoPickPreset);
+    React.useEffect(() => { setPreset(autoPickPreset); }, [autoPickPreset]);
+    // The cache list is polled every few seconds and arrives as a new array
+    // each time: the ranking input changes only when what is on the device
+    // does, so nothing downstream recomputes for an identical poll.
+    const cachedRef = React.useRef(cached);
+    cachedRef.current = cached;
+    const cachedKey = React.useMemo(() => cached
+        .map((file) => `${file.infoHash}:${String(file.fileIdx)}:${file.downloaded}:${file.total}`)
+        .join('|'), [cached]);
+    // cachedKey stands in for cached (read through the ref).
+    const onDevice = React.useMemo(() => onDeviceShare(cachedRef.current), [cachedKey]);
+    const bySpeed = React.useMemo(() => rankingComparator('speed', { screen, picks: [], onDevice }), [screen, onDevice]);
     const [allOpen, setAllOpen] = React.useState(false);
 
     // The wanted language IS the core subtitles-language setting (one source of
@@ -510,7 +528,12 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, pr
     const { picks, rest } = curated;
     // Auto-pick plays only what Rillio's own player plays (streamQuality
     // autoPickStream); with nothing like that it opens the list.
-    const autoRec = React.useMemo(() => autoPickStream(curated, preset, screen, lang, onDevice), [curated, preset, screen, lang, onDevice]);
+    // It ranks with the PREFERENCE's preset (not the page toggle, which the
+    // viewer may have moved), so what plays is what Settings says.
+    const autoRec = React.useMemo(
+        () => autoPickStream({ streams, lang, colourOf, watching, preset: autoPickPreset, screen, onDevice }),
+        [streams, lang, colourOf, watching, autoPickPreset, screen, onDevice],
+    );
     useAutoPick(autoPick, autoRec !== null && playHref(autoRec.entry.stream) !== null ? autoRec.entry.stream : null);
 
     // The automatic probes (the viewer's "Check HDR before playing"): the
@@ -594,7 +617,7 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, pr
                             <LayoutGrid className="size-3" />
                             All {allEntries.length} streams
                         </Button>
-                        <AllStreamsModal open={allOpen} onClose={() => setAllOpen(false)} entries={allEntries} />
+                        <AllStreamsModal open={allOpen} onClose={() => setAllOpen(false)} entries={allEntries} bySpeed={bySpeed} />
                     </React.Fragment>
                 ) : null}
             </div>

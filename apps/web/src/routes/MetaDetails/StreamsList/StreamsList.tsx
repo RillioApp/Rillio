@@ -73,10 +73,12 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
     // An episode pick lands here asking to play on its own (see
     // common/episodeAutoPlay); dropping the flag leaves the list, as before.
     const autoPlay = wantsAutoPlay(searchParams);
-    // The viewer's auto-pick preference (Settings), read once per visit of
-    // the page: the preset the streams open on, and so what a pick plays.
-    const [autoPickPreference] = React.useState(getAutoPickPreference);
-    const preset: string = autoPickRules.presetForPreference(autoPickPreference);
+    // The viewer's auto-pick preference (Settings), read again for every
+    // navigation (each episode pick or arrow press is a new location.key, the
+    // same key the pick request is built from): Settings is a modal over this
+    // mounted page, so a change there applies to the very next pick.
+    const autoPickPreference = React.useMemo(getAutoPickPreference, [location.key]);
+    const autoPickPreset: string = autoPickRules.presetForPreference(autoPickPreference);
     const showList = React.useCallback(() => {
         navigate(location.pathname, { replace: true, state: carryHistoryState(location.state) });
     }, [navigate, location.pathname, location.state]);
@@ -335,7 +337,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                                         streams={filteredStreams}
                                         watching={watching}
                                         autoPick={autoPick}
-                                        preset={preset}
+                                        autoPickPreset={autoPickPreset}
                                         cached={cachedStreams}
                                         leading={
                                             <CachedStreams

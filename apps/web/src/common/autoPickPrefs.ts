@@ -42,13 +42,17 @@ export const getAutoPickPreference = (): AutoPickPreference => {
     return stored;
 };
 
-export const setAutoPickPreference = (preference: AutoPickPreference): void => {
+// Whether it was saved. A failed save is logged here and must be shown to
+// the viewer by the caller (Settings shows a toast and keeps the old value).
+export const setAutoPickPreference = (preference: AutoPickPreference): boolean => {
     if (!isPreference(preference)) {
         throw new Error(`autoPickPrefs: not a preference: ${JSON.stringify(preference)}`);
     }
     try {
         setItem(PREFERENCE_KEY, preference);
+        return true;
     } catch (error) {
         console.error('autoPickPrefs: failed to persist the preference', error);
+        return false;
     }
 };

@@ -256,10 +256,14 @@ const curateStreams = (streams, lang, colourOf, watching) => {
 // swarm may never start. So ten times the seeders is a real difference and
 // 400 against 500 is not; within one magnitude the lighter file wins (the
 // same title at a lower bitrate has fewer bytes to fetch before playback).
-// The base (powers of ten) is chosen, not measured.
-const swarmMagnitude = (seeders) => (
-    typeof seeders === 'number' && seeders >= 0 ? Math.floor(Math.log10(seeders + 1)) : -1
-);
+// The base (powers of ten) is chosen, not measured. Classes: a live swarm
+// is 0 (1-9 seeders), 1 (10-99), 2 (100-999) and up; an unknown count is -1
+// (it may be alive); a known ZERO is -2, below everything: nobody has the
+// whole file, so it may never start.
+const swarmMagnitude = (seeders) => {
+    if (typeof seeders !== 'number' || !(seeders >= 0)) return -1;
+    return seeders === 0 ? -2 : Math.floor(Math.log10(seeders));
+};
 
 // A stream the player fetches straight from an http(s) server (a debrid
 // link, a plain file host): no torrent, so no swarm to find. YouTube
@@ -268,6 +272,8 @@ const swarmMagnitude = (seeders) => (
 const isDirectLink = (stream) => (
     typeof stream.infoHash !== 'string' && typeof stream.url === 'string' && /^https?:\/\//i.test(stream.url)
 );
+
+const shareOnDevice = (entry, onDevice) => (typeof onDevice === 'function' ? onDevice(entry.stream) : 0);
 
 // The keys every ranking is built from, each higher-is-better, read from an
 // entry and the ranking's context { screen, picks, onDevice }.
@@ -292,17 +298,20 @@ const RANK_KEYS = {
         const index = picks.findIndex((p) => p.entry === entry);
         return index === -1 ? -Infinity : -index;
     },
-    // How much of the file needs no swarm, 0 to 1: a direct link needs none
-    // at all (it starts as fast as its server answers), a torrent file
-    // counts the share already on this device. A direct link has no seeder
-    // count by nature, so this key, not the swarm's, is where it ranks.
+    // Needs no swarm at all: a direct link (it starts as fast as its server
+    // answers; it has no seeder count by nature, so this key, not the
+    // swarm's, is where it ranks) or a file COMPLETE on this device. A
+    // partial file still needs its swarm for the rest: a torrent that
+    // stalled at 0.1% must not outrank a live one (see onDevicePartial).
     noSwarm: (entry, { onDevice }) => (
-        isDirectLink(entry.stream) ? 1 : (typeof onDevice === 'function' ? onDevice(entry.stream) : 0)
+        isDirectLink(entry.stream) || shareOnDevice(entry, onDevice) >= 1 ? 1 : 0
     ),
     swarm: (entry) => swarmMagnitude(entry.quality.seeders),
     // Smaller file first; an unknown size counts as the heaviest.
     lighter: (entry) => -(entry.quality.size || Infinity),
     seeders: (entry) => entry.quality.seeders || 0,
+    // The share of a partial file already here: the last tie-break.
+    onDevicePartial: (entry, { onDevice }) => shareOnDevice(entry, onDevice),
 };
 
 // What each preset ranks, and by which keys, in order. Continuity leads every
@@ -315,12 +324,13 @@ const RANK_KEYS = {
 //   auto:    the tier the screen can show; when it is absent, the highest
 //            (at or above the screen downscales cleanly).
 //   speed:   what starts soonest, deliberately ignoring quality: what needs
-//            no swarm (a direct link, bytes already here), then the swarm's
-//            magnitude, then the lighter file, then the raw seeder count.
+//            no swarm (a direct link, a complete file here), then the
+//            swarm's magnitude, then the lighter file, then the raw seeder
+//            count, then the share of a partial file already here.
 const PRESET_RANKING = {
     quality: { pool: 'picks', keys: ['continuity', 'tierOrder'] },
     auto: { pool: 'picks', keys: ['continuity', 'fitsScreen', 'tierOrder'] },
-    speed: { pool: 'all', keys: ['continuity', 'noSwarm', 'swarm', 'lighter', 'seeders'] },
+    speed: { pool: 'all', keys: ['continuity', 'noSwarm', 'swarm', 'lighter', 'seeders', 'onDevicePartial'] },
 };
 
 // THE comparator: the preset picks the keys, the context feeds them.
@@ -371,23 +381,24 @@ const recommendStream = ({ picks, rest }, preset, screen, lang, onDevice) => {
 // scheme open elsewhere, or not at all.
 const playsInApp = (stream) => typeof stream.infoHash === 'string' || isDirectLink(stream);
 
-// What auto-pick (an episode pick, binge mode's fallback) plays: the same
-// recommendation as recommendStream, over the same ranking, but chosen only
-// among streams that play inside Rillio's player. This is the ONE place that
-// rule lives. Each tier keeps its own ranked candidates minus the rest (so a
-// tier whose head opens elsewhere falls to its next source); a tier left
-// empty is gone. null when nothing qualifies: the caller opens the list.
-const autoPickStream = ({ picks, rest }, preset, screen, lang, onDevice) => {
-    const playable = {
-        picks: picks
-            .map((p) => {
-                const candidates = p.candidates.filter((c) => playsInApp(c.stream));
-                return candidates.length ? { ...p, entry: candidates[0], candidates } : null;
-            })
-            .filter((p) => p !== null),
-        rest: rest.filter((e) => playsInApp(e.stream)),
-    };
-    return recommendStream(playable, preset, screen, lang, onDevice);
+// What auto-pick (an episode pick, binge mode's fallback) plays: the
+// recommendation of the same ranking, over the streams that play inside
+// Rillio's player, curated from scratch (so with an out-of-app 4K and an
+// in-app 720p the 720p is the "Best available", as it would be alone). This
+// is the ONE place that rule lives.
+// The wanted language still outranks everything: when it exists among ALL
+// the streams but only out of the app, nothing is auto-played (the list
+// opens and the viewer chooses), rather than the in-app pool's
+// language-not-available fallback playing another language.
+// Same arguments as curateStreams + recommendStream. null when nothing
+// qualifies: the caller opens the list.
+const autoPickStream = ({ streams, lang, colourOf, watching, preset, screen, onDevice }) => {
+    const inApp = streams.filter(playsInApp);
+    if (lang) {
+        const wanted = (stream) => langScore(parseLanguages(`${stream.name || ''} ${stream.description || ''}`), lang) === 2;
+        if (streams.some(wanted) && !inApp.some(wanted)) return null;
+    }
+    return recommendStream(curateStreams(inApp, lang, colourOf, watching), preset, screen, lang, onDevice);
 };
 
 // How much of each cached FILE is on this device, as the ranking's onDevice
@@ -514,6 +525,7 @@ module.exports = {
     curateStreams,
     recommendStream,
     autoPickStream,
+    rankingComparator,
     playsInApp,
     onDeviceShare,
     PRESET_RANKING,

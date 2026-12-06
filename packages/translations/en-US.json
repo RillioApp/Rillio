@@ -2042,6 +2042,7 @@
 	"SETTINGS_AUTO_PICK_DESCRIPTION": "Fastest start prefers direct links, files already on this device, well-seeded torrents and smaller files.",
 	"SETTINGS_AUTO_PICK_QUALITY": "Best quality",
 	"SETTINGS_AUTO_PICK_SPEED": "Fastest start",
+	"SETTINGS_AUTO_PICK_SAVE_FAILED": "Couldn't save this setting. It is unchanged.",
 	"PRELOAD_EPISODE_LABEL": "Episode {{number}}",
 	"PRELOAD_STARTED_TOAST": "Preloading {{episode}}",
 	"PRELOAD_READY_TOAST": "{{episode}} is ready to play",
