@@ -14,9 +14,9 @@
  * in a row above the streams header instead.
  *
  * The neighbours come from adjacentEpisodes (season-then-episode order,
- * specials only from a special); the click follows the target video's own
- * metaDetailsStreams deep link, exactly as picking it from the episode list
- * does. An end of the list shows no arrow at all; anything but a series
+ * specials only from a special); the click plays the target episode through
+ * its own metaDetailsStreams deep link with the auto-play flag, exactly as
+ * picking it from the episode list does. An end of the list shows no arrow at all; anything but a series
  * (a movie, a channel, even one whose videos carry numbers) or a series
  * without an episode list renders the children untouched.
  *
@@ -39,6 +39,7 @@ import useRouteFocused from 'rillio/common/useRouteFocused';
 const { adjacentEpisodes } = require('./adjacentEpisodes');
 const { episodeArrowKey } = require('./episodeArrowKey');
 const { default: toPath } = require('rillio-router/toPath');
+const { autoPlayLink } = require('rillio/common/episodeAutoPlay');
 
 type Target = {
     id: string;
@@ -90,9 +91,10 @@ const EpisodeArrows = ({ className, type, videos, videoId, children }: Props) =>
     const hasArrows = previousTarget !== null || nextTarget !== null;
 
     // replace, like the streams view's own back button: stepping through
-    // episodes should not stack one history entry per episode.
+    // episodes should not stack one history entry per episode. The step
+    // plays the episode (common/episodeAutoPlay), like a pick in the list.
     const go = React.useCallback((target: { link: string }) => {
-        navigate(toPath(target.link), { replace: true });
+        navigate(toPath(autoPlayLink(target.link)), { replace: true });
     }, [navigate]);
 
     React.useEffect(() => {

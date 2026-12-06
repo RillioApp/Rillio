@@ -38,6 +38,8 @@ const { colourKey, colourLabel } = require('rillio/common/colourKind') as {
 const { heldColours } = require('./colourProbing') as {
     heldColours: (drawn: Colours, live: Colours, pointerOver: boolean) => Colours,
 };
+// When an episode pick stops waiting and plays (jest-covered in tests/autoPick.spec.js).
+const autoPickRules = require('./autoPick');
 
 // What a tile's info window reports back to the picker: what it read, and
 // whether it is open (tiles hold still while it is); and the streaming
@@ -356,7 +358,61 @@ const AllStreamsModal = ({ open, onClose, entries }: { open: boolean; onClose: (
     );
 };
 
-const CuratedStreams = ({ streams, leading }: { streams: any[]; leading?: React.ReactNode }) => {
+// Auto-play for an episode pick (common/episodeAutoPlay): the recommendation
+// below IS what plays, once autoPick.decide says the list has settled enough.
+export type AutoPick = {
+    // The video being picked for: a new one starts the wait over.
+    videoId: string,
+    // Addons that have not answered yet.
+    loadingAddons: number,
+    onPick: (stream: any) => void,
+    // Every addon answered and nothing here can be played.
+    onFallback: () => void,
+};
+
+const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
+    const state = React.useRef(autoPickRules.IDLE);
+    const finished = React.useRef(false);
+    const forVideo = React.useRef<string | null>(null);
+    const [recheck, setRecheck] = React.useState(0);
+    // Only a stream with a player route can be played from here.
+    const bestKey = stream !== null ? playHref(stream) : null;
+    const streamRef = React.useRef(stream);
+    streamRef.current = stream;
+    React.useEffect(() => {
+        const videoId = autoPick !== null ? autoPick.videoId : null;
+        if (videoId !== forVideo.current) {
+            // Off, or another episode: its wait starts from nothing.
+            forVideo.current = videoId;
+            state.current = autoPickRules.IDLE;
+            finished.current = false;
+        }
+        if (autoPick === null || finished.current) return;
+        const now = Date.now();
+        state.current = autoPickRules.observe(state.current, { now, bestKey });
+        const step = autoPickRules.decide(state.current, { now, loadingAddons: autoPick.loadingAddons });
+        if (step.verdict === 'pick') {
+            finished.current = true;
+            autoPick.onPick(streamRef.current);
+        } else if (step.verdict === 'fallback') {
+            finished.current = true;
+            autoPick.onFallback();
+        } else if (step.recheckAt !== null) {
+            const timer = setTimeout(() => setRecheck((n) => n + 1), Math.max(0, step.recheckAt - now));
+            return () => clearTimeout(timer);
+        }
+        return undefined;
+    }, [autoPick, bestKey, recheck]);
+};
+
+const CuratedStreams = ({ streams, leading, watchingInfoHash = null, autoPick = null }: {
+    streams: any[];
+    leading?: React.ReactNode;
+    // The torrent this title was last played from (the core's lastStream):
+    // the ranking's continuity term.
+    watchingInfoHash?: string | null;
+    autoPick?: AutoPick | null;
+}) => {
     const core = useCore();
     const profile = useProfile();
     const screen = useScreenCapability();
@@ -445,9 +501,10 @@ const CuratedStreams = ({ streams, leading }: { streams: any[]; leading?: React.
     }, [shown]);
     const infoHooks = React.useMemo<InfoHooks>(() => ({ onRead: remember, onOpenChange: setInfoOpen, serverUrl: serverUrl || null }), [remember, serverUrl]);
 
-    const curated = React.useMemo(() => curateStreams(streams, lang, colourOf), [streams, lang, colourOf]);
+    const curated = React.useMemo(() => curateStreams(streams, lang, colourOf, watchingInfoHash), [streams, lang, colourOf, watchingInfoHash]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, lang), [curated, preset, screen, lang]);
     const { picks, rest } = curated;
+    useAutoPick(autoPick, rec !== null && playHref(rec.entry.stream) !== null ? rec.entry.stream : null);
 
     // The automatic probes (the viewer's "Check HDR before playing"): the
     // unknown streams whose answer can change a pick, one at a time.

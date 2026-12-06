@@ -50,6 +50,7 @@ import Indicator from './Indicator/Indicator';
 import useMediaSession from './useMediaSession';
 
 const { trackLanguage } = require('./subtitleChoice');
+const { autoPlayLink } = require('rillio/common/episodeAutoPlay');
 
 // The Google Cast SDK loads globally via a script tag; it is untyped here.
 declare const cast: any;
@@ -320,24 +321,20 @@ const Player = () => {
 
     const HOLD_DELAY = 400;
 
+    // The next episode: the stream the core matched for it (same binge group)
+    // when there is one, otherwise its streams route asked to play the
+    // recommended stream on its own (common/episodeAutoPlay), which ranks the
+    // torrent being watched first. The binge-watching setting still decides
+    // whether an ENDED episode continues at all.
     const handleNextVideoNavigation = React.useCallback((deepLinks: any, bingeWatching: boolean, ended: boolean) => {
-        if (ended) {
-            if (bingeWatching) {
-                if (deepLinks.player) {
-                    navigate(toPath(deepLinks.player), { replace: true });
-                } else if (deepLinks.metaDetailsStreams) {
-                    navigate(toPath(deepLinks.metaDetailsStreams), { replace: true });
-                }
-            } else {
-                navigate(-1);
-            }
-
-        } else {
-            if (deepLinks.player) {
-                navigate(toPath(deepLinks.player), { replace: true });
-            } else if (deepLinks.metaDetailsStreams) {
-                navigate(toPath(deepLinks.metaDetailsStreams), { replace: true });
-            }
+        if (ended && !bingeWatching) {
+            navigate(-1);
+            return;
+        }
+        if (deepLinks.player) {
+            navigate(toPath(deepLinks.player), { replace: true });
+        } else if (deepLinks.metaDetailsStreams) {
+            navigate(toPath(autoPlayLink(deepLinks.metaDetailsStreams)), { replace: true });
         }
     }, []);
 

@@ -30,8 +30,8 @@ const toTarget = (video) => ({
     episode: video.episode,
     title: typeof video.title === 'string' ? video.title : '',
     label: episodeLabel(video),
-    // The same deep link the episode list follows (Video.tsx), so the arrow
-    // lands on exactly the route a click in the list would.
+    // The episode's streams deep link; EpisodeArrows asks it to play on its
+    // own, exactly as a click in the episode list (Video.tsx) does.
     link: video.deepLinks !== null && typeof video.deepLinks === 'object' && typeof video.deepLinks.metaDetailsStreams === 'string' ?
         video.deepLinks.metaDetailsStreams
         :

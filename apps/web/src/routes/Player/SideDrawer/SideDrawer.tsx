@@ -163,6 +163,7 @@ const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ 
                                         seasonWatched={seasonWatched}
                                         progress={video.progress}
                                         deepLinks={video.deepLinks}
+                                        inPlayer={true}
                                         scheduled={video.scheduled}
                                         selected={video.id === selectedVideoId}
                                         onMarkVideoAsWatched={onMarkVideoAsWatched}

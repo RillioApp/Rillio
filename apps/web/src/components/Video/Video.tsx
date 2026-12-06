@@ -29,6 +29,7 @@ import {
 } from 'rillio/components/ui/context-menu';
 import VideoPlaceholder from './VideoPlaceholder';
 const { default: toPath } = require('rillio-router/toPath');
+const { autoPlayLink } = require('rillio/common/episodeAutoPlay');
 
 // Was components/Video/styles.less. `.video-container` was a 0.5rem bottom margin
 // (kept as a hook for VideosList); `.selected` is the 3s border-flash whose
@@ -53,6 +54,11 @@ type Props = {
     seasonWatched?: boolean;
     selected?: boolean;
     deepLinks?: { metaDetailsStreams?: string; player?: string };
+    // The row sits in the player's episode drawer: picking an episode then
+    // REPLACES the playing one in history (Back leaves the player, it does
+    // not step back through episodes). On the details page the pick is
+    // pushed, so Back from the player returns to the episode list.
+    inPlayer?: boolean;
     onSelect?: () => void;
     onMarkVideoAsWatched?: (video: { id?: string; released?: Date }, watched?: boolean) => void;
     onMarkSeasonAsWatched?: (season?: number, seasonWatched?: boolean) => void;
@@ -62,7 +68,7 @@ type VideoType = React.FC<Props> & { Placeholder?: typeof VideoPlaceholder };
 
 const Video: VideoType = ({
     className, id, title, thumbnail, season, episode, released, upcoming, watched, progress,
-    scheduled, seasonWatched, selected, deepLinks, onSelect, onMarkVideoAsWatched, onMarkSeasonAsWatched, ...props
+    scheduled, seasonWatched, selected, deepLinks, inPlayer, onSelect, onMarkVideoAsWatched, onMarkSeasonAsWatched, ...props
 }) => {
     const { t } = useTranslation();
     const profile = useProfile();
@@ -71,6 +77,34 @@ const Video: VideoType = ({
     const rowRef = useRef<HTMLElement>(null);
 
     const blurThumbnail = !!(profile.settings.hideSpoilers && season && episode && !watched);
+
+    // Picking the episode plays it: a stream the core already resolved for it
+    // (deepLinks.player) directly, otherwise its streams route asked to play
+    // the recommended stream on its own (common/episodeAutoPlay).
+    const play = useCallback(() => {
+        if (typeof onSelect === 'function') {
+            onSelect();
+        }
+        if (deepLinks) {
+            if (typeof deepLinks.player === 'string') {
+                navigate(toPath(deepLinks.player));
+            } else if (typeof deepLinks.metaDetailsStreams === 'string') {
+                navigate(toPath(autoPlayLink(deepLinks.metaDetailsStreams)), { replace: inPlayer === true });
+            }
+        }
+    }, [deepLinks, onSelect, navigate, inPlayer]);
+
+    // The streams list, exactly as a pick used to open it.
+    const chooseSource = useCallback((event?: React.SyntheticEvent) => {
+        event?.stopPropagation();
+        if (typeof onSelect === 'function') {
+            onSelect();
+        }
+        if (deepLinks && typeof deepLinks.metaDetailsStreams === 'string') {
+            navigate(toPath(deepLinks.metaDetailsStreams), { replace: !platform.isMobile });
+        }
+    }, [deepLinks, onSelect, navigate, platform.isMobile]);
+    const canChooseSource = typeof deepLinks?.metaDetailsStreams === 'string';
 
     const onRowClick = useCallback((event: React.MouseEvent) => {
         // Ctrl+click opens the context menu (parity with the old Popup gesture) by
@@ -84,17 +118,8 @@ const Video: VideoType = ({
             }));
             return;
         }
-        if (typeof onSelect === 'function') {
-            onSelect();
-        }
-        if (deepLinks) {
-            if (typeof deepLinks.player === 'string') {
-                navigate(toPath(deepLinks.player));
-            } else if (typeof deepLinks.metaDetailsStreams === 'string') {
-                navigate(toPath(deepLinks.metaDetailsStreams), { replace: !platform.isMobile });
-            }
-        }
-    }, [deepLinks, onSelect, navigate, platform.isMobile]);
+        play();
+    }, [play]);
 
     const onToggleWatched = useCallback(() => {
         if (typeof onMarkVideoAsWatched === 'function') {
@@ -120,98 +145,125 @@ const Video: VideoType = ({
     ), []);
 
     return (
-        <ContextMenu>
-            <ContextMenuTrigger asChild>
-                <Button
-                    ref={rowRef}
-                    variant="ghost"
-                    title={title}
-                    {...props}
-                    onClick={onRowClick}
-                    className={cn(
-                        'flex h-auto scroll-m-5 flex-row flex-wrap items-center justify-start gap-0 rounded-card border-[0.15rem] border-transparent p-2 text-base font-normal whitespace-normal',
-                        'hover:bg-[var(--overlay-color)] focus:bg-[var(--overlay-color)] focus-visible:outline-none data-[state=open]:bg-[var(--overlay-color)]',
-                        VIDEO_ROW,
-                        selected && VIDEO_SELECTED,
-                        className,
-                    )}
-                >
-                    {
-                        typeof thumbnail === 'string' && thumbnail.length > 0 ?
-                            <div className="relative flex-none overflow-hidden rounded-[0.3rem]">
-                                <Image
-                                    className={cn('pointer-events-none block h-20 w-32 bg-[var(--overlay-color)] object-cover object-center opacity-90', blurThumbnail && 'blur-[0.5rem]')}
-                                    src={thumbnail}
-                                    alt={' '}
-                                    renderFallback={renderThumbnailFallback}
-                                />
+        <div className="group relative">
+            <ContextMenu>
+                <ContextMenuTrigger asChild>
+                    <Button
+                        ref={rowRef}
+                        variant="ghost"
+                        title={title}
+                        {...props}
+                        onClick={onRowClick}
+                        className={cn(
+                            'flex h-auto scroll-m-5 flex-row flex-wrap items-center justify-start gap-0 rounded-card border-[0.15rem] border-transparent p-2 text-base font-normal whitespace-normal',
+                            'hover:bg-[var(--overlay-color)] focus:bg-[var(--overlay-color)] focus-visible:outline-none data-[state=open]:bg-[var(--overlay-color)]',
+                            VIDEO_ROW,
+                            selected && VIDEO_SELECTED,
+                            className,
+                        )}
+                    >
+                        {
+                            typeof thumbnail === 'string' && thumbnail.length > 0 ?
+                                <div className="relative flex-none overflow-hidden rounded-[0.3rem]">
+                                    <Image
+                                        className={cn('pointer-events-none block h-20 w-32 bg-[var(--overlay-color)] object-cover object-center opacity-90', blurThumbnail && 'blur-[0.5rem]')}
+                                        src={thumbnail}
+                                        alt={' '}
+                                        renderFallback={renderThumbnailFallback}
+                                    />
+                                    {
+                                        typeof progress === 'number' && !isNaN(progress) && progress > 0 ?
+                                            <div className="absolute bottom-2 left-2 right-2 rounded-card">
+                                                <div className="relative z-[1] h-[0.4rem] bg-primary" style={{ width: `${progress}%` }} />
+                                                <div className="absolute inset-0 z-0 bg-fg opacity-20" />
+                                            </div>
+                                            :
+                                            null
+                                    }
+                                </div>
+                                :
+                                null
+                        }
+                        <div className="flex flex-1 flex-col justify-center self-stretch pl-6 pr-2">
+                            <div className={cn('mb-4 line-clamp-2 text-fg', canChooseSource && 'pr-28')}>
+                                {typeof episode === 'number' && !isNaN(episode) ? `${episode}. ` : null}
+                                {typeof title === 'string' && title.length > 0 ? title : id}
+                            </div>
+                            <div className="flex flex-row items-center justify-end">
                                 {
-                                    typeof progress === 'number' && !isNaN(progress) && progress > 0 ?
-                                        <div className="absolute bottom-2 left-2 right-2 rounded-card">
-                                            <div className="relative z-[1] h-[0.4rem] bg-primary" style={{ width: `${progress}%` }} />
-                                            <div className="absolute inset-0 z-0 bg-fg opacity-20" />
+                                    released instanceof Date && !isNaN(released.getTime()) ?
+                                        <div className="flex-1 mr-2 overflow-hidden py-[0.2rem] text-[0.8rem] font-medium whitespace-nowrap text-ellipsis text-fg opacity-[0.44]">
+                                            {released.toLocaleString(profile.settings.interfaceLanguage, { year: 'numeric', month: 'short', day: 'numeric' })}
                                         </div>
                                         :
-                                        null
+                                        scheduled ?
+                                            <div className="flex-1 mr-2 overflow-hidden py-[0.2rem] text-[0.8rem] font-medium whitespace-nowrap text-ellipsis text-fg opacity-[0.44]" title={t('TBA')}>
+                                                {t('TBA')}
+                                            </div>
+                                            :
+                                            null
                                 }
+                                <div className="flex h-[1.6rem] flex-[0_1_auto] flex-row items-center rounded-[0.3rem] [&>*:nth-child(2)]:ml-2">
+                                    {
+                                        upcoming && !watched ?
+                                            <div className="flex h-full max-w-40 flex-none items-center rounded-[0.3rem] bg-[var(--color-accent-soft)] px-2 [&:not(:only-child)]:max-w-20">
+                                                <div className="overflow-hidden text-[0.8rem] font-extrabold uppercase whitespace-nowrap text-ellipsis text-primary">{t('UPCOMING')}</div>
+                                            </div>
+                                            :
+                                            null
+                                    }
+                                    {
+                                        watched ?
+                                            <div className="flex h-full max-w-40 flex-none items-center rounded-[0.3rem] bg-[var(--overlay-color)] px-2 [&:not(:only-child)]:max-w-20">
+                                                <Eye className="mr-1 h-[1.15rem] w-[1.15rem] text-fg-muted" />
+                                                <div className="overflow-hidden text-[0.8rem] font-extrabold uppercase whitespace-nowrap text-ellipsis text-fg-muted">{t('CTX_WATCHED')}</div>
+                                            </div>
+                                            :
+                                            null
+                                    }
+                                </div>
                             </div>
+                        </div>
+                    </Button>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="min-w-[12rem]">
+                    <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={play}>
+                        {t('CTX_WATCH')}
+                    </ContextMenuItem>
+                    {
+                        canChooseSource ?
+                            <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={() => chooseSource()}>
+                                {t('EPISODE_CHOOSE_SOURCE')}
+                            </ContextMenuItem>
                             :
                             null
                     }
-                    <div className="flex flex-1 flex-col justify-center self-stretch pl-6 pr-2">
-                        <div className="mb-4 line-clamp-2 text-fg">
-                            {typeof episode === 'number' && !isNaN(episode) ? `${episode}. ` : null}
-                            {typeof title === 'string' && title.length > 0 ? title : id}
-                        </div>
-                        <div className="flex flex-row items-center justify-end">
-                            {
-                                released instanceof Date && !isNaN(released.getTime()) ?
-                                    <div className="flex-1 mr-2 overflow-hidden py-[0.2rem] text-[0.8rem] font-medium whitespace-nowrap text-ellipsis text-fg opacity-[0.44]">
-                                        {released.toLocaleString(profile.settings.interfaceLanguage, { year: 'numeric', month: 'short', day: 'numeric' })}
-                                    </div>
-                                    :
-                                    scheduled ?
-                                        <div className="flex-1 mr-2 overflow-hidden py-[0.2rem] text-[0.8rem] font-medium whitespace-nowrap text-ellipsis text-fg opacity-[0.44]" title={t('TBA')}>
-                                            {t('TBA')}
-                                        </div>
-                                        :
-                                        null
-                            }
-                            <div className="flex h-[1.6rem] flex-[0_1_auto] flex-row items-center rounded-[0.3rem] [&>*:nth-child(2)]:ml-2">
-                                {
-                                    upcoming && !watched ?
-                                        <div className="flex h-full max-w-40 flex-none items-center rounded-[0.3rem] bg-[var(--color-accent-soft)] px-2 [&:not(:only-child)]:max-w-20">
-                                            <div className="overflow-hidden text-[0.8rem] font-extrabold uppercase whitespace-nowrap text-ellipsis text-primary">{t('UPCOMING')}</div>
-                                        </div>
-                                        :
-                                        null
-                                }
-                                {
-                                    watched ?
-                                        <div className="flex h-full max-w-40 flex-none items-center rounded-[0.3rem] bg-[var(--overlay-color)] px-2 [&:not(:only-child)]:max-w-20">
-                                            <Eye className="mr-1 h-[1.15rem] w-[1.15rem] text-fg-muted" />
-                                            <div className="overflow-hidden text-[0.8rem] font-extrabold uppercase whitespace-nowrap text-ellipsis text-fg-muted">{t('CTX_WATCHED')}</div>
-                                        </div>
-                                        :
-                                        null
-                                }
-                            </div>
-                        </div>
-                    </div>
-                </Button>
-            </ContextMenuTrigger>
-            <ContextMenuContent className="min-w-[12rem]">
-                <ContextMenuItem className="px-6 py-4 font-medium text-fg">
-                    {t('CTX_WATCH')}
-                </ContextMenuItem>
-                <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={onToggleWatched}>
-                    {watched ? t('CTX_MARK_NON_WATCHED') : t('CTX_MARK_WATCHED')}
-                </ContextMenuItem>
-                <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={onToggleSeasonWatched}>
-                    {seasonWatched ? t('CTX_UNMARK_REST') : t('CTX_MARK_REST')}
-                </ContextMenuItem>
-            </ContextMenuContent>
-        </ContextMenu>
+                    <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={onToggleWatched}>
+                        {watched ? t('CTX_MARK_NON_WATCHED') : t('CTX_MARK_WATCHED')}
+                    </ContextMenuItem>
+                    <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={onToggleSeasonWatched}>
+                        {seasonWatched ? t('CTX_UNMARK_REST') : t('CTX_MARK_REST')}
+                    </ContextMenuItem>
+                </ContextMenuContent>
+            </ContextMenu>
+            {
+            // The streams list stays one quiet click away. A sibling of the
+            // row, not inside it (a button inside a button is invalid and
+            // swallows focus); shown on hover and whenever focus is in the
+            // row or on it, so keyboard and gamepad reach it too.
+                canChooseSource ?
+                    <Button
+                        variant="ghost"
+                        onClick={chooseSource}
+                        title={t('EPISODE_CHOOSE_SOURCE')}
+                        className="absolute right-3 top-3 h-7 rounded-full bg-white/5 px-3 text-xs font-medium text-fg-muted opacity-0 transition hover:bg-white/10 hover:text-fg focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+                    >
+                        {t('EPISODE_CHOOSE_SOURCE')}
+                    </Button>
+                    :
+                    null
+            }
+        </div>
     );
 };
 

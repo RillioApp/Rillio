@@ -291,6 +291,8 @@ const MetaDetails = () => {
                                         metaName={metaDetails.metaItem?.content.type === 'Ready' ? (metaDetails.metaItem.content.content as MetaItemMetaDetails).name : null}
                                         metaTransportUrl={metaDetails.metaItem?.addon?.transportUrl ?? null}
                                         libraryItem={metaDetails.libraryItem}
+                                        lastStream={metaDetails.lastStream ?? null}
+                                        modelCurrent={streamPath.id === urlParams.videoId}
                                         onEpisodeSearch={handleEpisodeSearch}
                                     />
                                 </EpisodeArrows>

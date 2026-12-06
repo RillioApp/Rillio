@@ -13,22 +13,24 @@
  */
 
 import React from 'react';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
+import { useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, Puzzle } from 'lucide-react';
 import { Image } from 'rillio/components';
-import { usePlatform, useProfile } from 'rillio/common';
+import { usePlatform, useProfile, useToast } from 'rillio/common';
 import { openModal } from 'rillio/common/modalEvents';
 import { Button } from 'rillio/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from 'rillio/components/ui/select';
 import { cn } from 'rillio/components/ui/cn';
-import CuratedStreams from './CuratedStreams';
+import CuratedStreams, { type AutoPick } from './CuratedStreams';
 import CachedStreams from './CachedStreams';
 import useCachedStreams from './useCachedStreams';
 import StreamPlaceholder from './StreamPlaceholder';
 import SeasonEpisodePicker from '../EpisodePicker';
 
 const toPath = require('rillio-router/toPath').default;
+const { wantsAutoPlay } = require('rillio/common/episodeAutoPlay');
 
 const ALL_ADDONS_KEY = 'ALL';
 
@@ -48,14 +50,30 @@ type Props = {
     metaName?: string | null;
     metaTransportUrl?: string | null;
     libraryItem?: any;
+    // The stream this title was last played from (the core's lastStream):
+    // its torrent ranks first (the ranking's continuity term).
+    lastStream?: any;
+    // Whether the core's model has taken this route's video yet (its streams
+    // are this video's, not the previous one's).
+    modelCurrent?: boolean;
     onEpisodeSearch?: (season: number, episode: number) => void;
 };
 
-const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTransportUrl, libraryItem, onEpisodeSearch, ...props }: Props) => {
+const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTransportUrl, libraryItem, lastStream, modelCurrent = false, onEpisodeSearch, ...props }: Props) => {
     const { t } = useTranslation();
     const platform = usePlatform();
     const profile = useProfile();
     const navigate = useNavigate();
+    const location = useLocation();
+    const toast = useToast();
+    const [searchParams] = useSearchParams();
+    // An episode pick lands here asking to play on its own (see
+    // common/episodeAutoPlay); dropping the flag leaves the list, as before.
+    const autoPlay = wantsAutoPlay(searchParams);
+    const showList = React.useCallback(() => {
+        navigate(location.pathname, { replace: true });
+    }, [navigate, location.pathname]);
+    const watchingInfoHash = typeof lastStream?.infoHash === 'string' ? lastStream.infoHash : null;
     const streamsContainerRef = React.useRef<HTMLDivElement>(null);
     const [selectedAddon, setSelectedAddon] = React.useState(ALL_ADDONS_KEY);
     const onAddonSelected = React.useCallback((value: string) => {
@@ -149,6 +167,34 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
     // the on-device tiles; see the fallback below).
     const hasCuratedStreams = filteredStreams.length > 0;
 
+    // Auto-play: the curated recommendation plays as soon as the list has
+    // settled (CuratedStreams useAutoPick). When nothing can be picked the
+    // list opens instead, and says so: never a dead end.
+    const fallBackToList = React.useCallback(() => {
+        console.warn('StreamsList: no stream could be picked automatically, showing the list');
+        toast.show({ type: 'info', title: t('AUTO_PICK_NO_SOURCE'), timeout: 5000 });
+        showList();
+    }, [showList, t, toast]);
+    // Only once the core's model is on THIS video: until it has taken the
+    // route's load, its streams are the previous episode's (or none yet),
+    // and picking from them would play the wrong episode.
+    const autoPickLive = autoPlay && modelCurrent && typeof videoId === 'string';
+    const autoPick = React.useMemo<AutoPick | null>(() => (autoPickLive ? {
+        videoId: videoId as string,
+        loadingAddons: countLoadingAddons,
+        onPick: (stream: any) => {
+            navigate(toPath(stream.deepLinks.player), { replace: true, state: { autoPicked: true } });
+        },
+        onFallback: fallBackToList,
+    } : null), [autoPickLive, videoId, countLoadingAddons, navigate, fallBackToList]);
+    // No stream at all once every addon answered (or no addon to ask): the
+    // carousel never mounts, so the fallback is decided here.
+    React.useEffect(() => {
+        if (autoPickLive && countLoadingAddons === 0 && !hasCuratedStreams) {
+            fallBackToList();
+        }
+    }, [autoPickLive, countLoadingAddons, hasCuratedStreams, fallBackToList]);
+
     return (
         <div className={cn('flex flex-col', className)}>
             <div className="z-[2] mx-4 mt-4 flex items-center gap-x-2">
@@ -189,6 +235,24 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                         null
                 }
             </div>
+            {
+                // Auto-play in progress: say what is happening, and keep the
+                // list one click away.
+                autoPlay ?
+                    <div role="status" className="mx-4 mt-3 flex items-center justify-center gap-3 text-sm text-fg-muted">
+                        <span className="size-2 shrink-0 animate-pulse rounded-full bg-accent" />
+                        <span>{t('AUTO_PICK_STARTING')}</span>
+                        <Button
+                            variant="ghost"
+                            onClick={showList}
+                            className="h-7 rounded-full bg-white/5 px-3 text-xs font-medium text-fg-muted hover:bg-white/10 hover:text-fg"
+                        >
+                            {t('EPISODE_CHOOSE_SOURCE')}
+                        </Button>
+                    </div>
+                    :
+                    null
+            }
             {
                 // Fallback placement: with no curated carousel to sit in (no
                 // addons, or every one of them errored) the on-device copy still
@@ -251,6 +315,8 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                                 <div className="mt-4 flex flex-1 flex-col self-stretch overflow-y-auto" ref={streamsContainerRef}>
                                     <CuratedStreams
                                         streams={filteredStreams}
+                                        watchingInfoHash={watchingInfoHash}
+                                        autoPick={autoPick}
                                         leading={
                                             <CachedStreams
                                                 streams={cachedStreams}

@@ -2031,5 +2031,9 @@
 	"WELCOME_ALL_SET_BODY": "Enjoy your Supporters perks. Discover more in Settings whenever you're ready.",
 	"WELCOME_CONTINUE": "Continue",
 	"WELCOME_BACK": "Back",
-	"WELCOME_GET_STARTED": "Get started"
+	"WELCOME_GET_STARTED": "Get started",
+	"EPISODE_CHOOSE_SOURCE": "Choose source",
+	"PLAYER_CHOOSE_ANOTHER_SOURCE": "Choose another source",
+	"AUTO_PICK_STARTING": "Starting with the best source",
+	"AUTO_PICK_NO_SOURCE": "No source could be picked for you. Choose one below."
 }

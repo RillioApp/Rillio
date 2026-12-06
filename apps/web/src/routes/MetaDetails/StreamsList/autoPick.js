@@ -1,0 +1,58 @@
+// Copyright (C) 2017-2026 Smart code 203358507
+
+// When to play the recommended stream on its own (picking an episode plays it
+// directly; the streams list is one click away). Addons answer one by one, so
+// the recommendation (streamQuality.recommendStream, the one ranking) can
+// still change while the list fills in. This decides when it is safe to stop
+// waiting. Pure, with the clock passed in (jest-covered in
+// tests/autoPick.spec.js); useAutoPick in CuratedStreams drives it.
+
+// How long the best candidate must stay the same, while other addons are
+// still loading, before it is played. The addons a viewer installs for
+// streams typically answer within a second or two of each other; a
+// recommendation that held for this long while the rest stayed silent is
+// waiting on a slow addon, which is unlikely to change it. Chosen, not
+// measured: shorter risks playing a stream a moment before a better one
+// lands, longer is dead air on a click that should feel instant.
+const AUTO_PICK_SETTLE_MS = 1500;
+
+// The most time spent waiting once there is any candidate at all, however
+// the recommendation moves: a hung or very slow addon must not hold playback
+// hostage. Chosen, not measured (a few settle windows' worth); the viewer
+// can always open the streams list instead.
+const AUTO_PICK_MAX_WAIT_MS = 6000;
+
+const IDLE = Object.freeze({ bestKey: null, bestSince: null, firstSeenAt: null });
+
+/** Record the current best candidate (its key, or null when there is none). */
+const observe = (state, { now, bestKey }) => {
+    if (bestKey === state.bestKey) return state;
+    return {
+        bestKey,
+        bestSince: bestKey === null ? null : now,
+        firstSeenAt: state.firstSeenAt ?? (bestKey === null ? null : now),
+    };
+};
+
+/**
+ * What to do now: { verdict: 'pick' } plays the best candidate; 'fallback'
+ * opens the streams list (every addon answered and nothing can be played);
+ * 'wait' carries `recheckAt` (when the verdict can next change by time alone,
+ * null when only a new answer can change it).
+ */
+const decide = (state, { now, loadingAddons }) => {
+    if (loadingAddons === 0) {
+        return state.bestKey !== null ? { verdict: 'pick' } : { verdict: 'fallback' };
+    }
+    if (state.bestKey === null) {
+        return { verdict: 'wait', recheckAt: null };
+    }
+    const settledAt = state.bestSince + AUTO_PICK_SETTLE_MS;
+    const deadline = state.firstSeenAt + AUTO_PICK_MAX_WAIT_MS;
+    if (now >= settledAt || now >= deadline) {
+        return { verdict: 'pick' };
+    }
+    return { verdict: 'wait', recheckAt: Math.min(settledAt, deadline) };
+};
+
+module.exports = { observe, decide, IDLE, AUTO_PICK_SETTLE_MS, AUTO_PICK_MAX_WAIT_MS };
