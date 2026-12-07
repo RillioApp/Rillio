@@ -567,20 +567,10 @@ function ShellVideo(options) {
                 if (commandArgs && commandArgs.stream && typeof commandArgs.stream.url === 'string') {
                     // The handshake is mpv's answer to the channel's observes:
                     // if that answer never comes, the player must not sit
-                    // blank. The load fails with the error screen instead.
-                    var handshakeTimer = setTimeout(function() {
-                        if (destroyed || thisLoad !== loadSeq) {
-                            return;
-                        }
-                        loadSeq++;
-                        onError(Object.assign({}, ERROR.STREAM_FAILED_TO_LOAD, {
-                            critical: true,
-                            message: 'The player did not answer within ' + (LOAD_HANDSHAKE_TIMEOUT / 1000) + ' s',
-                            stream: commandArgs.stream
-                        }));
-                    }, LOAD_HANDSHAKE_TIMEOUT);
-                    channel.handshake.then(function (handshake) {
-                        clearTimeout(handshakeTimer);
+                    // blank. THIS load fails with the error screen; the wait
+                    // is this load's own, and the next load asks again
+                    // (ShellChannel `awaitHandshake`).
+                    channel.awaitHandshake(LOAD_HANDSHAKE_TIMEOUT).then(function (handshake) {
                         if (destroyed || thisLoad !== loadSeq) {
                             return;
                         }
@@ -661,6 +651,18 @@ function ShellVideo(options) {
                         onPropChanged('muted');
                         onPropChanged('subtitlesTracks');
                         onPropChanged('selectedSubtitlesTrackId');
+                    }, function (timedOut) {
+                        // A late answer starts nothing behind this error: the
+                        // load is moved on, so its `then` above finds it stale.
+                        if (destroyed || thisLoad !== loadSeq) {
+                            return;
+                        }
+                        loadSeq++;
+                        onError(Object.assign({}, ERROR.STREAM_FAILED_TO_LOAD, {
+                            critical: true,
+                            message: timedOut.message,
+                            stream: commandArgs.stream
+                        }));
                     });
                 } else {
                     onError(Object.assign({}, ERROR.UNSUPPORTED_STREAM, {

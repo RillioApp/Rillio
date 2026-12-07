@@ -15,10 +15,12 @@ const SIGNALS = ['mpv-prop-change', 'mpv-event-ended', 'rillio-stream-cb'];
 
 // `deferHandshake`: the shell's answers to the version / byte-plane queries
 // wait until `answer()`, the window in which a load is pending in ShellVideo.
-function fakeShell({ deferHandshake = false } = {}) {
+// `loseVersionReplies`: that many of mpv's version answers never arrive.
+function fakeShell({ deferHandshake = false, loseVersionReplies = 0 } = {}) {
     const bus = new EventEmitter();
     const sent = [];
     const held = [];
+    let lose = loseVersionReplies;
     const answer = () => held.splice(0).forEach((emit) => emit());
     const reply = (emit) => (deferHandshake ? held.push(emit) : Promise.resolve().then(emit));
     return {
@@ -30,6 +32,10 @@ function fakeShell({ deferHandshake = false } = {}) {
         send: (method, ...args) => {
             sent.push([method, ...args]);
             if (method === 'mpv-observe-prop' && args[0] === 'mpv-version') {
+                if (lose > 0) {
+                    lose--;
+                    return;
+                }
                 reply(() => bus.emit('mpv-prop-change', { name: 'mpv-version', data: 'mpv v0.41.0' }));
             }
             if (method === 'rillio-stream-cb-query') {
@@ -267,6 +273,54 @@ test('a load whose shell handshake never answers fails with the error screen, no
     shell.answer();
     await flush();
     expect(loadfiles(shell)).toEqual([]);
+});
+
+test('a lost handshake answer fails ONE load: the next load asks again and plays', async () => {
+    // The channel is one per app life and used to ask once: a lost answer
+    // meant every later load also ended in the error screen until a restart.
+    const shell = fakeShell({ loseVersionReplies: 1 });
+    const { video, errors } = build(shell);
+    load(video);
+    await flush();
+    jest.advanceTimersByTime(15000);
+    await flush();
+    expect(errors.map((e) => [e.critical, e.code])).toEqual([[true, 3]]);
+    expect(loadfiles(shell)).toEqual([]);
+
+    load(video, IH2, 1);
+    await flush();
+    expect(loadfiles(shell)).toEqual([`rillio://${IH2}/1`]);
+    jest.advanceTimersByTime(20000);
+    await flush();
+    expect(errors).toHaveLength(1);
+});
+
+test('asking again re-observes only what never answered, once', async () => {
+    const shell = fakeShell({ loseVersionReplies: 1 });
+    const { video } = build(shell);
+    // Every property but mpv-version answers, as mpv does on observe.
+    shell.bus.emit('mpv-prop-change', { name: 'volume', data: 100 });
+    const observed = () => shell.sent.filter(([method]) => method === 'mpv-observe-prop').map(([, name]) => name);
+    const firstAsk = observed();
+    load(video);
+    load(video);
+    await flush();
+    // Loads inside the first wait do not ask again.
+    expect(observed()).toEqual(firstAsk);
+    jest.advanceTimersByTime(15000);
+    await flush();
+    load(video);
+    load(video);
+    await flush();
+    const reasked = observed().slice(firstAsk.length);
+    expect(reasked).toContain('mpv-version');
+    expect(reasked).not.toContain('volume');
+    expect(new Set(reasked).size).toBe(reasked.length);
+    // Answered now: later loads ask nothing.
+    const afterAnswer = observed().length;
+    load(video);
+    await flush();
+    expect(observed().length).toBe(afterAnswer);
 });
 
 test('a load superseded before the bound does not fail later', async () => {

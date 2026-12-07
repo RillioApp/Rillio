@@ -11,7 +11,10 @@
 // each one once, keeps its latest value, and hands those to a player when it
 // attaches (what a fresh observer used to receive from mpv). The handshake a
 // load waits on (mpv version, whether the shell serves `rillio://`) is asked
-// once and answered for every load after it.
+// once and answered for every load after it. Each load's WAIT is its own
+// (`awaitHandshake`): if a wait runs out with no answer, the ask or its answer
+// was lost, and the next load asks again for what never answered. One lost
+// answer fails one load, not every load until the app restarts.
 //
 // Loads get their id here, and the shell echoes it on the END_FILE of the
 // mpv playlist entry that loadfile created, so an END_FILE names its load.
@@ -39,6 +42,10 @@ function ShellChannel(ipc) {
     var latestOrder = [];
     var nextLoadId = 1;
 
+    var versionAnswered = false;
+    // Set when a load's wait ran out before mpv's version came: the next
+    // load re-sends the observes that never answered.
+    var askAgain = false;
     var resolveMPVVersion;
     var mpvVersion = new Promise(function(resolve) {
         resolveMPVVersion = resolve;
@@ -56,6 +63,7 @@ function ShellChannel(ipc) {
     });
     ipc.on('mpv-prop-change', function(args) {
         if (args.name === 'mpv-version') {
+            versionAnswered = true;
             resolveMPVVersion(args.data);
         }
         if (!Object.prototype.hasOwnProperty.call(latest, args.name)) {
@@ -78,7 +86,35 @@ function ShellChannel(ipc) {
     ipc.send('rillio-stream-cb-query');
 
     // [mpvVersion, streamCbAvailable], settled once for the channel's life.
-    this.handshake = Promise.all([mpvVersion, streamCb]);
+    var handshake = Promise.all([mpvVersion, streamCb]);
+
+    // ONE load's wait for the handshake: resolves with it, or rejects after
+    // `timeoutMs`. mpv sends a property's current value on every observe
+    // registration, so asking again is re-observing what never answered
+    // (only that: a property that answered keeps its one observer). The
+    // byte-plane query needs no second ask; it always settles (above).
+    this.awaitHandshake = function(timeoutMs) {
+        if (askAgain && !versionAnswered) {
+            askAgain = false;
+            OBSERVED_PROPS.forEach(function(name) {
+                if (!Object.prototype.hasOwnProperty.call(latest, name)) {
+                    ipc.send('mpv-observe-prop', name);
+                }
+            });
+        }
+        return new Promise(function(resolve, reject) {
+            var timer = setTimeout(function() {
+                if (!versionAnswered) {
+                    askAgain = true;
+                }
+                reject(new Error('The player did not answer within ' + (timeoutMs / 1000) + ' s'));
+            }, timeoutMs);
+            handshake.then(function(answer) {
+                clearTimeout(timer);
+                resolve(answer);
+            });
+        });
+    };
 
     // `player`: { onPropChange(args), onEndFile(args) }. One player at a time:
     // attaching another detaches the previous one. The current value of every
