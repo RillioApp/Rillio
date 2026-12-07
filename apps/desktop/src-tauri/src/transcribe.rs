@@ -93,7 +93,9 @@ const EVENT: &str = "subtitles-generate";
 const MIN_CUE_MS: i64 = 1_200;
 const MS_PER_CHAR: i64 = 55;
 const CUE_GAP_MS: i64 = 80;
-/// The least a line is shown, when the next one starts right after it.
+/// The least a line is shown, when the next one starts right after it. The
+/// web applies the same rule over the whole track (generatedVtt.js, same
+/// names).
 const SHORTEST_CUE_MS: i64 = 300;
 
 /// How often the transcript is written to disk while a run is in flight (it
@@ -1182,9 +1184,12 @@ fn to_vtt<'a>(segments: impl Iterator<Item = &'a Segment>) -> String {
     sorted.sort_by_key(|s| s.start_ms);
     let mut out = String::from("WEBVTT\n\n");
     for (i, segment) in sorted.iter().enumerate() {
-        let mut end = segment.end_ms.max(segment.start_ms + 300);
+        // The rule of [`readable`] (and of the web's generatedVtt.js) over
+        // the whole track: across chunk edges a held line may reach into
+        // the next chunk's first line.
+        let mut end = segment.end_ms.max(segment.start_ms + SHORTEST_CUE_MS);
         if let Some(next) = sorted.get(i + 1) {
-            end = end.min(next.start_ms - CUE_GAP_MS).max(segment.start_ms + 300);
+            end = end.min(next.start_ms - CUE_GAP_MS).max(segment.start_ms + SHORTEST_CUE_MS).min(next.start_ms);
         }
         out.push_str(&format!("{} --> {}\n{}\n\n", stamp(segment.start_ms), stamp(end), segment.text));
     }
@@ -2059,6 +2064,16 @@ mod tests {
         assert_eq!(lines[3], "Held far too long.");
         assert_eq!(lines[5], "00:00:05.000 --> 00:00:06.000");
         assert_eq!(lines[8], "01:00:00.000 --> 01:00:02.000");
+    }
+
+    /// Review 0.1.55 round 2 P3-1, the saved file's half: the 300 ms floor
+    /// never runs past the next line's start, as in [`readable`].
+    #[test]
+    fn the_saved_vtt_never_overlaps() {
+        let segments = vec![seg(0, 250, "Eh."), seg(250, 500, "Oh."), seg(500, 750, "Ah."), seg(750, 1950, "Fine.")];
+        let vtt = to_vtt(segments.iter());
+        let lines: Vec<&str> = vtt.lines().filter(|l| l.contains("-->")).collect();
+        assert_eq!(lines, ["00:00:00.000 --> 00:00:00.250", "00:00:00.250 --> 00:00:00.500", "00:00:00.500 --> 00:00:00.750", "00:00:00.750 --> 00:00:01.950"], "{vtt}");
     }
 
     #[test]
