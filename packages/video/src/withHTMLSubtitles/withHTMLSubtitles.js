@@ -8,6 +8,15 @@ var subtitlesParser = require('./subtitlesParser');
 var subtitlesRenderer = require('./subtitlesRenderer');
 var subtitlesConverter = require('./subtitlesConverter');
 
+// Subtitle text (SRT or WebVTT) to cues. The converter is synchronous and may
+// throw; starting from a resolved promise turns a throw into a rejection, so
+// every caller handles a bad file in its own catch.
+function textToCues(text) {
+    return Promise.resolve(text)
+        .then(subtitlesConverter.convert)
+        .then(subtitlesParser.parse);
+}
+
 function withHTMLSubtitles(Video) {
     function VideoWithHTMLSubtitles(options) {
         options = options || {};
@@ -431,12 +440,7 @@ function withHTMLSubtitles(Video) {
 
                         function loadSubtitles(track, isFallback) {
                             getSubtitlesData(track, isFallback)
-                                .then(function(text) {
-                                    return subtitlesConverter.convert(text);
-                                })
-                                .then(function(text) {
-                                    return subtitlesParser.parse(text);
-                                })
+                                .then(textToCues)
                                 .then(function(result) {
                                     if (selectedTrackId !== selectedTrack.id) {
                                         return;
@@ -650,10 +654,7 @@ function withHTMLSubtitles(Video) {
                             }
                         }
                         if (selectedTrackId === generated.id) {
-                            subtitlesConverter.convert(commandArgs.text)
-                                .then(function(text) {
-                                    return subtitlesParser.parse(text);
-                                })
+                            textToCues(commandArgs.text)
                                 .then(function(result) {
                                     if (selectedTrackId !== generated.id) {
                                         return;
