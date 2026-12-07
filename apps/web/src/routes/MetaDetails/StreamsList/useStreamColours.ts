@@ -23,8 +23,21 @@ export type Colours = Record<string, ColourRecord>;
 
 type ProbeAnswer = { outcome: string, record: ColourRecord | null, fetchedBytes: number | null, millis: number, reason: string | null };
 
-const keysOf = (streams: any[]): string[] =>
+export const keysOf = (streams: any[]): string[] =>
     [...new Set(streams.map(colourKey).filter((key): key is string => key !== null))];
+
+// What the colour store remembers for these keys (POST /colour/lookup).
+// Rejects with the server's reason; the caller judges by name meanwhile.
+export const lookupColours = (serverUrl: string, keys: string[]): Promise<Colours> =>
+    serverFetch(new URL('colour/lookup', serverUrl), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ keys }),
+    })
+        .then((resp) => resp.json().then((body) => {
+            if (!resp.ok) throw new Error(`colour/lookup responded ${resp.status}: ${body && body.error}`);
+            return body as Colours;
+        }));
 
 // The store's records for these streams. A lookup that fails leaves every
 // stream to its name (said in the console, never on screen).
@@ -38,15 +51,7 @@ export const useRememberedColours = (streams: any[], serverUrl: string | null | 
         setColours({});
         if (!serverUrl || keys.length === 0) return undefined;
         let live = true;
-        serverFetch(new URL('colour/lookup', serverUrl), {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ keys }),
-        })
-            .then((resp) => resp.json().then((body) => {
-                if (!resp.ok) throw new Error(`colour/lookup responded ${resp.status}: ${body && body.error}`);
-                return body as Colours;
-            }))
+        lookupColours(serverUrl, keys)
             .then((found) => { if (live) setColours((current) => ({ ...found, ...current })); })
             .catch((error) => console.error('colour: the remembered kinds could not be read; streams are judged by name', error));
         return () => { live = false; };

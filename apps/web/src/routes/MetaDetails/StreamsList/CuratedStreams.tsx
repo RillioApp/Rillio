@@ -18,6 +18,7 @@ import { ChevronDown, Play, Download, RefreshCw, LayoutGrid } from 'lucide-react
 import { useCore } from 'rillio/core';
 import { useProfile, languages } from 'rillio/common';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
+import { wantedStreamLanguage } from 'rillio/common/wantedStreamLanguage';
 import useCacheDownload from 'rillio/common/useCacheDownload';
 import { cn } from 'rillio/components/ui/cn';
 import { Button } from 'rillio/components/ui/button';
@@ -101,10 +102,6 @@ const providerOf = (stream: any) => {
 };
 
 const playHref = (stream: any) => (stream.deepLinks ? stream.deepLinks.player : null);
-
-// ISO 639-2 code for the app's interface language ('en-US' -> 'eng').
-const interfaceLangCode = (interfaceLanguage: string) =>
-    languages.toCode((interfaceLanguage || 'en').split('-')[0]);
 
 // Searchable pill combobox for the wanted audio/subtitles language. Radix Popover
 // portals to body (no more hand-rolled position:fixed anchoring inside the
@@ -444,9 +441,7 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
     // The wanted language IS the core subtitles-language setting (one source of
     // truth: the player reads the same field to pick the default subtitle track).
     // Defaults to the interface language until the user picks something.
-    const lang = React.useMemo(() => {
-        return languages.toCode(profile.settings.subtitlesLanguage || interfaceLangCode(profile.settings.interfaceLanguage));
-    }, [profile.settings.subtitlesLanguage, profile.settings.interfaceLanguage]);
+    const lang = React.useMemo(() => wantedStreamLanguage(profile.settings), [profile.settings.subtitlesLanguage, profile.settings.interfaceLanguage]);
 
     const setLang = React.useCallback((code: string) => {
         core.transport.dispatch({

@@ -12,7 +12,7 @@ import { getPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
 // The offer behind the toast (jest-covered in tests/preloadOffer.spec.js).
 const { offerPreload, isActive } = require('./preloadOffer');
 // What a running preload is doing (jest-covered in tests/preloadStatus.spec.js).
-const { describePreload, isSettled, nextStats } = require('./preloadStatus');
+const { describePreload, isSettled, nextStats, shortEpisodeLabel, PRELOAD_POLL_MS, PRELOAD_NOTICE_MS } = require('./preloadStatus');
 
 // Offers to preload the NEXT episode's torrent into the local cache while the
 // current one plays, so the binge transition starts instantly. The prompt shows
@@ -40,16 +40,6 @@ const END_PROMPT_REMAINING_MS = 10 * 60 * 1000;
 // An armed paused-start that is never consumed (user backed out mid-transition)
 // must not leak into an unrelated playback hours later.
 const PAUSED_START_TTL_MS = 30 * 60 * 1000;
-// How often a running preload's numbers are read while it runs (and only
-// then). A UI cadence, not a measurement: often enough that the ring visibly
-// moves and the speed is current, rare enough to be noise next to the
-// player's own stats poll (5 s, useStatistics).
-const PRELOAD_POLL_MS = 2000;
-// The episode title is cut to this many characters in the short label (the
-// ring's details and the toasts are one line).
-const EPISODE_TITLE_MAX = 32;
-// How long the "started" and "ready" messages stay in the prompt region.
-const PRELOAD_NOTICE_MS = 4000;
 
 type PreloadRun = {
     forVideoId: string | null,
@@ -112,15 +102,10 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
     // "Episode 53: The Title", short. The episode the preload is for, held
     // with the run so a later nextVideo change cannot relabel it.
     const [runLabel, setRunLabel] = React.useState<string>('');
-    const labelOf = (video: UseNextEpisodePreloadArgs['player']['nextVideo']): string => {
-        const number = typeof video?.episode === 'number' ? t('PRELOAD_EPISODE_LABEL', { number: video.episode }) : t('PLAYER_NEXT_VIDEO');
-        const title = typeof video?.title === 'string' ? video.title.trim() : '';
-        // Many addons title an untitled episode "Episode 2": that only
-        // repeats the number ("Episode 2: Episode 2").
-        if (title.length === 0 || title.toLowerCase() === number.toLowerCase()) return number;
-        const short = title.length > EPISODE_TITLE_MAX ? `${title.slice(0, EPISODE_TITLE_MAX - 1).trimEnd()}…` : title;
-        return `${number}: ${short}`;
-    };
+    const labelOf = (video: UseNextEpisodePreloadArgs['player']['nextVideo']): string => shortEpisodeLabel(
+        typeof video?.episode === 'number' ? t('PRELOAD_EPISODE_LABEL', { number: video.episode }) : t('PLAYER_NEXT_VIDEO'),
+        video?.title,
+    );
 
     // The preloadable stream: the core injects the binge-group matched stream as
     // the next video's ONLY stream (crates/core models/player.rs

@@ -19,6 +19,32 @@ const { torrentNumbers } = require('../../common/mediaStats');
 
 const PHASES = Object.freeze(['hidden', 'starting', 'waitingPeers', 'downloading', 'paused', 'ready', 'failed']);
 
+// How often a running preload's numbers are read while it runs (and only
+// then). A UI cadence, not a measurement: often enough that the ring visibly
+// moves and the speed is current, rare enough to be noise next to the
+// player's own stats poll (5 s, useStatistics). Shared by the player's
+// next-episode preload and the episode list's.
+const PRELOAD_POLL_MS = 2000;
+
+// How long the "started" and "ready" messages stay up (a failure stays
+// twice as long: it carries a way to another source).
+const PRELOAD_NOTICE_MS = 4000;
+
+// The episode title is cut to this many characters in the short label (the
+// ring's details and the toasts are one line).
+const EPISODE_TITLE_MAX = 32;
+
+// "Episode 53: The Title", short: `number` is the translated number label
+// (PRELOAD_EPISODE_LABEL, or what stands in for it). Many addons title an
+// untitled episode "Episode 2": that only repeats the number, so it is left
+// out ("Episode 2", not "Episode 2: Episode 2").
+const shortEpisodeLabel = (number, title) => {
+    const trimmed = typeof title === 'string' ? title.trim() : '';
+    if (trimmed.length === 0 || trimmed.toLowerCase() === number.toLowerCase()) return number;
+    const short = trimmed.length > EPISODE_TITLE_MAX ? `${trimmed.slice(0, EPISODE_TITLE_MAX - 1).trimEnd()}…` : trimmed;
+    return `${number}: ${short}`;
+};
+
 // The stats value once the engine stopped answering for a file it HAD
 // answered for: the torrent left the engine (deleted on the Cache page, say).
 const GONE = Object.freeze({ gone: true });
@@ -100,4 +126,4 @@ const detailsKeys = (phase) => {
     }
 };
 
-module.exports = { PHASES, GONE, nextStats, describePreload, isSettled, ringParts, detailsKeys };
+module.exports = { PHASES, GONE, PRELOAD_POLL_MS, PRELOAD_NOTICE_MS, nextStats, describePreload, isSettled, ringParts, detailsKeys, shortEpisodeLabel };

@@ -1,6 +1,15 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-const { describePreload, isSettled, nextStats, GONE, ringParts, detailsKeys } = require('../src/routes/Player/preloadStatus');
+const { describePreload, isSettled, nextStats, GONE, ringParts, detailsKeys, shortEpisodeLabel } = require('../src/routes/Player/preloadStatus');
+
+describe('shortEpisodeLabel', () => {
+    it('joins the number and the title, leaves out a title that only repeats the number, and cuts a long one', () => {
+        expect(shortEpisodeLabel('Episode 5', 'The Wolf and the Lion')).toBe('Episode 5: The Wolf and the Lion');
+        expect(shortEpisodeLabel('Episode 5', ' episode 5 ')).toBe('Episode 5');
+        expect(shortEpisodeLabel('Episode 5', undefined)).toBe('Episode 5');
+        expect(shortEpisodeLabel('Episode 5', 'A'.repeat(40))).toBe(`Episode 5: ${'A'.repeat(31)}…`);
+    });
+});
 
 const MB = 1000 * 1000;
 const stats = (over) => ({
