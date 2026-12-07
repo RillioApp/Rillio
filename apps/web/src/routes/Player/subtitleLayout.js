@@ -496,7 +496,7 @@ const layoutSentence = (input, settings, language, fit) => {
     };
     const cps = READING_SPEEDS[settings.readingSpeed] * script.readingScale;
     const sentence = prepare(input.text, rules, limits);
-    if (sentence.tokens.length === 0) return [];
+    if (sentence.tokens.length === 0) return { parts: [], untilMatters: false };
     const startMs = input.startMs;
     // Trimmed here, not in the shell: the span is the voice detector's
     // evidence and is stored as heard; how long a text can take to say is a
@@ -505,8 +505,18 @@ const layoutSentence = (input, settings, language, fit) => {
     const heardEndMs = Math.max(input.endMs, startMs);
     // Speech resuming inside the span is speech: never trimmed before it.
     const lastOnsetMs = Math.max(startMs, ...input.onsets.filter((onset) => onset < heardEndMs));
-    const endMs = Math.min(heardEndMs, Math.max(startMs + longestSayMs, lastOnsetMs));
-    const parts = splitSentence(sentence, endMs - startMs, limits);
+    let endMs = Math.min(heardEndMs, Math.max(startMs + longestSayMs, lastOnsetMs));
+    let parts = splitSentence(sentence, endMs - startMs, limits);
+    // A sentence too long for one cue heard in (almost) no time: its parts
+    // would follow one another 1 ms apart, each up for 1 ms (review round
+    // 2). It is given the 833 ms floor for each part, up to the next
+    // sentence's start (`untilMs`), and split again for that time.
+    const floorMs = parts.length * SHORTEST_PART_MS;
+    const stretched = parts.length > 1 && endMs - startMs < floorMs;
+    if (stretched) {
+        endMs = Math.max(endMs, Math.min(startMs + floorMs, input.untilMs === null ? Infinity : input.untilMs));
+        parts = splitSentence(sentence, endMs - startMs, limits);
+    }
     const total = sentence.chars[sentence.tokens.length] || 1;
     const shares = parts.map((part) => startMs + Math.round((endMs - startMs) * sentence.chars[part.from] / total));
     const starts = shares.slice();
@@ -540,7 +550,7 @@ const layoutSentence = (input, settings, language, fit) => {
     }
     // Strictly in order, even for a span far shorter than its text.
     for (let k = 1; k < starts.length; k += 1) starts[k] = Math.max(starts[k], starts[k - 1] + 1);
-    return parts.map((part, k) => {
+    const laid = parts.map((part, k) => {
         const text = part.lines.join('\n');
         return {
             startMs: starts[k],
@@ -554,6 +564,9 @@ const layoutSentence = (input, settings, language, fit) => {
             rules,
         };
     });
+    // `untilMatters`: the parts depend on the next sentence's start (the
+    // cache keeps them only while it stays).
+    return { parts: laid, untilMatters: stretched };
 };
 
 /**
@@ -608,16 +621,18 @@ const layoutTrack = (sentences, settings, options = {}) => {
     const spans = sorted.map((sentence, k) => {
         const next = sorted[k + 1];
         const endMs = Math.max(sentence.endMs, sentence.startMs);
-        return { ...sentence, endMs: next ? Math.min(endMs, next.startMs) : endMs };
+        return { ...sentence, endMs: next ? Math.min(endMs, next.startMs) : endMs, untilMs: next ? next.startMs : null };
     });
     const cache = options.cache === undefined || options.cache === null ? null : forContext(options.cache, { settings, language, fit });
     const used = new Map();
     const parts = spans.flatMap((sentence) => {
-        if (cache === null) return layoutSentence(sentence, settings, language, fit);
+        if (cache === null) return layoutSentence(sentence, settings, language, fit).parts;
         const key = `${sentence.startMs}:${sentence.endMs}:${sentence.onsets.join(',')}:${sentence.text}`;
-        const laid = cache.parts.get(key) || layoutSentence(sentence, settings, language, fit);
+        const known = cache.parts.get(key);
+        const fresh = known === undefined || (known.untilMatters && known.untilMs !== sentence.untilMs);
+        const laid = fresh ? { ...layoutSentence(sentence, settings, language, fit), untilMs: sentence.untilMs } : known;
         used.set(key, laid);
-        return laid;
+        return laid.parts;
     });
     // Only this track's sentences are kept (a sentence whose span changed
     // is a new key; its old one goes).

@@ -485,6 +485,21 @@ describe('subtitle layout: any input comes out in order', () => {
         expect(cues.length).toBeGreaterThan(0);
     });
 
+    it('a long sentence heard in no time still gives each of its cues the 833 ms floor where the next allows', () => {
+        // Review round 2: its parts were 1 ms apart, so all but the last
+        // were up for 1 ms.
+        const alone = lay([sentence(1000, 1000, MICHAEL_ROW)]);
+        expect(alone.length).toBeGreaterThan(1);
+        for (const cue of alone) expect(cue.endMs - cue.startMs).toBeGreaterThanOrEqual(SHORTEST_PART_MS);
+        expectSameWords(alone, MICHAEL_ROW);
+        // The next sentence 1.2 s later: the parts share what time there is,
+        // and none runs into it.
+        const tight = lay([sentence(1000, 1000, MICHAEL_ROW), sentence(2200, 3500, 'Next one.')]);
+        expectOrdered(tight);
+        expectSameWords(tight, `${MICHAEL_ROW} Next one.`);
+        for (const cue of tight) expect(cue.endMs - cue.startMs).toBeGreaterThan(300);
+    });
+
     it('two sentences heard from the same moment come out one after the other', () => {
         const cues = lay([sentence(1000, 2000, 'Alpha.'), sentence(1000, 3000, 'Beta.')]);
         expectOrdered(cues);
@@ -583,6 +598,15 @@ describe('subtitle layout: the cache', () => {
         // parts are the very same; the second's span is clipped differently
         // only if the new one starts inside it, and here it does not.
         for (const [key, parts] of first) expect(cache.parts.get(key)).toBe(parts);
+    });
+
+    it('lays a sentence heard in no time out again when the next one arrives', () => {
+        // Its parts take time up to the next sentence's start.
+        const cache = createLayoutCache();
+        const zero = sentence(1000, 1000, MICHAEL_ROW);
+        lay([zero], {}, { cache });
+        const both = [zero, sentence(2200, 3500, 'Next one.')];
+        expect(lay(both, {}, { cache })).toEqual(lay(both));
     });
 
     it('compares the box by its values, not by the object that holds them', () => {
