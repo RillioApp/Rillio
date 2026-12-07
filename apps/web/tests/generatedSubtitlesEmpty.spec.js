@@ -36,6 +36,9 @@ beforeAll(() => {
     global.document = { createElement: fakeElement };
     global.requestAnimationFrame = () => 1;
     global.cancelAnimationFrame = () => {};
+    // The layer lays its lines out again when the window resizes.
+    global.window.addEventListener = () => {};
+    global.window.removeEventListener = () => {};
 });
 
 function StubVideo() {

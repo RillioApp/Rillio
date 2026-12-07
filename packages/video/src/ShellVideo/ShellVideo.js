@@ -101,7 +101,22 @@ var stremioToMPVProps = {
     'subtitlesOutlineColor': 'sub-border-color',
     'hdrInfo': null,
     'videoScale': null,
+    // The picture's display aspect (width / height, rotation applied), from
+    // mpv's video-params; null until the first frame. The HTML subtitle box
+    // is a share of the picture as shown (withHTMLSubtitles/subtitleBox).
+    'pictureAspect': null,
 };
+
+// mpv's display size (dw x dh: the frame scaled by its pixel aspect) turned
+// a quarter: a rotated picture shows dh wide.
+function pictureAspectOf(params) {
+    var dw = params.dw;
+    var dh = params.dh;
+    if (typeof dw !== 'number' || typeof dh !== 'number' || dw <= 0 || dh <= 0) {
+        return null;
+    }
+    return params.rotate === 90 || params.rotate === 270 ? dh / dw : dw / dh;
+}
 
 function parseVersion(version) {
     return version.split('.').slice(0, 2).map(function (v) { return parseInt(v); });
@@ -298,6 +313,11 @@ function ShellVideo(options) {
                     props.hdrInfo = null;
                 }
                 onPropChanged('hdrInfo');
+                var aspect = pictureAspectOf(params);
+                if (aspect !== (props.pictureAspect || null)) {
+                    props.pictureAspect = aspect;
+                    onPropChanged('pictureAspect');
+                }
                 break;
             }
             // In that case onPropChanged() is manually invoked as track-list contains all
@@ -411,6 +431,7 @@ function ShellVideo(options) {
     function getProp(propName) {
         if (propName === 'hdrInfo') return props.hdrInfo || null;
         if (propName === 'videoScale') return props.videoScale || 'contain';
+        if (propName === 'pictureAspect') return props.pictureAspect || null;
         if(stremioToMPVProps[propName]) return props[stremioToMPVProps[propName]];
         // eslint-disable-next-line no-console
         console.log('Unsupported prop requested', propName);
@@ -715,6 +736,7 @@ function ShellVideo(options) {
                 onPropChanged('audioTracks');
                 onPropChanged('selectedAudioTrackId');
                 onPropChanged('chapters');
+                onPropChanged('pictureAspect');
                 setBackground(true);
                 break;
             }

@@ -7,6 +7,7 @@ var binarySearchUpperBound = require('./binarySearchUpperBound');
 var subtitlesParser = require('./subtitlesParser');
 var subtitlesRenderer = require('./subtitlesRenderer');
 var subtitlesConverter = require('./subtitlesConverter');
+var subtitleBoxWidth = require('./subtitleBox').subtitleBoxWidth;
 
 // Subtitle text (SRT or WebVTT) to cues. The converter is synchronous and may
 // throw; starting from a resolved promise turns a throw into a rejection, so
@@ -108,9 +109,29 @@ function withHTMLSubtitles(Video) {
             removeNativeTrack();
             subtitlesElement.style.display = '';
         }
+        // The box a line wraps in follows the picture as shown (subtitleBox):
+        // its aspect comes from the player (the shell's `pictureAspect`) or,
+        // with an HTML video, from the element; a resize of the window or of
+        // the picture lays the shown cues out again.
+        var pictureAspect = null;
+        var videoScale = 'contain';
+        function shownPictureAspect() {
+            if (pictureAspect !== null) {
+                return pictureAspect;
+            }
+            if (videoElement && videoElement.videoWidth > 0 && videoElement.videoHeight > 0) {
+                return videoElement.videoWidth / videoElement.videoHeight;
+            }
+            return null;
+        }
+        function onBoxResize() {
+            forceRender = true;
+        }
+        window.addEventListener('resize', onBoxResize);
         if (videoElement) {
             videoElement.addEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
             videoElement.addEventListener('webkitendfullscreen', onWebkitEndFullscreen);
+            videoElement.addEventListener('resize', onBoxResize);
         }
 
         var videoState = {
@@ -203,10 +224,13 @@ function withHTMLSubtitles(Video) {
 
             subtitlesElement.style.bottom = offset + '%';
             subtitlesElement.style.opacity = opacity;
+            var boxWidth = subtitleBoxWidth({ width: containerElement.clientWidth, height: containerElement.clientHeight }, shownPictureAspect(), videoScale);
             subtitlesRenderer.render(cuesByTime, timeIndex).forEach(function(cueNode) {
                 cueNode.style.display = 'inline-block';
                 cueNode.style.padding = '0.2em';
                 cueNode.style.whiteSpace = 'pre-wrap';
+                cueNode.style.boxSizing = 'border-box';
+                cueNode.style.maxWidth = boxWidth === null ? '' : boxWidth + 'px';
                 var fontSizeMultiplier = window.screen720p ? 1.538 : 1;
                 cueNode.style.fontSize = Math.floor((size / 25) * fontSizeMultiplier) + 'vmin';
                 cueNode.style.color = textColor;
@@ -257,6 +281,16 @@ function withHTMLSubtitles(Video) {
                         }
                         videoState.playbackSpeed = propValue;
                     }
+                    break;
+                }
+                case 'pictureAspect': {
+                    pictureAspect = typeof propValue === 'number' && propValue > 0 ? propValue : null;
+                    forceRender = true;
+                    break;
+                }
+                case 'videoScale': {
+                    videoScale = typeof propValue === 'string' ? propValue : 'contain';
+                    forceRender = true;
                     break;
                 }
             }
@@ -721,9 +755,11 @@ function withHTMLSubtitles(Video) {
                 case 'destroy': {
                     command('unload');
                     destroyed = true;
+                    window.removeEventListener('resize', onBoxResize);
                     if (videoElement) {
                         videoElement.removeEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
                         videoElement.removeEventListener('webkitendfullscreen', onWebkitEndFullscreen);
+                        videoElement.removeEventListener('resize', onBoxResize);
                     }
                     onPropChanged('extraSubtitlesSize');
                     onPropChanged('extraSubtitlesOffset');
