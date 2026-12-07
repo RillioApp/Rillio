@@ -36,6 +36,17 @@ describe('text measure', () => {
         expect(measure('abcd')).toBe(80);
     });
 
+    it('is the same measure for the same font until the fonts load again', () => {
+        // The layout's cache holds while the box and its measure are the
+        // same (subtitleLayout.js forContext): one font, one measure.
+        const { measureIn, forget } = require('../src/routes/Player/textMeasure');
+        const font = 'normal 400 40px "Nunito Sans", sans-serif';
+        expect(measureIn(font)).toBe(measureIn(font));
+        const before = measureIn(font);
+        forget();
+        expect(measureIn(font)).not.toBe(before);
+    });
+
     it('refuses a font the canvas did not take, loudly, instead of measuring in 10px sans-serif', () => {
         const { measureIn } = require('../src/routes/Player/textMeasure');
         const measure = measureIn('normal 400 40 "Nunito Sans", sans-serif');

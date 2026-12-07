@@ -585,6 +585,20 @@ describe('subtitle layout: the cache', () => {
         for (const [key, parts] of first) expect(cache.parts.get(key)).toBe(parts);
     });
 
+    it('compares the box by its values, not by the object that holds them', () => {
+        // Review round 2: a fit whose room changed in place kept the old
+        // layout; an equal fit in a new object laid everything out again.
+        const measure = (text) => [...text].length * 10;
+        const cache = createLayoutCache();
+        const fit = { room: 300, measure };
+        lay(track, {}, { fit, cache });
+        const kept = new Map(cache.parts);
+        lay(track, {}, { fit: { room: 300, measure }, cache });
+        for (const [key, parts] of kept) expect(cache.parts.get(key)).toBe(parts);
+        fit.room = 600;
+        expect(lay(track, {}, { fit, cache })).toEqual(lay(track, {}, { fit: { room: 600, measure } }));
+    });
+
     it('starts over when a setting, the language or the box changes', () => {
         const cache = createLayoutCache();
         lay(track, {}, { cache });

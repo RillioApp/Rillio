@@ -671,14 +671,19 @@ const layoutTrack = (sentences, settings, options = {}) => {
  */
 const createLayoutCache = () => ({ context: null, parts: new Map() });
 
+// Compared by value, and kept as a copy: a box or settings object changed in
+// place is a change (review round 2). A box is the same when its room and
+// its measure are (textMeasure gives one measure per font).
+const sameFit = (a, b) => (a === null || b === null ? a === b : a.room === b.room && a.measure === b.measure);
 const forContext = (cache, context) => {
     const known = cache.context;
-    const same = known !== null && known.language === context.language && known.fit === context.fit &&
+    const same = known !== null && known.language === context.language && sameFit(known.fit, context.fit) &&
         known.settings.readingSpeed === context.settings.readingSpeed &&
         known.settings.lineLength === context.settings.lineLength &&
         known.settings.lines === context.settings.lines;
     if (!same) {
-        cache.context = { ...context, settings: { ...context.settings } };
+        const fit = context.fit === null ? null : { room: context.fit.room, measure: context.fit.measure };
+        cache.context = { language: context.language, fit, settings: { ...context.settings } };
         cache.parts = new Map();
     }
     return cache;
