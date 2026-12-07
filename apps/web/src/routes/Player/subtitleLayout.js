@@ -28,7 +28,10 @@
 //   the next cue is closed to two frames (standards-research.md 5.1
 //   Lead-out, 5.2 Step 4). The parts of one sentence so cover its speech.
 // - a speech span far longer than its text could take to say (music the
-//   voice detector kept) is trimmed to the slowest speech first.
+//   voice detector kept) is trimmed to the slowest speech first, never
+//   before the place speech last resumes in it.
+// - CJK text is broken at guessed word edges (no word segmenter): a run of
+//   hiragana can still break inside a word (standards-research.md 5.2).
 //
 // TIMING INSIDE A SENTENCE IS AN ESTIMATE until word-level timing exists:
 // the recognizer gives none, so a part of a sentence is timed by its share
