@@ -25,6 +25,8 @@ const PROFILE_KEYS = [
     'search_history', 'streaming_server_urls', 'notifications', 'calendar',
     'dismissed_events', 'rillio.displayName', 'rillio.syncLog',
     'rillio.preloadPrompt.enabled', 'rillio.autoPick.preference',
+    // common/subtitleLayoutPrefs SUBTITLE_LAYOUT_KEYS
+    'rillio.subtitleLayout.readingSpeed', 'rillio.subtitleLayout.lineLength', 'rillio.subtitleLayout.lines',
 ];
 
 type Props = {

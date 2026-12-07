@@ -5,6 +5,7 @@ import { animate } from 'motion';
 import { useTranslation } from 'react-i18next';
 import { CONSTANTS, onFileDrop, onShortcut, useToast } from 'rillio/common';
 import { getTauri } from 'rillio/common/Platform/shell/isShell';
+import { getSubtitleLayout, onSubtitleLayoutChange, type SubtitleLayout } from 'rillio/common/subtitleLayoutPrefs';
 import { langMatches, pickSubtitlesTrack } from './smartTracks';
 import type { AiModelsRequest } from './AiModelsDialog/AiModelsDialog';
 import type {
@@ -33,10 +34,13 @@ const formatDelaySeconds = (ms: number) => `${ms >= 0 ? '+' : ''}${(ms / 1000).t
 
 // What the shell's AI subtitles worker sends on `subtitles-generate` (src-tauri
 // transcribe.rs). `audioTrack`: the audio track (mpv aid) the transcript is of.
-type GeneratedSegment = { startMs: number, endMs: number, text: string };
+// `segments` are recognized SENTENCES with their speech span and the onsets
+// inside it (transcribe.rs `Sentence`), not cues: subtitleLayout.js makes
+// the cues, here, under the viewer's settings.
+type GeneratedSentence = { startMs: number, endMs: number, text: string, onsets: number[] };
 type GenerateEvent =
     | { kind: 'status', url: string, audioTrack: number, state: 'downloading' | 'loading' | 'running' | 'done' | 'idle' | 'error', detail: string | null, progress: number | null }
-    | { kind: 'segments', url: string, audioTrack: number, language: string | null, segments: GeneratedSegment[] };
+    | { kind: 'segments', url: string, audioTrack: number, language: string | null, segments: GeneratedSentence[] };
 
 // The start's refusal while the speech model is not installed (jest-covered
 // in tests/modelMissing.spec.js).
@@ -51,6 +55,9 @@ type AiVariants = { variants: number[], selected: number | null };
 // tests/subtitleOffset.spec.js).
 const { appliedSubtitlesOffset } = require('./subtitleOffset');
 const { toVtt } = require('./generatedVtt');
+// The one layout of AI subtitles: sentences to cues (jest-covered in
+// tests/subtitleLayout.spec.js), under the viewer's settings.
+const { layoutTrack } = require('./subtitleLayout');
 
 const GENERATED_TRACK_ID = 'GENERATED';
 
@@ -135,8 +142,11 @@ const useSubtitles = ({
     // kept here so switching back shows them at once.
     const [aiVariants, setAiVariants] = useState<AiVariants>(EMPTY_VARIANTS);
     const aiVariantsRef = useRef<AiVariants>(aiVariants);
-    const variantSegments = useRef<Map<number, Map<number, GeneratedSegment>>>(new Map());
+    const variantSegments = useRef<Map<number, Map<number, GeneratedSentence>>>(new Map());
     const variantLang = useRef<Map<number, string>>(new Map());
+    // The viewer's AI subtitle layout (common/subtitleLayoutPrefs), kept
+    // current by its change events below.
+    const subtitleLayoutRef = useRef<SubtitleLayout>(getSubtitleLayout());
     const updateVariants = useCallback((action: object): AiVariants => {
         const next: AiVariants = reduceVariants(aiVariantsRef.current, action);
         if (next !== aiVariantsRef.current) {
@@ -391,16 +401,26 @@ const useSubtitles = ({
             .finally(() => setAutoSyncRunning(false));
     }, [changeDelay, t, toast]);
 
-    // The renderer has one generated track; it shows the selected variant.
+    // The renderer has one generated track; it shows the selected variant,
+    // laid out in its spoken language (its line-break rules) under the
+    // viewer's AI subtitle settings. The frame rate is not known here, so
+    // the gap between cues is two frames at 24 fps (the layout's default).
     const pushGenerated = useCallback(() => {
         const aid = aiVariantsRef.current.selected;
         const segments = aid === null ? undefined : variantSegments.current.get(aid);
-        videoRef.current.setGeneratedSubtitles(
-            toVtt(segments ? segments.values() : []),
-            aid === null ? null : variantLang.current.get(aid) ?? null,
-            t('SUBTITLES_GENERATED_LABEL'),
-        );
+        const language = aid === null ? null : variantLang.current.get(aid) ?? null;
+        const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language });
+        videoRef.current.setGeneratedSubtitles(toVtt(cues), language, t('SUBTITLES_GENERATED_LABEL'));
     }, [t]);
+
+    // A layout setting saved in Settings (a modal over this player) lays the
+    // AI track out again at once, from the sentences already here: no
+    // recognition runs again. Only while there is an AI track to lay out:
+    // pushing with none would add an empty AI track to the menu.
+    useEffect(() => onSubtitleLayoutChange((layout) => {
+        subtitleLayoutRef.current = layout;
+        if (aiVariantsRef.current.selected !== null) pushGenerated();
+    }), [pushGenerated]);
 
     // The model download's dialog: open while the viewer is asked (and,
     // after the yes, while it downloads, until they hide it).

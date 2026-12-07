@@ -1,11 +1,16 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCore } from 'rillio/core';
 import { CONSTANTS, languageNames, useLanguageSorting, usePlatform, useToast } from 'rillio/common';
 import { getPreloadPromptEnabled, setPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
 import { getAutoPickPreference, setAutoPickPreference, type AutoPickPreference } from 'rillio/common/autoPickPrefs';
+import { getSubtitleLayout, setSubtitleLayout, type ReadingSpeed, type SubtitleLayout } from 'rillio/common/subtitleLayoutPrefs';
 
 const LANGUAGES_NAMES: Record<string, string> = languageNames;
+
+// The AI subtitle line lengths offered, inside the layout's 32-50 (Netflix
+// and Prime Video's 42 in the middle).
+const AI_SUBTITLES_LINE_LENGTHS = [32, 37, 42, 46, 50];
 
 const usePlayerOptions = (profile: Profile) => {
     const { t } = useTranslation();
@@ -288,6 +293,44 @@ const usePlayerOptions = (profile: Profile) => {
         }
     }), [autoPickPreference, t, toast]);
 
+    // How AI subtitles are laid out: web-only too (common/subtitleLayoutPrefs).
+    // The player re-lays-out the AI track as soon as one is saved.
+    const [subtitleLayout, setSubtitleLayoutState] = useState<SubtitleLayout>(getSubtitleLayout);
+    const saveSubtitleLayout = useCallback(<N extends keyof SubtitleLayout>(name: N, value: SubtitleLayout[N]) => {
+        // Shown only once saved: a failed save says so and the select keeps
+        // the value that is really in effect.
+        if (setSubtitleLayout(name, value)) {
+            setSubtitleLayoutState(getSubtitleLayout());
+        } else {
+            toast.show({ type: 'error', title: t('SETTINGS_AI_SUBTITLES_SAVE_FAILED'), timeout: 5000 });
+        }
+    }, [t, toast]);
+    const aiSubtitlesReadingSpeedSelect = useMemo(() => ({
+        options: [
+            { value: 'slow', label: t('SETTINGS_AI_SUBTITLES_READING_SLOW') },
+            { value: 'standard', label: t('SETTINGS_AI_SUBTITLES_READING_STANDARD') },
+            { value: 'fast', label: t('SETTINGS_AI_SUBTITLES_READING_FAST') },
+        ],
+        value: subtitleLayout.readingSpeed,
+        onSelect: (value: ReadingSpeed) => saveSubtitleLayout('readingSpeed', value),
+    }), [saveSubtitleLayout, subtitleLayout.readingSpeed, t]);
+    const aiSubtitlesLineLengthSelect = useMemo(() => ({
+        options: AI_SUBTITLES_LINE_LENGTHS.map((length) => ({
+            value: `${length}`,
+            label: t('SETTINGS_AI_SUBTITLES_LINE_LENGTH_CHARACTERS', { chars: length }),
+        })),
+        value: `${subtitleLayout.lineLength}`,
+        onSelect: (value: string) => saveSubtitleLayout('lineLength', parseInt(value, 10)),
+    }), [saveSubtitleLayout, subtitleLayout.lineLength, t]);
+    const aiSubtitlesLinesSelect = useMemo(() => ({
+        options: [
+            { value: '1', label: t('SETTINGS_AI_SUBTITLES_LINES_ONE') },
+            { value: '2', label: t('SETTINGS_AI_SUBTITLES_LINES_TWO') },
+        ],
+        value: `${subtitleLayout.lines}`,
+        onSelect: (value: string) => saveSubtitleLayout('lines', parseInt(value, 10)),
+    }), [saveSubtitleLayout, subtitleLayout.lines, t]);
+
     const playInBackgroundToggle = useMemo(() => ({
         checked: profile.settings.playInBackground,
         onClick: () => {
@@ -399,6 +442,9 @@ const usePlayerOptions = (profile: Profile) => {
         bingeWatchingToggle,
         nextEpisodePreloadToggle,
         autoPickSelect,
+        aiSubtitlesReadingSpeedSelect,
+        aiSubtitlesLineLengthSelect,
+        aiSubtitlesLinesSelect,
         playInBackgroundToggle,
         hardwareDecodingToggle,
         gpuVideoProcessingToggle,

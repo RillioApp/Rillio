@@ -28,6 +28,9 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
         bingeWatchingToggle,
         nextEpisodePreloadToggle,
         autoPickSelect,
+        aiSubtitlesReadingSpeedSelect,
+        aiSubtitlesLineLengthSelect,
+        aiSubtitlesLinesSelect,
         playInBackgroundToggle,
         hardwareDecodingToggle,
         gpuVideoProcessingToggle,
@@ -61,6 +64,27 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
                         {...subtitlesOutlineColorInput}
                     />
                 </Option>
+                {/* AI subtitles are recognized in the shell only. */}
+                {
+                    shell.active &&
+                        <>
+                            <Option label={'SETTINGS_AI_SUBTITLES_READING'} description={'SETTINGS_AI_SUBTITLES_READING_DESCRIPTION'}>
+                                <SettingsSelect
+                                    {...aiSubtitlesReadingSpeedSelect}
+                                />
+                            </Option>
+                            <Option label={'SETTINGS_AI_SUBTITLES_LINE_LENGTH'} description={'SETTINGS_AI_SUBTITLES_LINE_LENGTH_DESCRIPTION'}>
+                                <SettingsSelect
+                                    {...aiSubtitlesLineLengthSelect}
+                                />
+                            </Option>
+                            <Option label={'SETTINGS_AI_SUBTITLES_LINES'}>
+                                <SettingsSelect
+                                    {...aiSubtitlesLinesSelect}
+                                />
+                            </Option>
+                        </>
+                }
             </Category>
             <Category icon={Volume2} label={'SETTINGS_SECTION_AUDIO'}>
                 <Option label={'SETTINGS_DEFAULT_AUDIO_TRACK'}>
