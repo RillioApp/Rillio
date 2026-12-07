@@ -261,10 +261,29 @@ describe('subtitle layout: CJK words and scripts', () => {
 describe('subtitle layout: durations', () => {
     it('a 5-character line in an 11 s music-filled region is up while it could be said, not 11 s', () => {
         // The region's span is far longer than "Yeah." takes to say (5
-        // characters at the slowest speech, 5 a second: 1 s), so its speech
-        // is taken to end 1 s in, and the line leaves 500 ms after that.
+        // characters at the slowest speech, 2 a second: 2.5 s), so its speech
+        // is taken to end 2.5 s in, and the line leaves 500 ms after that.
         const cues = lay([sentence(10000, 21400, 'Yeah.')]);
-        expect(cues).toEqual([{ startMs: 10000, endMs: 11500, text: 'Yeah.' }]);
+        expect(cues).toEqual([{ startMs: 10000, endMs: 13000, text: 'Yeah.' }]);
+    });
+
+    it('never trims a span before the place speech last resumes in it', () => {
+        // Review round 2: the trim cut cues while the voice was still going.
+        // Speech resumed 5 s in: it is still speech there, so the line stays
+        // until 500 ms after that.
+        const [resumed] = lay([sentence(10000, 21400, 'Yeah.', [15000])]);
+        expect(resumed.endMs).toBe(15500);
+        // Tomb Raider, 透明な世界に。: speech resumes 5.8 s into a 6.1 s span.
+        const [japanese] = lay([sentence(1311830, 1317950, '透明な世界に。', [1316250, 1316710, 1317630])], {}, { language: 'ja' });
+        expect(japanese.endMs).toBeGreaterThanOrEqual(1317630 + 500);
+    });
+
+    it('does not trim a short word drawn out at the slowest delivery heard in the films', () => {
+        // Sintel, "A dragon.": 9 characters voiced for 3.7 s (2.4 a second,
+        // among the slowest of the replayed films' voiced sentences) is said,
+        // not music: the line stays for all of its 4.24 s span.
+        const [dragon] = lay([sentence(143270, 147510, 'A dragon.')]);
+        expect(dragon.endMs).toBe(147510 + 500);
     });
 
     it('stays until 500 ms after the speech, longer to be read, at most 1.5 s past the speech', () => {

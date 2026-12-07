@@ -64,15 +64,29 @@ const LEAD_OUT_MS = 500;
 const LONGEST_HANG_MS = 1500;
 /**
  * The slowest a sentence is said, in Latin characters a second (other
- * scripts scaled like their reading speed): conversational English runs
- * about 15 (150 words a minute at about 6 characters a word with its
- * space), and a third of that is slower than any real delivery. A speech
- * span longer than its text takes at this rate holds something else the
- * voice detector kept (music, noise): the sentence's speech is taken to end
- * there. An estimate, like all timing inside a span, until word-level
- * timing exists.
+ * scripts scaled like their reading speed). A speech span longer than its
+ * text takes at this rate holds something else the voice detector kept
+ * (music, noise): the sentence's speech is taken to end there, though never
+ * before the place speech last resumes in it (`onsets`). An estimate, like
+ * all timing inside a span, until word-level timing exists.
+ *
+ * Measured, not guessed (review round 2: the earlier 5, a third of
+ * conversational English, cut 19 of Sintel's 61 sentences and 25 of Tomb
+ * Raider's 356 while the voice was still going). Over the two films the
+ * AI subtitles were replayed on, each sentence the dialogue audio confirms
+ * as voiced (the centre channel of Sintel's 5.1 mix, 8 dB over the others;
+ * the vocals stem of Tomb Raider; voiced for at least half the time from
+ * the sentence's start to its last voiced moment), its width over that
+ * time: Sintel's 58 Latin sentences, 2nd percentile 2.13 a second (the
+ * slowest: "Skills." 1.97, "Scales." 2.08, "A dragon." 2.41, single words
+ * drawn out); Tomb Raider's 330 Japanese sentences, 2nd percentile 1.60
+ * Japanese characters a second, 4.6 in Latin terms at the Japanese reading
+ * scale. 2.13 rounded down is the Latin figure; scaled, it is below the
+ * Japanese one too, so it trims Japanese later than measured, the safe side.
+ * At 2 the trim cuts 6 of the 388 voiced sentences, 2 of them before their
+ * voice ends.
  */
-const SLOWEST_SPEECH_CPS = 5;
+const SLOWEST_SPEECH_CPS = 2;
 /** A gap to the next cue shorter than this is closed to the minimum gap (Netflix). */
 const CHAIN_UNDER_MS = 500;
 /** The minimum gap is two frames; 24 fps (83 ms) when the frame rate is unknown. */
@@ -466,7 +480,10 @@ const layoutSentence = (input, settings, language, fit) => {
     // evidence and is stored as heard; how long a text can take to say is a
     // display estimate, and changing it must not need recognition again.
     const longestSayMs = Math.round(sentence.width(0, sentence.tokens.length) / (SLOWEST_SPEECH_CPS * script.readingScale) * 1000);
-    const endMs = Math.min(Math.max(input.endMs, startMs), startMs + longestSayMs);
+    const heardEndMs = Math.max(input.endMs, startMs);
+    // Speech resuming inside the span is speech: never trimmed before it.
+    const lastOnsetMs = Math.max(startMs, ...input.onsets.filter((onset) => onset < heardEndMs));
+    const endMs = Math.min(heardEndMs, Math.max(startMs + longestSayMs, lastOnsetMs));
     const parts = splitSentence(sentence, endMs - startMs, limits);
     const total = sentence.chars[sentence.tokens.length] || 1;
     const shares = parts.map((part) => startMs + Math.round((endMs - startMs) * sentence.chars[part.from] / total));
