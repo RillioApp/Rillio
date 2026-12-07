@@ -289,28 +289,29 @@ impl Inner {
     /// long stretch that overruled the tag is not the vote. The transcript
     /// is labelled with what the vote locks, not the tag.
     fn heard(&mut self, heard: &asr::Heard, at_ms: i64) {
-        if heard.text.trim().is_empty() {
+        // Only a region that gives a line in a language it names is
+        // evidence: an unnamed "♪" filled trial slots that never counted
+        // against the tag (review 0.1.55 round 2 P3-4).
+        let Some(name) = heard.language.clone().filter(|_| gives_lines(&heard.text)) else {
             return;
-        }
+        };
         let spaced = self.sampled_ms.iter().all(|&s| (s - at_ms).abs() >= TAG_TRIAL_STEP_MS);
         let Some(prior) = self.prior.clone() else {
-            if let Some(name) = heard.language.clone() {
-                if self.overruled.is_some() && self.language.is_none() {
-                    if !spaced {
-                        return;
-                    }
-                    self.sampled_ms.push(at_ms);
+            if self.overruled.is_some() && self.language.is_none() {
+                if !spaced {
+                    return;
                 }
-                self.vote(name);
+                self.sampled_ms.push(at_ms);
             }
+            self.vote(name);
             return;
         };
         if self.trial.len() >= TAG_TRIAL_REGIONS || !spaced {
             return;
         }
         self.sampled_ms.push(at_ms);
-        self.trial.push(heard.language.clone().unwrap_or_default());
-        let against = self.trial.iter().filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case(&prior)).count();
+        self.trial.push(name);
+        let against = self.trial.iter().filter(|l| !l.eq_ignore_ascii_case(&prior)).count();
         if against < TAG_OVERRULED_AT {
             return;
         }
@@ -1385,6 +1386,12 @@ fn lines_of(text: &str, start_ms: i64, end_ms: i64, onsets_ms: &[i64]) -> Vec<Se
     lines
 }
 
+/// Whether a region's text gives any line at all ([`lines_by_share`]):
+/// "♪ ♪" or "[Music]" does not.
+fn gives_lines(text: &str) -> bool {
+    !lines_by_share(text, 0, 0).is_empty()
+}
+
 /// [`lines_of`] before the onsets: lines at sentence ends, timed by their
 /// share of the characters.
 fn lines_by_share(text: &str, start_ms: i64, end_ms: i64) -> Vec<Segment> {
@@ -1775,6 +1782,34 @@ mod tests {
         assert_eq!(inner.overruled.as_deref(), Some("English"), "a song longer than the span overrules");
         hear_run(&mut inner, "English", at, 5_000, 120);
         assert_eq!(inner.language_code().as_deref(), Some("en"));
+    }
+
+    /// Review 0.1.55 round 2 P3-4: a region that gives no line (the model's
+    /// "♪" for an instrumental, with no language or with one) is neither a
+    /// sample of the tag's trial nor a vote. Unnamed ones used to fill trial
+    /// slots that never count against the tag, so two of them kept a
+    /// mislabelled tag for the session.
+    #[test]
+    fn regions_without_lines_or_a_language_are_not_samples() {
+        let mut inner = Inner::default();
+        inner.tagged(Some("eng"));
+        let unnamed = asr::Heard { language: None, text: "♪".into() };
+        let notes = asr::Heard { language: Some("Japanese".into()), text: "♪ ♪".into() };
+        inner.heard(&unnamed, 0);
+        inner.heard(&unnamed, TAG_TRIAL_STEP_MS);
+        inner.heard(&notes, 2 * TAG_TRIAL_STEP_MS);
+        for i in 3..7 {
+            inner.heard(&said("Japanese"), i * TAG_TRIAL_STEP_MS);
+        }
+        assert_eq!((inner.overruled.as_deref(), inner.trial.len()), (Some("English"), 4), "trial {:?}", inner.trial);
+
+        let mut untagged = Inner::default();
+        for i in 0..DETECT_REGIONS as i64 {
+            untagged.heard(&notes, i * 1_000);
+        }
+        assert_eq!(untagged.language, None, "\"♪ ♪\" is not a vote");
+        hear_run(&mut untagged, "English", 10_000, 1_000, DETECT_REGIONS);
+        assert_eq!(untagged.language_code().as_deref(), Some("en"));
     }
 
     /// The tag holds when it is not overruled by a clear majority of its
