@@ -60,10 +60,12 @@ const { toVtt } = require('./generatedVtt');
 const { layoutTrack, createLayoutCache } = require('./subtitleLayout');
 // The AI track's lines are measured in the font they are drawn in.
 const { measureIn, forget: forgetMeasures } = require('./textMeasure');
+const { settleTimer } = require('./settleTimer');
 
 const GENERATED_TRACK_ID = 'GENERATED';
 // The box on screen changes many times a second while a window is dragged:
-// the AI track is laid out again once it has held still this long.
+// the AI track is laid out again at the first change and then once the box
+// has held still this long (settleTimer).
 const RELAYOUT_AFTER_FIT_MS = 150;
 
 type BoxFit = { room: number, measure: (text: string) => number };
@@ -442,19 +444,20 @@ const useSubtitles = ({
     // font that finished loading lays the AI track out again, so no line is
     // ever wider than the box and the browser never wraps one.
     const fitValue = video.state.extraSubtitlesFit;
+    const relayoutForBox = useRef<(() => void) | null>(null);
+    relayoutForBox.current = () => {
+        fitRef.current = boxFit(videoRef.current.state.extraSubtitlesFit);
+        if (aiVariantsRef.current.selected !== null) pushGenerated();
+    };
+    // A single change (fullscreen, a snapped window) is laid out at once, a
+    // drag at its start and again when it stops (review round 2: every
+    // change waited 150 ms, showing wrapped cues meanwhile).
+    const boxTimer = useRef<{ changed: () => void, cancel: () => void } | null>(null);
+    if (boxTimer.current === null) boxTimer.current = settleTimer(() => relayoutForBox.current?.(), RELAYOUT_AFTER_FIT_MS);
     useEffect(() => {
-        const relayout = () => {
-            fitRef.current = boxFit(fitValue);
-            if (aiVariantsRef.current.selected !== null) pushGenerated();
-        };
-        // The first box is used at once; a change waits for the drag to stop.
-        if (fitRef.current === null) {
-            relayout();
-            return undefined;
-        }
-        const timer = setTimeout(relayout, RELAYOUT_AFTER_FIT_MS);
-        return () => clearTimeout(timer);
-    }, [fitValue, pushGenerated]);
+        boxTimer.current?.changed();
+    }, [fitValue]);
+    useEffect(() => () => boxTimer.current?.cancel(), []);
     useEffect(() => {
         const fonts = document.fonts;
         const onFontsLoaded = () => {
