@@ -132,6 +132,25 @@ const languageColumn = (languages, aiSupported) => [
     ...languages.map((lang) => ({ kind: 'lang', lang })),
 ];
 
+/**
+ * The spoken language each variant's lines are labelled with, after one
+ * batch of lines. Every batch carries the shell's CURRENT word on it (the
+ * language's code), or null while it has none: an untagged track before its
+ * vote, or a track whose tag its regions overruled, until the vote locks.
+ * So null clears the label: keeping the last one kept a dropped tag's
+ * language on lines that were not in it (review 0.1.55 round 2 P3-3).
+ * @param {Map<number, string>} labels by audio track
+ * @param {number} aid the batch's audio track
+ * @param {string | null} language the batch's language
+ * @returns {Map<number, string>}
+ */
+const withSpokenLanguage = (labels, aid, language) => {
+    const next = new Map(labels);
+    if (typeof language === 'string') next.set(aid, language);
+    else next.delete(aid);
+    return next;
+};
+
 // Where translation plugs in (not built: recognition only). A target here
 // would become a "Translate to:" section of the "+" picker and a variant of
 // its own; until a translator exists the list is empty and the picker shows
@@ -146,6 +165,7 @@ module.exports = {
     aiChoice,
     variantForChoice,
     languageColumn,
+    withSpokenLanguage,
     EMPTY_VARIANTS: EMPTY,
     TRANSLATION_TARGETS,
 };

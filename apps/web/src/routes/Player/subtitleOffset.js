@@ -7,12 +7,14 @@
 //
 // - controls faded: the viewer's offset, as set.
 // - controls up: lifted clear of them; an offset already above them stays.
-// - controls up with the subtitles menu open: the viewer's offset measured
-//   from the TOP of the controls, so every step of the Position control moves
-//   the line (max() would swallow every step below the lift) and the line
-//   never sits under the bar. The lift used to be switched off here so the
-//   control showed the applied value; the line then sat on the seek bar.
-//   The control shows the viewer's own offset instead (useSubtitles).
+// - controls up with the subtitles menu open: the viewer's offset mapped
+//   onto the room ABOVE the controls (0 at their top, 100 at the top of the
+//   picture), so every step of the Position control moves the line (max()
+//   would swallow every step below the lift, and base + lift capped at 100
+//   left the top `lift` steps dead) and the line never sits under the bar.
+//   The lift used to be switched off here so the control showed the applied
+//   value; the line then sat on the seek bar. The control shows the viewer's
+//   own offset instead (useSubtitles).
 
 /**
  * The offset to apply.
@@ -26,7 +28,7 @@ const appliedSubtitlesOffset = (base, lift, chrome) => {
     switch (chrome) {
         case 'hidden': return base;
         case 'shown': return Math.min(100, Math.max(base, lift));
-        case 'editing': return Math.min(100, base + lift);
+        case 'editing': return lift + base * (100 - lift) / 100;
         default: throw new Error(`appliedSubtitlesOffset: unknown chrome state ${String(chrome)}`);
     }
 };

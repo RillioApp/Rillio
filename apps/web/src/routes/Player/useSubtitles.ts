@@ -44,39 +44,15 @@ const { modelMissingBytes, noGpuMessage } = require('./modelMissing');
 
 // AI subtitles' variants, one transcript per audio track, chosen apart from
 // the track heard (jest-covered in tests/aiVariants.spec.js).
-const { audioTrackAid, reduceVariants, variantRows, addableTracks, aiChoice, variantForChoice, EMPTY_VARIANTS } = require('./aiVariants');
+const { audioTrackAid, reduceVariants, variantRows, addableTracks, aiChoice, variantForChoice, withSpokenLanguage, EMPTY_VARIANTS } = require('./aiVariants');
 type AiVariants = { variants: number[], selected: number | null };
 
 // The offset applied against the player's controls (jest-covered in
 // tests/subtitleOffset.spec.js).
 const { appliedSubtitlesOffset } = require('./subtitleOffset');
+const { toVtt } = require('./generatedVtt');
 
 const GENERATED_TRACK_ID = 'GENERATED';
-
-const vttTime = (ms: number) => {
-    const total = Math.max(0, Math.round(ms));
-    const h = Math.floor(total / 3600000);
-    const m = Math.floor((total % 3600000) / 60000);
-    const s = Math.floor((total % 60000) / 1000);
-    const f = total % 1000;
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(f).padStart(3, '0')}`;
-};
-
-// The generated track as one VTT (the renderer re-parses the whole thing per
-// batch; a film is a few thousand lines, well inside what that costs).
-const toVtt = (segments: Iterable<GeneratedSegment>): string => {
-    const lines = ['WEBVTT', ''];
-    const sorted = [...segments].sort((a, b) => a.startMs - b.startMs);
-    sorted.forEach((segment, index) => {
-        // The shell times each chunk readably; across chunk edges a held line
-        // may still reach into the next chunk's first line, so clamp here.
-        const next = sorted[index + 1];
-        let end = Math.max(segment.endMs, segment.startMs + 300);
-        if (next && end > next.startMs - 80) end = Math.max(segment.startMs + 300, next.startMs - 80);
-        lines.push(`${vttTime(segment.startMs)} --> ${vttTime(end)}`, segment.text, '');
-    });
-    return lines.join('\n');
-};
 
 const withFallbackLabels = (tracks?: SubtitleTrack[] | null): SubtitleTrack[] => {
     if (!Array.isArray(tracks)) {
@@ -714,9 +690,7 @@ const useSubtitles = ({
             for (const segment of payload.segments) {
                 segments.set(segment.startMs, segment);
             }
-            if (typeof payload.language === 'string') {
-                variantLang.current.set(payload.audioTrack, payload.language);
-            }
+            variantLang.current = withSpokenLanguage(variantLang.current, payload.audioTrack, payload.language);
             if (payload.audioTrack !== selected) return;
             pushGenerated();
             if (selectGeneratedWhenReady.current &&

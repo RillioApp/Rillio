@@ -25,9 +25,12 @@
 //! its own, in any order. (The segmentation and timing rules come from the
 //! `ai-subtitles` branch's recognizer gate, docs/ai-subtitles there.)
 //!
-//! The language is the model's own: it names one per region, the first
-//! `DETECT_REGIONS` regions with text vote, and the winner is then forced on
-//! every later region, so a shout or a song cannot flip the track mid-film.
+//! The language: a track tagged with one the model knows has it as a strong
+//! prior on each region (`hear_with_prior`), until regions against it over
+//! more media time than a song overrule the tag (`TAG_OVERRULE_SPAN_MS`).
+//! Otherwise it is the model's own: it names one per region, `DETECT_REGIONS`
+//! regions with text vote, and the winner is then forced on every later
+//! region, so a shout or a song cannot flip the track mid-film.
 //!
 //! Seeks are free: the worker re-reads the position every chunk, so it simply
 //! continues from wherever the viewer went; already-recognized chunks are kept
@@ -76,7 +79,11 @@ const DETECT_REGIONS: usize = 5;
 /// or lines invalidates what an older build saved. 2: the track's language
 /// tag is the prior on each region's language (a transcript made under the
 /// first regions' vote can hold a whole track in the wrong language, 0.1.54).
-const SEGMENTATION: u32 = 2;
+/// 3: a line keeps only its own onset and cues never overlap, and a tag is
+/// overruled only by regions against it over `TAG_OVERRULE_SPAN_MS` (a
+/// build of 0.1.55 before these could save overlapping cues, or a whole
+/// track in an opening song's language).
+const SEGMENTATION: u32 = 3;
 /// A chunk whose decode failed (torrent region not downloaded yet) is retried
 /// after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -90,7 +97,9 @@ const EVENT: &str = "subtitles-generate";
 const MIN_CUE_MS: i64 = 1_200;
 const MS_PER_CHAR: i64 = 55;
 const CUE_GAP_MS: i64 = 80;
-/// The least a line is shown, when the next one starts right after it.
+/// The least a line is shown, when the next one starts right after it. The
+/// web applies the same rule over the whole track (generatedVtt.js, same
+/// names).
 const SHORTEST_CUE_MS: i64 = 300;
 
 /// How often the transcript is written to disk while a run is in flight (it
@@ -114,7 +123,9 @@ pub struct Segment {
 enum Event {
     /// `state`: downloading | loading | running | done | idle | error.
     Status { url: String, audio_track: AudioTrack, state: String, detail: Option<String>, progress: Option<f64> },
-    /// `language`: the ISO code of the language spoken, once known.
+    /// `language`: the ISO code of the language spoken, once known; null
+    /// while it is not (before the vote locks, also after a tag was
+    /// overruled), and the web then drops the label it held.
     Segments { url: String, audio_track: AudioTrack, language: Option<String>, segments: Vec<Segment> },
 }
 
@@ -158,15 +169,19 @@ struct Inner {
     prior: Option<String>,
     /// The track's tag as mpv read it ("eng"), for the log.
     tag: Option<String>,
-    /// The language each of the first `TAG_TRIAL_REGIONS` text regions came
-    /// out in under the prior ("" when unnamed): the tag's trial.
+    /// The language each text region sampled for the tag's trial came out in
+    /// under the prior, at most `TAG_TRIAL_REGIONS` (see [`Inner::heard`]).
     trial: Vec<String>,
+    /// The media time (ms) of every region sampled for the trial, and after
+    /// an overrule for the vote: a region is a sample only when it is
+    /// `TAG_TRIAL_STEP_MS` or more from each of these.
+    sampled_ms: Vec<i64>,
     /// The tag's language once its trial overruled it: the prior is gone for
     /// this track and the vote decides (a later decode's tag does not bring
     /// it back; saved with the transcript).
     overruled: Option<String>,
-    /// The language the model named for each region with text, until
-    /// `DETECT_REGIONS` of them decide.
+    /// The language the model named for each region with text (each sample,
+    /// after an overrule), until `DETECT_REGIONS` of them decide.
     votes: Vec<String>,
     /// The first chunk past the end of the file, from the player's reported
     /// duration (a short decode is NOT evidence: mpv routinely returns a
@@ -262,42 +277,59 @@ impl Inner {
             self.language = prior.clone();
             self.votes.clear();
             self.trial.clear();
+            self.sampled_ms.clear();
         }
         self.prior = prior;
         self.tag = tag.map(str::to_owned);
     }
 
-    /// What one region with text was heard as ([`hear`]): a vote while the
-    /// track is untagged and no language is locked; under a tag, a region of
-    /// its trial: when `TAG_OVERRULED_AT` of the first `TAG_TRIAL_REGIONS`
-    /// came out in another language (each by the prior's odds, see
-    /// [`hear_with_prior`]), the tag is wrong for this track. Then the prior
-    /// is dropped, said loudly, and the vote decides from the next regions
-    /// (fresh: an opening song that overruled the tag is not a vote), and
-    /// the transcript is labelled with what the vote locks, not the tag.
-    fn heard(&mut self, heard: &asr::Heard) {
-        if heard.text.trim().is_empty() {
-            return;
-        }
-        let Some(prior) = self.prior.clone() else {
-            if let Some(name) = heard.language.clone() {
-                self.vote(name);
-            }
+    /// What one region with text was heard as ([`hear`]), its speech
+    /// starting at `at_ms` of media time: a vote while the track is untagged
+    /// and no language is locked; under a tag, maybe a sample of its trial.
+    /// The trial takes text regions `TAG_TRIAL_STEP_MS` or more apart in
+    /// media time, `TAG_TRIAL_REGIONS` of them; when `TAG_OVERRULED_AT` came
+    /// out in another language (each by the prior's odds, see
+    /// [`hear_with_prior`]), the tag is wrong for this track. Spaced so, the
+    /// samples against it span more than `TAG_OVERRULE_SPAN_MS`: an opening
+    /// song alone cannot overrule a correct tag (review 0.1.55 round 2
+    /// P1-1). Then the prior is dropped, said loudly, and the vote decides,
+    /// from samples spaced the same way after the trial's: what is left of a
+    /// long stretch that overruled the tag is not the vote. The transcript
+    /// is labelled with what the vote locks, not the tag.
+    fn heard(&mut self, heard: &asr::Heard, at_ms: i64) {
+        // Only a region that gives a line in a language it names is
+        // evidence: an unnamed "♪" filled trial slots that never counted
+        // against the tag (review 0.1.55 round 2 P3-4).
+        let Some(name) = heard.language.clone().filter(|_| gives_lines(&heard.text)) else {
             return;
         };
-        if self.trial.len() >= TAG_TRIAL_REGIONS {
+        let spaced = self.sampled_ms.iter().all(|&s| (s - at_ms).abs() >= TAG_TRIAL_STEP_MS);
+        let Some(prior) = self.prior.clone() else {
+            if self.overruled.is_some() && self.language.is_none() {
+                if !spaced {
+                    return;
+                }
+                self.sampled_ms.push(at_ms);
+            }
+            self.vote(name);
+            return;
+        };
+        if self.trial.len() >= TAG_TRIAL_REGIONS || !spaced {
             return;
         }
-        self.trial.push(heard.language.clone().unwrap_or_default());
-        let against = self.trial.iter().filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case(&prior)).count();
+        self.sampled_ms.push(at_ms);
+        self.trial.push(name);
+        let against = self.trial.iter().filter(|l| !l.eq_ignore_ascii_case(&prior)).count();
         if against < TAG_OVERRULED_AT {
             return;
         }
         let (track, url) = self.key.as_ref().map_or((String::from("?"), ""), |k| (k.track.to_string(), k.url.as_str()));
         tracing::warn!(
-            "transcribe: TAG OVERRULED: audio track {track} of {url} is tagged {:?} ({prior}) but {against} of its first {} text regions were heard as {:?}; the prior is dropped for this track and the spoken language is voted from here",
+            "transcribe: TAG OVERRULED: audio track {track} of {url} is tagged {:?} ({prior}) but {against} of the {} text regions sampled {} s or more apart up to {:.0} s were heard as {:?}; the prior is dropped for this track and the spoken language is voted from here",
             self.tag,
             self.trial.len(),
+            TAG_TRIAL_STEP_MS / 1000,
+            at_ms as f64 / 1000.0,
             self.trial,
         );
         self.overruled = self.prior.take();
@@ -787,74 +819,90 @@ struct Stats {
 /// English, median e^12.3, so 100 leaves real speech in another language
 /// alone with room to spare; 60 English clips: none named Japanese. Those
 /// odds were of the teacher-forced " Name<asr_text>"; the one-pass score of
-/// the name's first token (`asr::Engine::language_logprobs`) gives the same
-/// log-odds within 0.001 on all 55 clips named other than English, and the
-/// same decision on all 115 (review 0.1.55 P2-2, measured 2026-12-07).
+/// the name's first token (`asr::Engine::language_logprobs`, and
+/// `language_log_odds`, which reads the same row) gives the same log-odds
+/// within 0.001 on all 55 clips named other than English, and the same
+/// decision on all 115 (review 0.1.55 P2-2, measured 2026-12-07).
 const TAG_PRIOR_ODDS: f64 = 100.0;
 
-/// A tag's trial ([`Inner::heard`]): the first `TAG_TRIAL_REGIONS` text
-/// regions heard under it, of which `TAG_OVERRULED_AT` standing in another
-/// language drop it. Measured per region on Common Voice under an English
-/// prior (STATUS.md, ai-subs-track-truth): 1 English clip of 60 stood
-/// against it (named Russian), 54 Japanese of 55 stood. A correctly tagged
-/// track is dropped by chance with 4 of 5 at p = 1/60 about 4 in 10^7 (at
-/// the 95% upper bound of that rate, p = 0.09, 3 in 10^4; 3 of 5 there: 6 in
-/// 10^3), while a Japanese track tagged English (p = 54/55) is caught at
-/// 0.996. Noisier audio stands less often (the odds threshold holds a
-/// hesitant region in the tag): at p = 0.8, 4 of 5 still catches 0.74.
-/// On whole tracks (engine_on_a_fixture, 2026-12-07): 20 Japanese clips
-/// tagged eng, clean and under pink noise at 10 and 5 dB SNR, are dropped
-/// at their 4th text region; 24 English clips tagged eng hold (5 of 5
-/// English); 5 Japanese then 10 English clips tagged eng (an opening song)
-/// drop too, and the fresh vote then locks English (4 of 5).
+/// A tag's trial ([`Inner::heard`]): `TAG_TRIAL_REGIONS` text regions heard
+/// under it, sampled `TAG_TRIAL_STEP_MS` or more apart in media time, of
+/// which `TAG_OVERRULED_AT` standing in another language drop it. Measured
+/// per region on Common Voice under an English prior (STATUS.md,
+/// ai-subs-track-truth): 1 English clip of 60 stood against it (named
+/// Russian), 54 Japanese of 55 stood. A correctly tagged track is dropped by
+/// chance with 4 of 5 at p = 1/60 about 4 in 10^7 (at the 95% upper bound of
+/// that rate, p = 0.09, 3 in 10^4; 3 of 5 there: 6 in 10^3), while a
+/// Japanese track tagged English (p = 54/55) is caught at 0.996. Noisier
+/// audio stands less often (the odds threshold holds a hesitant region in
+/// the tag): at p = 0.8, 4 of 5 still catches 0.74.
 const TAG_TRIAL_REGIONS: usize = 5;
 const TAG_OVERRULED_AT: usize = 4;
+/// How much media time the evidence against a tag must span before it
+/// overrules it. The case it guards (review 0.1.55 round 2 P1-1): an English
+/// dub opening with a song in Japanese. Every sung region stands against
+/// the tag (the model is sure it is Japanese, as it should be), so the
+/// count of regions cannot tell a song from a mislabelled track; only its
+/// length can. An anime opening or ending is "TV size", about 90 s; 180 s is
+/// two of them back to back (an ending then the next episode's opening, in
+/// a file of several), and about the length of a pop single. The trial's
+/// samples are a third of it apart (`TAG_TRIAL_STEP_MS`, 60 s), so the
+/// `TAG_OVERRULED_AT` (4) against the tag span at least 180 s: a song
+/// shorter than that never drops a correct tag, and after a drop the vote
+/// is sampled the same way after the trial's samples, so a song would have
+/// to run past 360 s for 3 of its 5 votes to lock its language. The price
+/// is speed: a mislabelled track keeps the wrong prior until the 4th sample
+/// against it, about 3 minutes after its first text region (4 if one sample
+/// is held in the tag), and the vote then locks about 5 minutes later
+/// (until then each region is heard in the language the model names).
+const TAG_OVERRULE_SPAN_MS: i64 = 180_000;
+const TAG_TRIAL_STEP_MS: i64 = TAG_OVERRULE_SPAN_MS / (TAG_OVERRULED_AT as i64 - 1);
 
 /// What [`hear_with_prior`] needs of the recognizer (the engine; a fake in
 /// the tests).
 trait Hearing {
     fn recognize(&mut self, audio: &[f32], language: Option<&str>) -> Result<asr::Heard, String>;
-    /// Each language's log-probability for the region, from one pass.
-    fn language_logprobs(&mut self, audio: &[f32], languages: &[&str]) -> Result<Vec<f32>, String>;
+    /// How much likelier the model names `other` than `tagged` for the
+    /// region (log-odds), from one pass.
+    fn language_log_odds(&mut self, audio: &[f32], other: &str, tagged: &str) -> Result<f32, String>;
 }
 
 impl Hearing for asr::Engine {
     fn recognize(&mut self, audio: &[f32], language: Option<&str>) -> Result<asr::Heard, String> {
         asr::Engine::recognize(self, audio, language)
     }
-    fn language_logprobs(&mut self, audio: &[f32], languages: &[&str]) -> Result<Vec<f32>, String> {
-        asr::Engine::language_logprobs(self, audio, languages)
+    fn language_log_odds(&mut self, audio: &[f32], other: &str, tagged: &str) -> Result<f32, String> {
+        asr::Engine::language_log_odds(self, audio, other, tagged)
     }
 }
 
-/// Whether a region the model named `other` stays in that language against
-/// the track's `prior`: the model's odds for it (`other_logprob` against
-/// `prior_logprob`, the same region) must beat [`TAG_PRIOR_ODDS`].
-fn other_language_stands(other_logprob: f32, prior_logprob: f32) -> bool {
-    (other_logprob - prior_logprob) as f64 > TAG_PRIOR_ODDS.ln()
+/// Whether a region the model named another language stays in it against
+/// the track's prior: the model's log-odds for it over the prior (the same
+/// region) must beat [`TAG_PRIOR_ODDS`].
+fn other_language_stands(log_odds: f32) -> bool {
+    log_odds as f64 > TAG_PRIOR_ODDS.ln()
 }
 
 /// One region heard with the track's tagged language as the prior. The model
 /// names the language itself (no extra work when it names the prior, the
-/// usual case); when it names another, both are scored on the region in one
-/// pass and the other stands only by [`other_language_stands`], else the
-/// region is heard again in the prior. The result is labelled with the
-/// language it came out in ([`Inner::heard`] counts the ones that stood).
+/// usual case); when it names another, the two are scored against each
+/// other on the region in one pass (any name it writes, ours or not, see
+/// `asr::Engine::language_log_odds`) and the other stands only by
+/// [`other_language_stands`], else the region is heard again in the prior.
+/// The result is labelled with the language it came out in
+/// ([`Inner::heard`] counts the ones that stood).
 fn hear_with_prior(engine: &mut impl Hearing, audio: &[f32], prior: &str) -> Result<asr::Heard, String> {
     let heard = engine.recognize(audio, None)?;
     let Some(named) = heard.language.clone() else { return Ok(heard) };
     if named.eq_ignore_ascii_case(prior) || heard.text.trim().is_empty() {
         return Ok(heard);
     }
-    let scores = engine.language_logprobs(audio, &[&named, prior])?;
-    let &[other, tagged] = scores.as_slice() else {
-        return Err(format!("transcribe: {} language scores for 2 languages", scores.len()));
-    };
-    if other_language_stands(other, tagged) {
-        tracing::debug!("transcribe: a region stays {named} against the track's {prior} (log-odds {:.2})", other - tagged);
+    let log_odds = engine.language_log_odds(audio, &named, prior)?;
+    if other_language_stands(log_odds) {
+        tracing::debug!("transcribe: a region stays {named} against the track's {prior} (log-odds {log_odds:.2})");
         return Ok(heard);
     }
-    tracing::debug!("transcribe: a region the model named {named} is heard in the track's {prior} (log-odds {:.2})", other - tagged);
+    tracing::debug!("transcribe: a region the model named {named} is heard in the track's {prior} (log-odds {log_odds:.2})");
     engine.recognize(audio, Some(prior))
 }
 
@@ -934,7 +982,8 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         let audio: Vec<f32> = heard_audio.iter().map(|&s| s as f32 / 32768.0).collect();
         voiced_s += audio.len() as f64 / SAMPLE_RATE as f64;
         let heard = hear(engine, &audio, language.as_deref(), prior.as_deref())?;
-        if job.with_current(|inner| inner.heard(&heard))?.is_none() {
+        let at_ms = start_ms + bin_ms(region.speech.0);
+        if job.with_current(|inner| inner.heard(&heard, at_ms))?.is_none() {
             return Ok(false);
         }
         lines.extend(region_lines(&heard.text, region, start_ms));
@@ -1142,9 +1191,12 @@ fn to_vtt<'a>(segments: impl Iterator<Item = &'a Segment>) -> String {
     sorted.sort_by_key(|s| s.start_ms);
     let mut out = String::from("WEBVTT\n\n");
     for (i, segment) in sorted.iter().enumerate() {
-        let mut end = segment.end_ms.max(segment.start_ms + 300);
+        // The rule of [`readable`] (and of the web's generatedVtt.js) over
+        // the whole track: across chunk edges a held line may reach into
+        // the next chunk's first line.
+        let mut end = segment.end_ms.max(segment.start_ms + SHORTEST_CUE_MS);
         if let Some(next) = sorted.get(i + 1) {
-            end = end.min(next.start_ms - CUE_GAP_MS).max(segment.start_ms + 300);
+            end = end.min(next.start_ms - CUE_GAP_MS).max(segment.start_ms + SHORTEST_CUE_MS).min(next.start_ms);
         }
         out.push_str(&format!("{} --> {}\n{}\n\n", stamp(segment.start_ms), stamp(end), segment.text));
     }
@@ -1344,6 +1396,12 @@ fn lines_of(text: &str, start_ms: i64, end_ms: i64, onsets_ms: &[i64]) -> Vec<Se
         lines[i].end_ms = lines[i].end_ms.max(start);
     }
     lines
+}
+
+/// Whether a region's text gives any line at all ([`lines_by_share`]):
+/// "♪ ♪" or "[Music]" does not.
+fn gives_lines(text: &str) -> bool {
+    !lines_by_share(text, 0, 0).is_empty()
 }
 
 /// [`lines_of`] before the onsets: lines at sentence ends, timed by their
@@ -1605,12 +1663,10 @@ mod tests {
             let language = language.unwrap_or(self.named);
             Ok(asr::Heard { language: Some(language.into()), text: format!("words in {language}") })
         }
-        fn language_logprobs(&mut self, _audio: &[f32], languages: &[&str]) -> Result<Vec<f32>, String> {
-            self.calls.push(format!("score {}", languages.join(" ")));
-            languages
-                .iter()
-                .map(|language| self.logprobs.iter().find(|(l, _)| l == language).map(|(_, lp)| *lp).ok_or_else(|| format!("no score for {language}")))
-                .collect()
+        fn language_log_odds(&mut self, _audio: &[f32], other: &str, tagged: &str) -> Result<f32, String> {
+            self.calls.push(format!("score {other} {tagged}"));
+            let lp = |language: &str| self.logprobs.iter().find(|(l, _)| *l == language).map(|(_, lp)| *lp).ok_or_else(|| format!("no score for {language}"));
+            Ok(lp(other)? - lp(tagged)?)
         }
     }
 
@@ -1640,8 +1696,8 @@ mod tests {
         assert_eq!(heard.text, "words in Japanese");
         assert_eq!(sure.calls.len(), 2, "no second decode");
 
-        assert!(other_language_stands(-0.01, -0.01 - (TAG_PRIOR_ODDS.ln() as f32) - 0.01));
-        assert!(!other_language_stands(-0.01, -0.01 - (TAG_PRIOR_ODDS.ln() as f32) + 0.01));
+        assert!(other_language_stands(TAG_PRIOR_ODDS.ln() as f32 + 0.01));
+        assert!(!other_language_stands(TAG_PRIOR_ODDS.ln() as f32 - 0.01));
     }
 
     /// Review 0.1.55 P2-2: a region the model names against the tag is
@@ -1659,30 +1715,48 @@ mod tests {
         asr::Heard { language: Some(language.into()), text: "words".into() }
     }
 
+    /// Feeds `inner` one text region per `every_ms` of media time from
+    /// `from_ms`, each heard as `language`, `count` of them; returns the
+    /// media time after the last.
+    fn hear_run(inner: &mut Inner, language: &str, from_ms: i64, every_ms: i64, count: usize) -> i64 {
+        let mut at = from_ms;
+        for _ in 0..count {
+            inner.heard(&said(language), at);
+            at += every_ms;
+        }
+        at
+    }
+
     /// Review 0.1.55 P2-2: a track tagged eng that is really Japanese (mpv
-    /// reads whatever the file says). When 4 of its first 5 text regions
-    /// stand in another language against the tag, the tag is overruled: the
-    /// prior is gone for the track (the next decode's tag does not bring it
-    /// back), the vote decides from the regions after, and the transcript is
-    /// labelled with the language heard, not the tag's.
+    /// reads whatever the file says) is overruled: the prior is gone for the
+    /// track (the next decode's tag does not bring it back), the vote decides
+    /// from what comes after, and the transcript is labelled with the
+    /// language heard, not the tag's. Review 2 P1-1: not before the regions
+    /// against the tag span `TAG_OVERRULE_SPAN_MS` of media time (one every
+    /// 6 s here, like dialogue: the first stands at 0 s, the overrule comes
+    /// with the region at 180 s, 3 minutes in).
     #[test]
     fn a_tag_its_first_regions_overrule_is_dropped() {
         let mut inner = Inner { key: Some(key("http://127.0.0.1:1/film.mkv", 2)), ..Inner::default() };
         inner.tagged(Some("eng"));
-        inner.heard(&asr::Heard { language: Some("English".into()), text: String::new() });
-        for _ in 0..3 {
-            inner.heard(&said("Japanese"));
+        inner.heard(&asr::Heard { language: Some("English".into()), text: String::new() }, 0);
+        let mut at = 0;
+        while at < TAG_OVERRULE_SPAN_MS {
+            inner.heard(&said("Japanese"), at);
+            assert_eq!(inner.prior.as_deref(), Some("English"), "overruled at {at} ms, before the span");
+            at += 6_000;
         }
-        assert_eq!(inner.prior.as_deref(), Some("English"), "3 regions are not yet 4 of 5");
-        inner.heard(&said("Japanese"));
-        assert_eq!(inner.prior, None, "4 of the first 5 overrule the tag");
+        inner.heard(&said("Japanese"), at);
+        assert_eq!(inner.prior, None, "overruled once the regions against span {TAG_OVERRULE_SPAN_MS} ms");
         assert_eq!(inner.language, None, "the vote decides from here");
         inner.tagged(Some("eng"));
         assert_eq!(inner.prior, None, "a later decode's tag does not bring the prior back");
-        for _ in 0..DETECT_REGIONS {
-            inner.heard(&said("Japanese"));
-        }
+        let locked_at = (at..).step_by(6_000).find(|&t| {
+            inner.heard(&said("Japanese"), t);
+            inner.language.is_some()
+        });
         assert_eq!(inner.language_code().as_deref(), Some("ja"));
+        assert!(locked_at.is_some_and(|t| t < at + 6 * TAG_TRIAL_STEP_MS), "locked at {locked_at:?}");
         // A transcript saved after the drop resumes without the prior.
         let (_, cache) = inner.snapshot(&Manifest::embedded()).unwrap();
         let mut resumed = Inner::default();
@@ -1691,19 +1765,74 @@ mod tests {
         assert_eq!((resumed.prior.as_deref(), resumed.language_code().as_deref()), (None, Some("ja")));
     }
 
+    /// Review 2 P1-1: an English dub that opens with a 90 s Japanese song
+    /// (10 regions the model is sure are Japanese, so each stands against
+    /// the tag) and then speaks English keeps its tag: the song is too short
+    /// to overrule it, and the track is English throughout.
+    #[test]
+    fn an_opening_song_does_not_overrule_a_correct_tag() {
+        let mut inner = Inner::default();
+        inner.tagged(Some("eng"));
+        let at = hear_run(&mut inner, "Japanese", 0, 9_000, 10);
+        assert_eq!(inner.prior.as_deref(), Some("English"), "the song alone does not overrule");
+        hear_run(&mut inner, "English", at, 9_000, 20);
+        assert_eq!((inner.prior.as_deref(), inner.overruled.as_deref()), (Some("English"), None));
+        assert_eq!(inner.language_code().as_deref(), Some("en"));
+    }
+
+    /// Review 2 P1-1: when a stretch in another language is long enough to
+    /// overrule the tag (a 200 s song), the vote that follows is not taken
+    /// from what is left of that stretch: its regions are spaced like the
+    /// trial's, after it. Here the song ends at 200 s and English follows.
+    #[test]
+    fn the_vote_after_an_overrule_is_not_the_stretch_that_overruled() {
+        let mut inner = Inner::default();
+        inner.tagged(Some("eng"));
+        let at = hear_run(&mut inner, "Japanese", 0, 5_000, 40);
+        assert_eq!(inner.overruled.as_deref(), Some("English"), "a song longer than the span overrules");
+        hear_run(&mut inner, "English", at, 5_000, 120);
+        assert_eq!(inner.language_code().as_deref(), Some("en"));
+    }
+
+    /// Review 0.1.55 round 2 P3-4: a region that gives no line (the model's
+    /// "♪" for an instrumental, with no language or with one) is neither a
+    /// sample of the tag's trial nor a vote. Unnamed ones used to fill trial
+    /// slots that never count against the tag, so two of them kept a
+    /// mislabelled tag for the session.
+    #[test]
+    fn regions_without_lines_or_a_language_are_not_samples() {
+        let mut inner = Inner::default();
+        inner.tagged(Some("eng"));
+        let unnamed = asr::Heard { language: None, text: "♪".into() };
+        let notes = asr::Heard { language: Some("Japanese".into()), text: "♪ ♪".into() };
+        inner.heard(&unnamed, 0);
+        inner.heard(&unnamed, TAG_TRIAL_STEP_MS);
+        inner.heard(&notes, 2 * TAG_TRIAL_STEP_MS);
+        for i in 3..7 {
+            inner.heard(&said("Japanese"), i * TAG_TRIAL_STEP_MS);
+        }
+        assert_eq!((inner.overruled.as_deref(), inner.trial.len()), (Some("English"), 4), "trial {:?}", inner.trial);
+
+        let mut untagged = Inner::default();
+        for i in 0..DETECT_REGIONS as i64 {
+            untagged.heard(&notes, i * 1_000);
+        }
+        assert_eq!(untagged.language, None, "\"♪ ♪\" is not a vote");
+        hear_run(&mut untagged, "English", 10_000, 1_000, DETECT_REGIONS);
+        assert_eq!(untagged.language_code().as_deref(), Some("en"));
+    }
+
     /// The tag holds when it is not overruled by a clear majority of its
-    /// first 5 text regions (here 3, an opening song in Japanese on an
-    /// English track); later regions do not reopen the trial.
+    /// trial (here 3 of 5, a minute apart, in Japanese on an English track);
+    /// later regions do not reopen the trial.
     #[test]
     fn a_tag_that_holds_its_first_regions_stays() {
         let mut inner = Inner::default();
         inner.tagged(Some("eng"));
-        for language in ["Japanese", "English", "Japanese", "Japanese", "English"] {
-            inner.heard(&said(language));
+        for (i, language) in ["Japanese", "English", "Japanese", "Japanese", "English"].into_iter().enumerate() {
+            inner.heard(&said(language), i as i64 * TAG_TRIAL_STEP_MS);
         }
-        for _ in 0..10 {
-            inner.heard(&said("Japanese"));
-        }
+        hear_run(&mut inner, "Japanese", 5 * TAG_TRIAL_STEP_MS, 6_000, 100);
         assert_eq!(inner.prior.as_deref(), Some("English"));
         assert_eq!(inner.language_code().as_deref(), Some("en"));
     }
@@ -1888,6 +2017,16 @@ mod tests {
         assert_eq!(back.mismatch(english, &Manifest::embedded().id()), None);
     }
 
+    /// Review 0.1.55 round 2 P3-2: a transcript an earlier build of this
+    /// release saved (segmentation 2: overlapping cues, a line on the next
+    /// line's onset, a tag dropped by an opening song) is not resumed.
+    #[test]
+    fn a_transcript_with_the_older_line_timing_is_not_resumed() {
+        let english = AudioTrack::new(1).unwrap();
+        let older = Cache { segmentation: 2, ..saved(CACHE_FORMAT, Some(1)) };
+        assert_eq!(older.mismatch(english, "m"), Some("different chunking, model or segmentation"));
+    }
+
     /// Switching the audio track restarts generation for the new track: the
     /// running worker is superseded (it can no longer write), the old lines,
     /// language and vote go, and the next start spawns a worker. The same
@@ -1940,6 +2079,16 @@ mod tests {
         assert_eq!(lines[3], "Held far too long.");
         assert_eq!(lines[5], "00:00:05.000 --> 00:00:06.000");
         assert_eq!(lines[8], "01:00:00.000 --> 01:00:02.000");
+    }
+
+    /// Review 0.1.55 round 2 P3-1, the saved file's half: the 300 ms floor
+    /// never runs past the next line's start, as in [`readable`].
+    #[test]
+    fn the_saved_vtt_never_overlaps() {
+        let segments = vec![seg(0, 250, "Eh."), seg(250, 500, "Oh."), seg(500, 750, "Ah."), seg(750, 1950, "Fine.")];
+        let vtt = to_vtt(segments.iter());
+        let lines: Vec<&str> = vtt.lines().filter(|l| l.contains("-->")).collect();
+        assert_eq!(lines, ["00:00:00.000 --> 00:00:00.250", "00:00:00.250 --> 00:00:00.500", "00:00:00.500 --> 00:00:00.750", "00:00:00.750 --> 00:00:01.950"], "{vtt}");
     }
 
     #[test]
@@ -2037,7 +2186,11 @@ mod tests {
                 let region: Vec<f32> = span[ms_to_samples(bin_ms(a))..ms_to_samples(bin_ms(b)).min(span.len())].iter().map(|&s| s as f32 / 32768.0).collect();
                 voiced += region.len() as f64 / SAMPLE_RATE as f64;
                 let heard = hear(&mut engine, &region, inner.language.clone().as_deref(), inner.prior.clone().as_deref()).unwrap();
-                inner.heard(&heard);
+                let before = (inner.prior.clone(), inner.language.clone());
+                inner.heard(&heard, start_ms + bin_ms(r.speech.0));
+                if (inner.prior.clone(), inner.language.clone()) != before {
+                    eprintln!("STATE at {:.2}s: prior {:?} language {:?} overruled {:?}", (start_ms + bin_ms(r.speech.0)) as f64 / 1000.0, inner.prior, inner.language, inner.overruled);
+                }
                 eprintln!("region {:.2}-{:.2}s {:?}: {}", (start_ms + bin_ms(a)) as f64 / 1000.0, (start_ms + bin_ms(b)) as f64 / 1000.0, heard.language, heard.text);
                 lines.extend(region_lines(&heard.text, &r, start_ms));
             }
@@ -2085,7 +2238,7 @@ mod tests {
         asr::verify(&manifest, &root.path).unwrap();
         let adapter = asr::pick_adapter(&asr::adapters()).unwrap();
         let mut engine = asr::Engine::load(&adapter, &root.path).unwrap();
-        let mut rows = vec!["clip\ttrue\tnamed\tlp_true\tlp_named\tlp_prior\tdecided\ttext".to_owned()];
+        let mut rows = vec!["clip\ttrue\tnamed\tlp_true\tlp_named\tlp_prior\tdecided\ttext\tpair_log_odds".to_owned()];
         for line in list.lines().filter(|l| !l.trim().is_empty()) {
             let (path, truth) = line.split_once('\t').expect("path TAB language");
             let audio = qwen3_asr_gpu::load_wav16k(std::path::Path::new(path)).unwrap();
@@ -2096,10 +2249,13 @@ mod tests {
             let scores = engine.language_logprobs(&audio, &names).unwrap();
             let score = |language: &str| names.iter().position(|n| *n == language).map_or(f32::NAN, |i| scores[i]);
             let (lp_true, lp_named, lp_prior) = (score(truth), score(&named), score(&prior));
+            // What hear_with_prior decides on: the pair's log-odds (equal
+            // to lp_named - lp_prior when the names part at once).
+            let pair = if named.is_empty() { f32::NAN } else { engine.language_log_odds(&audio, &named, &prior).unwrap() };
             let decided = hear_with_prior(&mut engine, &audio, &prior).unwrap();
             let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
             let row = format!(
-                "{name}\t{truth}\t{named}\t{lp_true:.3}\t{lp_named:.3}\t{lp_prior:.3}\t{}\t{}",
+                "{name}\t{truth}\t{named}\t{lp_true:.3}\t{lp_named:.3}\t{lp_prior:.3}\t{}\t{}\t{pair:.3}",
                 decided.language.unwrap_or_default(),
                 decided.text.replace(['\t', '\n'], " ")
             );
