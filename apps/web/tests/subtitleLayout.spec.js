@@ -16,6 +16,7 @@ const {
     READING_SPEEDS,
     MAX_CUE_MS,
     MIN_CUE_MS,
+    SHORTEST_PART_MS,
 } = require('../src/routes/Player/subtitleLayout');
 const { rulesFor } = require('../src/routes/Player/subtitleLayoutRules');
 
@@ -255,6 +256,74 @@ describe('subtitle layout: durations', () => {
         // not the second part's.
         const early = lay([sentence(0, 10000, text, [1000])]);
         expect(early[1].startMs).toBe(share);
+    });
+});
+
+// A track's cues in order whatever the input: each starts after the one
+// before, lasts, and ends no later than the next one starts; every word
+// shown once, in the order spoken.
+const expectOrdered = (cues) => {
+    for (const [index, cue] of cues.entries()) {
+        expect(cue.endMs).toBeGreaterThan(cue.startMs);
+        const next = cues[index + 1];
+        if (next) {
+            expect(next.startMs).toBeGreaterThan(cue.startMs);
+            expect(cue.endMs).toBeLessThanOrEqual(next.startMs);
+        }
+    }
+};
+
+describe('subtitle layout: any input comes out in order', () => {
+    it('a short line said during a long one is not shown before it, nor over it', () => {
+        const cues = lay([
+            sentence(0, 10000, 'We crossed the river before the sun came up, and nobody saw us leave the village behind.'),
+            sentence(4000, 6000, 'Hey, wait!'),
+        ]);
+        expectOrdered(cues);
+        expect(cues[cues.length - 1].text).toBe('Hey, wait!');
+    });
+
+    it('a sentence heard in no time does not run over the next', () => {
+        const cues = lay([sentence(1000, 1000, MICHAEL_ROW), sentence(1001, 2500, 'Next one.')]);
+        expectOrdered(cues);
+        expect(cues.length).toBeGreaterThan(0);
+    });
+
+    it('two sentences heard from the same moment come out one after the other', () => {
+        const cues = lay([sentence(1000, 2000, 'Alpha.'), sentence(1000, 3000, 'Beta.')]);
+        expectOrdered(cues);
+        expect(cues.map((cue) => cue.text).join(' ')).toBe('Alpha. Beta.');
+    });
+
+    it('holds over randomized sentences: in order, never overlapping, every word once', () => {
+        // mulberry32: a seeded generator, so a failure reproduces.
+        let seed = 20261207;
+        const random = () => {
+            seed = (seed + 0x6D2B79F5) | 0;
+            let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        const pick = (list) => list[Math.floor(random() * list.length)];
+        const vocabulary = words('the a we they will not go back to old harbour river and but in on Harry Potter Supercalifragilisticexpialidociousness yes, wait! now. really? here');
+        for (let round = 0; round < 300; round += 1) {
+            const sentences = Array.from({ length: 1 + Math.floor(random() * 6) }, () => {
+                const startMs = Math.floor(random() * 20000);
+                const endMs = startMs + Math.floor(random() * 12000) - 1000;
+                const text = Array.from({ length: 1 + Math.floor(random() * 30) }, () => pick(vocabulary)).join(' ');
+                const onsets = Array.from({ length: Math.floor(random() * 3) }, () => startMs + Math.floor(random() * 12000));
+                return sentence(startMs, endMs, text, onsets);
+            });
+            const settings = { lines: pick([1, 2]), lineLength: pick([32, 42, 50]), readingSpeed: pick(['slow', 'standard', 'fast']) };
+            const cues = lay(sentences, settings);
+            expectOrdered(cues);
+            for (const cue of cues) {
+                expect(cue.endMs - cue.startMs).toBeLessThanOrEqual(MAX_CUE_MS);
+                expect(cue.text.split('\n').length).toBeLessThanOrEqual(settings.lines);
+            }
+            const spoken = [...sentences].sort((a, b) => a.startMs - b.startMs).flatMap((s) => words(s.text));
+            expect(words(cues.map((cue) => cue.text.replace(/\n/g, ' ')).join(' '))).toEqual(spoken);
+        }
     });
 });
 

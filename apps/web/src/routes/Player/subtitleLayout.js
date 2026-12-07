@@ -412,7 +412,21 @@ const layoutTrack = (sentences, settings, options = {}) => {
     const sorted = [...sentences];
     sorted.forEach(checkSentence);
     sorted.sort((a, b) => a.startMs - b.startMs);
-    const parts = sorted.flatMap((sentence) => layoutSentence(sentence, settings, rules));
+    // A sentence's speech ends no later than the next one's starts: one
+    // said over another (the recognizer heard two voices, or two regions
+    // overlap) is shown after it, never before it nor over it.
+    const spans = sorted.map((sentence, k) => {
+        const next = sorted[k + 1];
+        const endMs = Math.max(sentence.endMs, sentence.startMs);
+        return { ...sentence, endMs: next ? Math.min(endMs, next.startMs) : endMs };
+    });
+    const parts = spans.flatMap((sentence) => layoutSentence(sentence, settings, rules));
+    // Strictly in order across sentences too: two sentences heard from the
+    // same moment, or a sentence heard in no time, follow one another.
+    for (let k = 1; k < parts.length; k += 1) {
+        const startMs = Math.max(parts[k].startMs, parts[k - 1].startMs + 1);
+        parts[k] = { ...parts[k], startMs, speechEndMs: Math.max(parts[k].speechEndMs, startMs) };
+    }
     return parts.map((part, k) => {
         const start = part.startMs;
         const readingMs = Math.round(part.width / part.cps * 1000);
@@ -441,4 +455,5 @@ module.exports = {
     DEFAULT_LAYOUT,
     MAX_CUE_MS,
     MIN_CUE_MS,
+    SHORTEST_PART_MS,
 };
