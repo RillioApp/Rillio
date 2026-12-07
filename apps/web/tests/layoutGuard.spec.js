@@ -7,7 +7,7 @@
 // caller reports it, and the last good layout of that track stays shown (or
 // none).
 
-const { createLayoutGuard } = require('../src/routes/Player/layoutGuard');
+const { createLayoutGuard, messageOf } = require('../src/routes/Player/layoutGuard');
 
 describe('layout guard', () => {
     it('passes a good layout through and remembers it', () => {
@@ -28,6 +28,18 @@ describe('layout guard', () => {
         guard.lay(1, () => 'other track');
         const result = guard.lay(2, () => { throw new Error('broken'); });
         expect(result.shown).toBeNull();
+    });
+
+    it('tells errors apart by their message when what was thrown is not an Error', () => {
+        // Review round 4: a thrown string or object was keyed "undefined",
+        // so a second, different one was never toasted.
+        const guard = createLayoutGuard();
+        expect(guard.lay(1, () => { throw 'no canvas'; }).firstReport).toBe(true);
+        expect(guard.lay(1, () => { throw 'bad font'; }).firstReport).toBe(true);
+        expect(guard.lay(1, () => { throw 'bad font'; }).firstReport).toBe(false);
+        expect(messageOf('bad font')).toBe('bad font');
+        expect(messageOf(new Error('broken'))).toBe('broken');
+        expect(messageOf(null)).toBe('null');
     });
 
     it('asks for a toast once per error, not on every batch, until it starts over', () => {

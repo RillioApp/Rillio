@@ -61,7 +61,7 @@ const { layoutTrack, createLayoutCache } = require('./subtitleLayout');
 // The AI track's lines are measured in the font they are drawn in.
 const { measureIn, forget: forgetMeasures } = require('./textMeasure');
 const { settleTimer } = require('./settleTimer');
-const { createLayoutGuard } = require('./layoutGuard');
+const { createLayoutGuard, messageOf } = require('./layoutGuard');
 
 const GENERATED_TRACK_ID = 'GENERATED';
 // The box on screen changes many times a second while a window is dragged:
@@ -451,7 +451,7 @@ const useSubtitles = ({
         if (error !== null) {
             console.error('AI subtitles: the layout failed; the last good layout stays shown', error);
             if (firstReport) {
-                toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: error instanceof Error ? error.message : String(error), timeout: 6000 });
+                toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: messageOf(error), timeout: 6000 });
             }
         }
         videoRef.current.setGeneratedSubtitles(shown === null ? toVtt([]) : shown.vtt, language, t('SUBTITLES_GENERATED_LABEL'), shown === null ? null : shown.laidFor);

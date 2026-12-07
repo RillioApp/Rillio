@@ -7,6 +7,9 @@
 // (console.error, and a toast the first time it is seen), and the track
 // keeps its last good layout, or shows none if it never had one.
 
+/** What was thrown, as a message: an Error's message, anything else as a string. */
+const messageOf = (error) => (error instanceof Error ? error.message : String(error));
+
 const createLayoutGuard = () => {
     // Per AI variant: its last good layout.
     const lastGood = new Map();
@@ -24,7 +27,7 @@ const createLayoutGuard = () => {
                 lastGood.set(track, shown);
                 return { shown, error: null, firstReport: false };
             } catch (error) {
-                const key = String(error && error.message);
+                const key = messageOf(error);
                 const firstReport = !reported.has(key);
                 reported.add(key);
                 return { shown: lastGood.has(track) ? lastGood.get(track) : null, error, firstReport };
@@ -38,4 +41,4 @@ const createLayoutGuard = () => {
     };
 };
 
-module.exports = { createLayoutGuard };
+module.exports = { createLayoutGuard, messageOf };
