@@ -38,7 +38,7 @@
 // reading speed cannot change WHERE a sentence splits, only how long its
 // cues stay up.
 
-const { rulesFor } = require('./subtitleLayoutRules');
+const { rulesFor, scriptOfLanguage } = require('./subtitleLayoutRules');
 
 /** Characters per second a viewer reads (Latin script), per setting. */
 const READING_SPEEDS = Object.freeze({ slow: 13, standard: 17, fast: 20 });
@@ -98,6 +98,10 @@ const COST = Object.freeze({
     clause: 1,
     beforeConjunction: 4,
     beforePreposition: 5,
+    // CJK, written without spaces: after a particle, before a function
+    // word, at a change of script (subtitleLayoutRules.js), likely between
+    // two words; anywhere else perhaps inside one.
+    wordEdge: 3,
     cjk: 6,
     plain: 8,
     leans: 14,
@@ -167,8 +171,18 @@ const checkSentence = (sentence) => {
     }
 };
 
-/** Which script a text is mostly written in (SCRIPTS' keys). */
-const scriptOf = (text) => {
+/**
+ * Which script a text is mostly written in (SCRIPTS' keys). CJK text takes
+ * the script its language names when that is known: Japanese written all in
+ * kanji would otherwise read as Chinese, at Chinese reading speed.
+ */
+const scriptOf = (text, language) => {
+    const seen = scriptOfText(text);
+    const named = scriptOfLanguage(language);
+    return named !== null && SCRIPTS[seen].cjk && SCRIPTS[named].cjk ? named : seen;
+};
+
+const scriptOfText = (text) => {
     let letters = 0, han = 0, kana = 0, hangul = 0;
     for (const ch of text) {
         if (!LETTER.test(ch)) continue;
@@ -242,6 +256,38 @@ const capitalized = (word) => {
     return letters.length > 1 && /^\p{Lu}/u.test(letters) && /\p{Ll}/u.test(letters);
 };
 
+const HIRAGANA = /\p{Script=Hiragana}/u;
+// With the long vowel mark, which is written in katakana words (カー).
+const KATAKANA = /[\p{Script=Katakana}ー]/u;
+const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+/** The script of a character, for a change of script (subtitleLayoutRules.js `scriptChange`). */
+const classOf = (ch) => {
+    if (HAN.test(ch)) return 'han';
+    if (HIRAGANA.test(ch)) return 'hiragana';
+    if (KATAKANA.test(ch)) return 'katakana';
+    if (HANGUL.test(ch)) return 'hangul';
+    return 'other';
+};
+/** A token's last and first letter or digit (its punctuation aside), or null. */
+const lastLetter = (text) => [...text].filter((ch) => LETTER_OR_DIGIT.test(ch)).pop() || null;
+const firstLetter = (text) => [...text].find((ch) => LETTER_OR_DIGIT.test(ch)) || null;
+
+/**
+ * What breaking between two CJK tokens written with no space between them
+ * costs: cheap where a word likely ends (subtitleLayoutRules.js
+ * `breakAfter`, `breakBefore`, `scriptChange`), dear elsewhere.
+ */
+const unspacedCost = (a, b, rules) => {
+    const end = lastLetter(a.text), start = firstLetter(b.text);
+    if (end === null || start === null) return COST.cjk;
+    if (rules.breakAfter.has(end) || rules.breakBefore.has(start)) return COST.wordEdge;
+    // A particle belongs to the word before it.
+    if (rules.breakAfter.has(start)) return COST.cjk;
+    const from = classOf(end), to = classOf(start);
+    if (rules.scriptChange && from !== to && !rules.sameWord.has(`${from}>${to}`)) return COST.wordEdge;
+    return COST.cjk;
+};
+
 /**
  * What breaking between token `i` and the next costs (COST).
  */
@@ -251,7 +297,7 @@ const breakCost = (tokens, i, rules, cjk) => {
     if (rules.abbreviations.has(wordA) && /\.$/.test(a.text)) return COST.binds;
     if (SENTENCE_END.test(a.text)) return COST.sentence;
     if (CLAUSE_END.test(a.text) || DASH.test(a.text) || DASH.test(b.text)) return COST.clause;
-    if (!b.space) return COST.cjk;
+    if (!b.space) return unspacedCost(a, b, rules);
     if (rules.bindsNext.has(wordA) || rules.titles.has(wordA)) return COST.binds;
     // Two capitalized words in a row are a name, unless the first is
     // capitalized only because it starts the sentence.
@@ -260,9 +306,12 @@ const breakCost = (tokens, i, rules, cjk) => {
     if (rules.leansNext.has(wordA)) return COST.leans;
     if (rules.conjunctions.has(wordB)) return COST.beforeConjunction;
     if (rules.prepositions.has(wordB)) return COST.beforePreposition;
-    // A space in CJK text stands for punctuation (Netflix Japanese and
-    // Chinese replace 、。， with one).
-    return cjk ? COST.clause : COST.plain;
+    // A space between two characters of a script written without spaces
+    // stands for punctuation (Netflix Japanese and Chinese replace 、。，
+    // with one). Elsewhere (Korean, Latin words in CJK text) it is a word
+    // space.
+    const solo = cjk && SOLO.test([...a.text].pop()) && SOLO.test([...b.text][0]);
+    return solo ? COST.clause : COST.plain;
 };
 
 /**
@@ -371,8 +420,10 @@ const splitSentence = (sentence, spanMs, limits) => {
  * part's and within ONSET_SNAP_MS. Its speech ends where the next part's
  * starts, the last part's where the sentence's does.
  */
-const layoutSentence = (input, settings, rules) => {
-    const script = SCRIPTS[scriptOf(input.text)];
+const layoutSentence = (input, settings, language) => {
+    const scriptName = scriptOf(input.text, language);
+    const script = SCRIPTS[scriptName];
+    const rules = rulesFor(language, scriptName);
     const limits = {
         cjk: script.cjk,
         chars: script.cjk ? Math.round(CJK_LINE_AT_42 * settings.lineLength / 42) : settings.lineLength,
@@ -432,6 +483,7 @@ const layoutSentence = (input, settings, rules) => {
             // For a merge with a neighbour (mergeParts).
             plain: sentence.join(part.from, part.to),
             limits,
+            rules,
         };
     });
 };
@@ -443,11 +495,12 @@ const joinText = (a, b) => (SOLO.test([...a].pop()) && SOLO.test([...b][0]) ? a 
  * Parts `a` and `b` (in that order) as one cue, or null when that cue
  * would not fit the lines or 7 s of speech.
  */
-const mergeParts = (a, b, rules) => {
-    if (a.limits.cjk !== b.limits.cjk) return null;
+const mergeParts = (a, b) => {
+    // One script's rules and limits (the same table means the same script).
+    if (a.rules !== b.rules || a.limits.cjk !== b.limits.cjk) return null;
     if (b.speechEndMs - a.startMs > MAX_CUE_MS) return null;
     const plain = joinText(a.plain, b.plain);
-    const sentence = prepare(plain, rules, a.limits.cjk);
+    const sentence = prepare(plain, a.rules, a.limits.cjk);
     const broken = breakLines(sentence, 0, sentence.tokens.length, a.limits);
     if (broken === null) return null;
     const text = broken.lines.join('\n');
@@ -465,7 +518,7 @@ const mergeParts = (a, b, rules) => {
  */
 const layoutTrack = (sentences, settings, options = {}) => {
     checkSettings(settings);
-    const rules = rulesFor(options.language);
+    const language = isString(options.language) ? options.language : null;
     const frameRate = isTime(options.frameRate) && options.frameRate > 0 ? options.frameRate : DEFAULT_FRAME_RATE;
     const gapMs = Math.round(GAP_FRAMES * 1000 / frameRate);
     const sorted = [...sentences];
@@ -479,7 +532,7 @@ const layoutTrack = (sentences, settings, options = {}) => {
         const endMs = Math.max(sentence.endMs, sentence.startMs);
         return { ...sentence, endMs: next ? Math.min(endMs, next.startMs) : endMs };
     });
-    const parts = spans.flatMap((sentence) => layoutSentence(sentence, settings, rules));
+    const parts = spans.flatMap((sentence) => layoutSentence(sentence, settings, language));
     // Strictly in order across sentences too: two sentences heard from the
     // same moment, or a sentence heard in no time, follow one another.
     for (let k = 1; k < parts.length; k += 1) {
@@ -499,8 +552,8 @@ const layoutTrack = (sentences, settings, options = {}) => {
             k += 1;
             continue;
         }
-        const withNext = k + 1 < parts.length ? mergeParts(parts[k], parts[k + 1], rules) : null;
-        const withPrevious = withNext === null && k > 0 ? mergeParts(parts[k - 1], parts[k], rules) : null;
+        const withNext = k + 1 < parts.length ? mergeParts(parts[k], parts[k + 1]) : null;
+        const withPrevious = withNext === null && k > 0 ? mergeParts(parts[k - 1], parts[k]) : null;
         if (withNext !== null) {
             // Looked at again: the merged cue may still be short.
             parts.splice(k, 2, withNext);

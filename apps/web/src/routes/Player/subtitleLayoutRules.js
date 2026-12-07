@@ -26,13 +26,42 @@
 // - `titles`: "Captain", "Mr.": never left before the name that follows
 //   (unless they end a sentence: "Yes, Captain.").
 // - `namesByCapitals`: two capitalized words in a row are a name.
+// - `breakAfter`, `breakBefore` (CJK, written without spaces): characters
+//   a break is good after (a particle that ends its phrase) or before (a
+//   function word that starts one); breaking BEFORE a `breakAfter`
+//   character is poor (the particle belongs to the word before it).
+// - `scriptChange` (CJK): a change of script is a good break (Latin and
+//   CJK; kana and kanji), except the pairs in `sameWord` (kanji then
+//   hiragana is a word's stem and its ending, okurigana: 待って).
 //
-// Only English has tables so far. Any other language breaks by punctuation,
-// shape and (CJK) character only, which is safe but plainer.
+// English, Japanese and Chinese have tables. Any other language breaks by
+// punctuation, shape and (CJK) character only, which is safe but plainer.
+// The Japanese particles are the commonest case particles and は/も; the
+// Chinese table is the commonest structural particles and function words.
+// Neither comes from a subtitle standard (the research read none for word
+// boundaries in CJK, standards-research.md 5.2 Step 3): both only make a
+// break cheaper or dearer, never forbid one.
 
 const words = (text) => text.trim().split(/\s+/);
 
+// No word tables: punctuation, shape and (CJK) characters only. Every
+// language's table starts from this one.
+const NONE = {
+    bindsNext: [],
+    leansNext: [],
+    conjunctions: [],
+    prepositions: [],
+    abbreviations: [],
+    titles: [],
+    namesByCapitals: false,
+    breakAfter: [],
+    breakBefore: [],
+    scriptChange: false,
+    sameWord: [],
+};
+
 const ENGLISH = {
+    ...NONE,
     bindsNext: words(`
         a an the
         this these those every each either neither some any no many much more most few several all both another such
@@ -74,15 +103,18 @@ const ENGLISH = {
     namesByCapitals: true,
 };
 
-// No word tables: punctuation, shape and (CJK) characters only.
-const NONE = {
-    bindsNext: [],
-    leansNext: [],
-    conjunctions: [],
-    prepositions: [],
-    abbreviations: [],
-    titles: [],
-    namesByCapitals: false,
+const JAPANESE = {
+    ...NONE,
+    breakAfter: [...'はがをにでともの'],
+    scriptChange: true,
+    sameWord: [['han', 'hiragana']],
+};
+
+const CHINESE = {
+    ...NONE,
+    breakAfter: [...'的了着过吗呢吧'],
+    breakBefore: [...'在和跟但而就把被给'],
+    scriptChange: true,
 };
 
 const toSets = (table) => ({
@@ -93,6 +125,10 @@ const toSets = (table) => ({
     abbreviations: new Set(table.abbreviations),
     titles: new Set(table.titles),
     namesByCapitals: table.namesByCapitals,
+    breakAfter: new Set(table.breakAfter),
+    breakBefore: new Set(table.breakBefore),
+    scriptChange: table.scriptChange,
+    sameWord: new Set(table.sameWord.map(([from, to]) => `${from}>${to}`)),
 });
 
 // ISO 639-1 and 639-2 codes, as the AI track and mpv name a language.
@@ -100,15 +136,36 @@ const BY_LANGUAGE = {
     en: toSets(ENGLISH),
     eng: toSets(ENGLISH),
 };
+// CJK text takes its script's table whatever the track's language says.
+const BY_SCRIPT = {
+    japanese: toSets(JAPANESE),
+    chinese: toSets(CHINESE),
+};
 const PLAIN = toSets(NONE);
 
-/**
- * The break rules for a language code (null or unknown: punctuation only).
- * @param {string | null | undefined} language
- */
-const rulesFor = (language) => {
-    if (typeof language !== 'string') return PLAIN;
-    return BY_LANGUAGE[language.toLowerCase().split(/[-_]/)[0]] || PLAIN;
+// The script a language is written in, where the text alone can mislead:
+// Japanese written all in kanji reads as Chinese.
+const SCRIPT_OF_LANGUAGE = {
+    ja: 'japanese', jpn: 'japanese',
+    zh: 'chinese', zho: 'chinese', chi: 'chinese', cmn: 'chinese', yue: 'chinese',
+    ko: 'korean', kor: 'korean',
 };
 
-module.exports = { rulesFor };
+const baseOf = (language) => (typeof language === 'string' ? language.toLowerCase().split(/[-_]/)[0] : null);
+
+/**
+ * The break rules for a sentence: its script's table for CJK text, else
+ * its language's (null or unknown: punctuation only).
+ * @param {string | null | undefined} language
+ * @param {string} script subtitleLayout.js SCRIPTS' key
+ */
+const rulesFor = (language, script = 'latin') => BY_SCRIPT[script] || BY_LANGUAGE[baseOf(language)] || PLAIN;
+
+/**
+ * The script a language code names (SCRIPTS' key), or null when the code
+ * does not settle it.
+ * @param {string | null | undefined} language
+ */
+const scriptOfLanguage = (language) => SCRIPT_OF_LANGUAGE[baseOf(language)] || null;
+
+module.exports = { rulesFor, scriptOfLanguage };

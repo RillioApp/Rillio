@@ -208,6 +208,48 @@ const expectCovers = (cues, speechEndMs) => {
     expect(cues[cues.length - 1].endMs).toBeLessThanOrEqual(speechEndMs + 1500);
 };
 
+// Each of `kept` stays whole on one line.
+const expectKept = (cues, kept) => {
+    const rows = linesOf(cues);
+    expect(rows.length).toBeGreaterThan(0);
+    for (const word of kept) expect(rows.some((row) => row.includes(word)) ? word : `${word} split: ${JSON.stringify(rows)}`).toBe(word);
+};
+
+describe('subtitle layout: CJK words and scripts', () => {
+    it('breaks Japanese after a particle, not inside a word', () => {
+        const text = 'あの時はどうしても言えなかったけど、本当はずっと君のことを待っていたんだ。';
+        expectKept(lay([sentence(0, 8000, text)], {}, { language: 'ja' }), ['こと', 'けど', '待って']);
+        const plain = 'あの時はどうしても言えなかったけど本当はずっと君のことを待っていたんだよねそれだけは忘れないでほしいんだよ';
+        expectKept(lay([sentence(0, 9000, plain)], {}, { language: 'ja' }), ['けど', 'こと', '待って']);
+    });
+
+    it('breaks Japanese at a change of script, and keeps a Latin name whole', () => {
+        const text = 'これはiPhone 15 Pro Maxの新しいカメラです。すごいでしょう？';
+        expectKept(lay([sentence(0, 5000, text)], {}, { language: 'ja' }), ['iPhone 15 Pro Max', 'カメラ']);
+    });
+
+    it('does not break a Chinese word in two', () => {
+        const text = '我们明天早上八点在火车站见面然后一起去北京';
+        expectKept(lay([sentence(0, 4667, text)], {}, { language: 'zh' }), ['火车站', '北京', '见面']);
+    });
+
+    it('reads a Korean space as a word space, so the comma is where it breaks', () => {
+        const text = '나는 어제 친구와 함께 시장에 가서, 맛있는 음식을 많이 먹었고 그 다음에 영화를 봤어요';
+        const rows = linesOf(lay([sentence(0, 8000, text)], {}, { language: 'ko' }));
+        expect(rows.some((row) => row.endsWith('가서,'))).toBe(true);
+    });
+
+    it('reads all-kanji Japanese at the Japanese speed when the track is Japanese', () => {
+        // 11 characters said in 0.5 s: up for their reading time, at 7/20 of
+        // the Latin speed for Japanese (11/20 for Chinese, without the language).
+        const text = '今日東京大雨警報発令中';
+        const [japanese] = lay([sentence(0, 500, text)], {}, { language: 'ja' });
+        expect(japanese.endMs).toBe(Math.round(11 / (READING_SPEEDS.standard * 7 / 20) * 1000));
+        const [unknown] = lay([sentence(0, 500, text)], {}, { language: null });
+        expect(unknown.endMs).toBe(Math.round(11 / (READING_SPEEDS.standard * 11 / 20) * 1000));
+    });
+});
+
 describe('subtitle layout: durations', () => {
     it('a 5-character line in an 11 s music-filled region is up while it could be said, not 11 s', () => {
         // The region's span is far longer than "Yeah." takes to say (5
