@@ -61,6 +61,7 @@ const { layoutTrack, createLayoutCache } = require('./subtitleLayout');
 // The AI track's lines are measured in the font they are drawn in.
 const { measureIn, forget: forgetMeasures } = require('./textMeasure');
 const { settleTimer } = require('./settleTimer');
+const { createLayoutGuard } = require('./layoutGuard');
 
 const GENERATED_TRACK_ID = 'GENERATED';
 // The box on screen changes many times a second while a window is dragged:
@@ -168,6 +169,9 @@ const useSubtitles = ({
     const fitRef = useRef<BoxFit | null>(null);
     // Each variant's laid-out sentences, reused by the next layout.
     const layoutCaches = useRef<Map<number, object>>(new Map());
+    // Each variant's last good layout, kept when a layout fails (layoutGuard.js).
+    const layoutGuard = useRef<ReturnType<typeof createLayoutGuard> | null>(null);
+    if (layoutGuard.current === null) layoutGuard.current = createLayoutGuard();
     const updateVariants = useCallback((action: object): AiVariants => {
         const next: AiVariants = reduceVariants(aiVariantsRef.current, action);
         if (next !== aiVariantsRef.current) {
@@ -437,10 +441,21 @@ const useSubtitles = ({
             layoutCaches.current.set(aid, cache);
         }
         const fit = fitRef.current;
-        const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit, cache });
-        const laidFor = fit === null ? null : { room: fit.room, font: fit.font };
-        videoRef.current.setGeneratedSubtitles(toVtt(cues), language, t('SUBTITLES_GENERATED_LABEL'), laidFor);
-    }, [t]);
+        // A layout error (the layout and its canvas measure throw on purpose)
+        // must not unmount the player from inside an effect: it is reported
+        // loudly and the track keeps its last good layout, or shows none.
+        const { shown, error, firstReport } = layoutGuard.current.lay(aid, () => {
+            const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit, cache });
+            return { vtt: toVtt(cues), laidFor: fit === null ? null : { room: fit.room, font: fit.font } };
+        });
+        if (error !== null) {
+            console.error('AI subtitles: the layout failed; the last good layout stays shown', error);
+            if (firstReport) {
+                toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: error instanceof Error ? error.message : String(error), timeout: 6000 });
+            }
+        }
+        videoRef.current.setGeneratedSubtitles(shown === null ? toVtt([]) : shown.vtt, language, t('SUBTITLES_GENERATED_LABEL'), shown === null ? null : shown.laidFor);
+    }, [t, toast]);
 
     // The box on screen (the renderer's `extraSubtitlesFit`): its width and
     // the cue's font. A new box (a resize, a new picture, a new size) or a
@@ -794,6 +809,7 @@ const useSubtitles = ({
         variantSegments.current = new Map();
         variantLang.current = new Map();
         layoutCaches.current = new Map();
+        layoutGuard.current.reset();
         updateVariants({ type: 'reset' });
         selectGeneratedWhenReady.current = false;
         // The dialog belongs to the stream it was opened on: the stop below
