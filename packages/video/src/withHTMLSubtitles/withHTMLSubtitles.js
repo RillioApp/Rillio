@@ -189,6 +189,9 @@ function withHTMLSubtitles(Video) {
         var lastTimeIndex = null;
         var forceRender = false;
         var cuesByTime = null;
+        // The box (extraSubtitlesFit) the shown cues were laid out for: an AI
+        // track's `fit` from setGeneratedSubtitles, null for any other track.
+        var shownLaidOutFor = null;
         var events = new EventEmitter();
         var destroyed = false;
         var tracks = [];
@@ -296,6 +299,13 @@ function withHTMLSubtitles(Video) {
         // disagree (a font, a zoom, a rounding), and that is reported loudly
         // rather than shown as a third line nobody counted.
         function checkLaidOutLines(cueNode) {
+            // Only cues laid out for the box shown now: during a resize the
+            // renderer takes the new box at once while the layout waits for
+            // it to settle, and the old layout in the new box is no fault.
+            var laidFor = shownLaidOutFor;
+            if (laidFor === null || fit === null || laidFor.room !== fit.room || laidFor.font !== fit.font) {
+                return;
+            }
             var range = document.createRange();
             range.selectNodeContents(cueNode);
             var shown = subtitleBox.renderedLines(range.getClientRects());
@@ -519,6 +529,7 @@ function withHTMLSubtitles(Video) {
                         return true;
                     }
                     cuesByTime = null;
+                    shownLaidOutFor = null;
                     selectedTrackId = null;
                     delay = null;
                     var selectedTrack = tracks.find(function(track) {
@@ -559,6 +570,8 @@ function withHTMLSubtitles(Video) {
                         }
 
                         function loadSubtitles(track, isFallback) {
+                            // Read with the buffer: the box this text was laid out for.
+                            var laidFor = track.generated ? track.fit : null;
                             getSubtitlesData(track, isFallback)
                                 .then(function(text) {
                                     return textToCues(text, track);
@@ -569,6 +582,7 @@ function withHTMLSubtitles(Video) {
                                     }
 
                                     cuesByTime = result;
+                                    shownLaidOutFor = laidFor;
                                     startRenderLoop();
                                     if (isWebkitDisplayingFullscreen() && nativeTextTrack === null) {
                                         createNativeTrack();
@@ -760,6 +774,10 @@ function withHTMLSubtitles(Video) {
                     if (commandArgs && typeof commandArgs.text === 'string') {
                         var generated = tracks.find(function(track) { return track.generated; });
                         var buffer = new TextEncoder().encode(commandArgs.text).buffer;
+                        // The box the text was laid out for ({ room, font }, or
+                        // null: laid out without one); kept with the buffer.
+                        var laidFor = commandArgs.fit && typeof commandArgs.fit.room === 'number' && typeof commandArgs.fit.font === 'string' ?
+                            { room: commandArgs.fit.room, font: commandArgs.fit.font } : null;
                         if (!generated) {
                             generated = {
                                 id: 'GENERATED',
@@ -770,11 +788,13 @@ function withHTMLSubtitles(Video) {
                                 origin: 'GENERATED',
                                 generated: true,
                                 embedded: false,
+                                fit: laidFor,
                             };
                             tracks.push(generated);
                             onPropChanged('extraSubtitlesTracks');
                         } else {
                             generated.buffer = buffer;
+                            generated.fit = laidFor;
                             // No language (the recognizer has not settled one)
                             // is 'auto', as at creation, never the last one.
                             var lang = typeof commandArgs.lang === 'string' ? commandArgs.lang : 'auto';
@@ -790,6 +810,7 @@ function withHTMLSubtitles(Video) {
                                         return;
                                     }
                                     cuesByTime = result;
+                                    shownLaidOutFor = laidFor;
                                     forceRender = true;
                                     startRenderLoop();
                                 })
@@ -823,6 +844,7 @@ function withHTMLSubtitles(Video) {
                     stopRenderLoop();
                     lastTimeIndex = null;
                     cuesByTime = null;
+                    shownLaidOutFor = null;
                     tracks = [];
                     selectedTrackId = null;
                     delay = null;

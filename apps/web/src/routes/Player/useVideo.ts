@@ -115,7 +115,9 @@ const useVideo = () => {
 
     // The live "Generated" track: the whole VTT transcribed so far (the shell's
     // AI subtitles worker sends batches; useSubtitles accumulates and re-renders).
-    const setGeneratedSubtitles = (text: string, lang: string | null, label: string) => {
+    // `fit`: the box the text was laid out for (the renderer checks a cue's
+    // lines only against the box it was laid out for).
+    const setGeneratedSubtitles = (text: string, lang: string | null, label: string, fit: { room: number, font: string } | null) => {
         dispatch({
             type: 'command',
             commandName: 'setGeneratedSubtitles',
@@ -123,6 +125,7 @@ const useVideo = () => {
                 text,
                 lang: lang ?? undefined,
                 label,
+                fit,
             },
         });
     };

@@ -70,7 +70,7 @@ export type VideoController = {
     state: VideoSubtitleState,
     addExtraSubtitlesTracks: (tracks: SubtitleTrack[]) => void,
     addLocalSubtitles: (filename: string, buffer: ArrayBuffer) => void,
-    setGeneratedSubtitles: (text: string, lang: string | null, label: string) => void,
+    setGeneratedSubtitles: (text: string, lang: string | null, label: string, fit: { room: number, font: string } | null) => void,
     setSubtitlesTrack: (id: string | null) => void,
     setExtraSubtitlesTrack: (id: string | null) => void,
     setSubtitlesDelay: (delay: number) => void,

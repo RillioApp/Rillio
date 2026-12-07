@@ -68,9 +68,10 @@ const GENERATED_TRACK_ID = 'GENERATED';
 // has held still this long (settleTimer).
 const RELAYOUT_AFTER_FIT_MS = 150;
 
-type BoxFit = { room: number, measure: (text: string) => number };
+// `font` rides along so the renderer can tell which box a layout was for.
+type BoxFit = { room: number, font: string, measure: (text: string) => number };
 const boxFit = (fit: { room: number, font: string } | null): BoxFit | null =>
-    fit === null ? null : { room: fit.room, measure: measureIn(fit.font) };
+    fit === null ? null : { room: fit.room, font: fit.font, measure: measureIn(fit.font) };
 
 const withFallbackLabels = (tracks?: SubtitleTrack[] | null): SubtitleTrack[] => {
     if (!Array.isArray(tracks)) {
@@ -435,8 +436,10 @@ const useSubtitles = ({
             cache = layoutCaches.current.get(aid) ?? createLayoutCache();
             layoutCaches.current.set(aid, cache);
         }
-        const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit: fitRef.current, cache });
-        videoRef.current.setGeneratedSubtitles(toVtt(cues), language, t('SUBTITLES_GENERATED_LABEL'));
+        const fit = fitRef.current;
+        const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit, cache });
+        const laidFor = fit === null ? null : { room: fit.room, font: fit.font };
+        videoRef.current.setGeneratedSubtitles(toVtt(cues), language, t('SUBTITLES_GENERATED_LABEL'), laidFor);
     }, [t]);
 
     // The box on screen (the renderer's `extraSubtitlesFit`): its width and

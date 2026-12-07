@@ -122,8 +122,14 @@ describe('the subtitle box applies to the AI track only', () => {
 // checked against the page. An AI cue shown on more (or fewer) lines than it
 // was laid out on is reported, loudly.
 describe('an AI cue is shown on the lines it was laid out on', () => {
-    const showAi = (shown) => shownCue(shown, (video) => {
-        video.dispatch({ type: 'command', commandName: 'setGeneratedSubtitles', commandArgs: { text: VTT } });
+    // The box the renderer has now (extraSubtitlesFit).
+    const currentFit = ({ video, props }) => {
+        video.dispatch({ type: 'observeProp', propName: 'extraSubtitlesFit' });
+        return props.filter(([name]) => name === 'extraSubtitlesFit').at(-1)[1];
+    };
+    // An AI track laid out for `fit` (by default the renderer's current one).
+    const showAi = (shown, fit = currentFit(shown)) => shownCue(shown, (video) => {
+        video.dispatch({ type: 'command', commandName: 'setGeneratedSubtitles', commandArgs: { text: VTT, fit } });
         video.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: 'GENERATED' });
     });
     let error;
@@ -144,6 +150,35 @@ describe('an AI cue is shown on the lines it was laid out on', () => {
         global.cueText = 'We crossed the river\nbefore the sun came up.';
         global.shownRects = lineRects(3);
         await showAi(player());
+        expect(error).toHaveBeenCalledWith(expect.stringMatching(/laid out on 2 lines is shown on 3/));
+    });
+
+    it('says nothing while the layout has not caught up with a new box (a resize under way)', async () => {
+        // Review round 3: the renderer takes a new box at once while the
+        // layout waits for the resize to settle; comparing the new box with
+        // the old layout logged false alarms.
+        global.cueText = 'We crossed the river\nbefore the sun came up.';
+        global.shownRects = lineRects(4);
+        const shown = player();
+        const now = currentFit(shown);
+        await showAi(shown, { ...now, room: now.room + 200 });
+        expect(error).not.toHaveBeenCalled();
+        // Laid out with no box at all: nothing to compare either.
+        await showAi(player(), null);
+        expect(error).not.toHaveBeenCalled();
+    });
+
+    it('checks a track replaced in place once it is laid out for the box shown', async () => {
+        global.cueText = 'We crossed the river\nbefore the sun came up.';
+        global.shownRects = lineRects(3);
+        const shown = player();
+        const now = currentFit(shown);
+        await showAi(shown, { ...now, room: now.room + 200 });
+        expect(error).not.toHaveBeenCalled();
+        shown.video.dispatch({ type: 'command', commandName: 'setGeneratedSubtitles', commandArgs: { text: VTT, fit: now } });
+        await flush();
+        shown.inner.emit('propChanged', 'time', 2000);
+        shown.video.dispatch({ type: 'setProp', propName: 'extraSubtitlesDelay', propValue: 0 });
         expect(error).toHaveBeenCalledWith(expect.stringMatching(/laid out on 2 lines is shown on 3/));
     });
 
