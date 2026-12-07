@@ -23,13 +23,23 @@ const coreInitialized = new Promise<void>((resolve) => { resolveCoreInitialized 
 // past its bound fails loudly. A probe that failed that way leaves
 // streamingServer.baseUrl null and nothing ever re-probes - every playback
 // would then die as UNSUPPORTED_STREAM. So once the real address has reached
-// the worker, re-load the model exactly once so the probe runs again.
+// the worker, re-load the model exactly once IF the probe failed.
+//
+// Only then: a probe still waiting at the gate completes on its own, and an
+// unconditional reload raced it (dev-shell proof 2026-12-07: two /settings
+// probes 2 ms apart, settings flipped Ready -> Loading -> Ready with the same
+// baseUrl, and the Player's load effect, keyed on baseUrl, ran in the Loading
+// gap and never again: the player sat with no video).
 let streamingServerReloaded = false;
-const reloadStreamingServerOnce = (): void => {
+const reloadStreamingServerIfProbeFailed = (): void => {
     if (streamingServerReloaded) return;
-    streamingServerReloaded = true;
     coreInitialized
-        .then(() => bridge.call(['dispatch'], [{ action: 'StreamingServer', args: { action: 'Reload' } }]))
+        .then(() => bridge.call(['getState'], ['streaming_server']))
+        .then((state: any) => {
+            if (streamingServerReloaded || state?.settings?.type !== 'Err') return;
+            streamingServerReloaded = true;
+            return bridge.call(['dispatch'], [{ action: 'StreamingServer', args: { action: 'Reload' } }]);
+        })
         .catch((error: unknown) => console.error('createTransport: re-probing the streaming server after the address handshake failed', error));
 };
 
@@ -42,10 +52,10 @@ const pushServerUrl = (url: string): void => {
     bridge.call(['setStreamingServerUrl'], [url])
         .then(() => {
             // Only a boot whose real address DIFFERS from the symbolic one can
-            // have had its first probe die on the wrong port. The reload waits
-            // for the rewrite to be in place (this then-chain), or the re-probe
-            // would hit the symbolic port all over again.
-            if (url.replace(/\/+$/, '') !== DEFAULT_SERVER_ORIGIN) reloadStreamingServerOnce();
+            // have had its first probe fail at the gate. The check waits for
+            // the rewrite to be in place (this then-chain), so a re-probe goes
+            // to the real port.
+            if (url.replace(/\/+$/, '') !== DEFAULT_SERVER_ORIGIN) reloadStreamingServerIfProbeFailed();
         })
         .catch((error: unknown) => console.error('createTransport: handing the server address to the core worker failed', error));
 };
