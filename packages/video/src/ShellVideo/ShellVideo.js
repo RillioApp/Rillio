@@ -10,6 +10,11 @@ var ShellChannel = require('./ShellChannel');
 // so the round-trip stays consistent.
 var SUBS_SCALE_FACTOR = 0.01;
 var EOF_END_TOLERANCE = 60000;
+// How long a load waits for the shell's handshake (mpv's version and the
+// byte-plane answer) before it fails with the error screen. Good launches
+// answer in well under a second (dev-shell runs: 0.2 to 0.6 s after mpv is
+// ready); a blank player with no word was the failure this bounds.
+var LOAD_HANDSHAKE_TIMEOUT = 15000;
 
 // The url that names this torrent's file on the shell's in-process byte plane,
 // or null when this stream has no such form.
@@ -545,7 +550,22 @@ function ShellVideo(options) {
                 command('unload');
                 var thisLoad = loadSeq;
                 if (commandArgs && commandArgs.stream && typeof commandArgs.stream.url === 'string') {
+                    // The handshake is mpv's answer to the channel's observes:
+                    // if that answer never comes, the player must not sit
+                    // blank. The load fails with the error screen instead.
+                    var handshakeTimer = setTimeout(function() {
+                        if (destroyed || thisLoad !== loadSeq) {
+                            return;
+                        }
+                        loadSeq++;
+                        onError(Object.assign({}, ERROR.STREAM_FAILED_TO_LOAD, {
+                            critical: true,
+                            message: 'The player did not answer within ' + (LOAD_HANDSHAKE_TIMEOUT / 1000) + ' s',
+                            stream: commandArgs.stream
+                        }));
+                    }, LOAD_HANDSHAKE_TIMEOUT);
                     channel.handshake.then(function (handshake) {
+                        clearTimeout(handshakeTimer);
                         if (destroyed || thisLoad !== loadSeq) {
                             return;
                         }

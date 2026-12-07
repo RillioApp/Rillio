@@ -250,6 +250,36 @@ test('a load still waiting on the shell handshake when the video is destroyed ne
     expect(loadfiles(shell)).toEqual([]);
 });
 
+test('a load whose shell handshake never answers fails with the error screen, not a blank player', async () => {
+    // 0.1.54: a player could wait for mpv's version for good (its observe
+    // lost), showing nothing. The wait is bounded and ends in a critical error.
+    const shell = fakeShell({ deferHandshake: true });
+    const { video, errors } = build(shell);
+    load(video);
+    await flush();
+    jest.advanceTimersByTime(14999);
+    await flush();
+    expect(errors).toEqual([]);
+    jest.advanceTimersByTime(1);
+    await flush();
+    expect(errors.map((e) => [e.critical, e.code])).toEqual([[true, 3]]);
+    // An answer arriving after the failure starts nothing behind the error.
+    shell.answer();
+    await flush();
+    expect(loadfiles(shell)).toEqual([]);
+});
+
+test('a load superseded before the bound does not fail later', async () => {
+    const shell = fakeShell({ deferHandshake: true });
+    const { video, errors } = build(shell);
+    load(video);
+    await flush();
+    video.dispatch({ type: 'command', commandName: 'unload' });
+    jest.advanceTimersByTime(20000);
+    await flush();
+    expect(errors).toEqual([]);
+});
+
 test('a load superseded before the shell handshake answers never reaches mpv', async () => {
     const shell = fakeShell({ deferHandshake: true });
     const { video } = build(shell);
