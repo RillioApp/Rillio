@@ -353,6 +353,14 @@ fn selected_audio_track(track_list: &str, track: AudioTrack) -> Result<String, S
     }
 }
 
+/// [`selected_audio_track`] on what mpv answered for `track-list`. No answer is
+/// a failed read and says so (the file may well have the track): it is never
+/// taken for an empty list.
+fn audio_track_from(track_list: Option<String>, track: AudioTrack) -> Result<String, String> {
+    let list = track_list.ok_or_else(|| format!("autosync: could not read track-list to confirm audio track {track}"))?;
+    selected_audio_track(&list, track)
+}
+
 /// Decode `[start_s, start_s + length_s)` of `url`'s audio `track` to 16 kHz
 /// mono s16 through a shadow mpv writing a WAV. Synchronous; returns once mpv
 /// reports END_FILE (the pcm ao is untimed, so this runs at decode speed, not
@@ -381,8 +389,7 @@ pub(crate) fn decode_pcm(url: &str, track: AudioTrack, start_s: f64, length_s: f
         loop {
             match mpv.wait_event(0.5) {
                 MpvEvent::FileLoaded => {
-                    let list = mpv.get_property_string("track-list").unwrap_or_else(|| "[]".into());
-                    let heard = selected_audio_track(&list, track)?;
+                    let heard = audio_track_from(mpv.get_property_string("track-list"), track)?;
                     tracing::debug!("autosync: decoding audio track {heard} from {start_s:.1}s");
                     checked = true;
                     mpv.set_property("pause", "no").map_err(|e| format!("autosync: unpause: {e}"))?;
@@ -924,6 +931,16 @@ mod tests {
         let silent = selected_audio_track(r#"[{"id": 1, "type": "video", "selected": true}]"#, AudioTrack::new(1).unwrap()).unwrap_err();
         assert!(silent.contains("audio tracks: none"), "{silent}");
         assert!(selected_audio_track("not json", AudioTrack::new(1).unwrap()).is_err());
+    }
+
+    /// Review 1, P3-5: mpv not answering `track-list` is a failed READ, not a
+    /// file without audio tracks (it used to read as "audio tracks: none").
+    #[test]
+    fn an_unreadable_track_list_says_so() {
+        let error = audio_track_from(None, AudioTrack::new(1).unwrap()).unwrap_err();
+        assert!(error.contains("could not read track-list"), "{error}");
+        assert!(!error.starts_with(NO_SUCH_TRACK) && !error.contains("none"), "{error}");
+        assert_eq!(audio_track_from(Some(DUAL_AUDIO.into()), AudioTrack::new(1).unwrap()), Ok("1 (eng, English)".into()));
     }
 
     /// The VAD path itself: a 200 Hz tone-with-harmonics burst reads as voiced
