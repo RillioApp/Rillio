@@ -14,6 +14,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  # Every 5 days (days 1, 6, ... 31 of the month, 03:17 UTC), with or without a
+  # push. GitHub deletes a cache unused for 7 days and pushes here come in
+  # bursts weeks apart, so the first push of a burst used to build cold (16 to
+  # 21 min against ~10). The run also catches what breaks with no push at all:
+  # a dependency, a runner image, a pruned download. Never set the gap to 7
+  # days or more. GitHub switches a schedule off after 60 days without repo
+  # activity; it says so by email, and "Enable workflow" turns it back on.
+  schedule:
+    - cron: '17 3 */5 * *'
 
 # A newer push to main makes an in-flight build obsolete; do not pay for it.
 concurrency:
