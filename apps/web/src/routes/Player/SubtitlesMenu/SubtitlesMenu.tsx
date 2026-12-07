@@ -11,7 +11,7 @@
 
 import React, { forwardRef, memo, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AudioLines, Loader2, Sparkles } from 'lucide-react';
+import { AudioLines, Loader2 } from 'lucide-react';
 import { languages } from 'rillio/common';
 import { SUBTITLES_SIZES, DEFAULT_SUBTITLES_LANGUAGE, LOCAL_SUBTITLES_LANGUAGE } from 'rillio/common/CONSTANTS';
 import { Button } from 'rillio/components/ui';
@@ -212,12 +212,6 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
                                     selectedSubtitlesLanguage === GENERATED_LANGUAGE_ID && 'bg-accent-soft',
                                 )}
                             >
-                                {
-                                    ['downloading', 'loading', 'running'].includes(props.subtitlesGenerate.state) ?
-                                        <Loader2 className={'mr-3 size-4 flex-none animate-spin text-fg'} />
-                                        :
-                                        <Sparkles className={'mr-3 size-4 flex-none text-fg'} />
-                                }
                                 <div className={'flex-1 truncate text-left text-[1.1rem] text-fg'}>
                                     {
                                         // Just "AI": the spinner says it is working, and the
@@ -230,7 +224,14 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
                                             t('SUBTITLES_AI')
                                     }
                                 </div>
-                                {selectedSubtitlesLanguage === GENERATED_LANGUAGE_ID ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
+                                {
+                                    // Working: a spinner where the selected dot sits, so
+                                    // "AI" lines up with the other languages either way.
+                                    ['downloading', 'loading', 'running'].includes(props.subtitlesGenerate.state) ?
+                                        <Loader2 className={'ml-4 size-4 flex-none animate-spin text-fg'} />
+                                        :
+                                        selectedSubtitlesLanguage === GENERATED_LANGUAGE_ID ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null
+                                }
                             </Button>
                             :
                             entry.kind === 'off' ?
