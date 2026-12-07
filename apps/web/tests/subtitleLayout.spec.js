@@ -484,6 +484,46 @@ describe('subtitle layout: the viewer\'s settings', () => {
     });
 });
 
+// A track grows a batch at a time and is laid out again after each: the
+// sentences already laid out are reused, not laid out again (review: 67 ms
+// for 1500 sentences on every batch).
+describe('subtitle layout: the cache', () => {
+    const { createLayoutCache } = require('../src/routes/Player/subtitleLayout');
+    const track = [
+        sentence(0, 4000, MICHAEL_ROW),
+        sentence(9000, 24000, MICHAEL_LONG),
+        sentence(30000, 32000, 'We should leave after lunch.'),
+    ];
+
+    it('lays a track out exactly as without it', () => {
+        const cache = createLayoutCache();
+        expect(lay(track, {}, { cache })).toEqual(lay(track));
+        expect(lay(track, {}, { cache })).toEqual(lay(track));
+    });
+
+    it('reuses the sentences already laid out when one more arrives', () => {
+        const cache = createLayoutCache();
+        lay(track.slice(0, 2), {}, { cache });
+        const first = new Map(cache.parts);
+        expect(first.size).toBe(2);
+        lay(track, {}, { cache });
+        expect(cache.parts.size).toBe(3);
+        // The first sentence ends before the second starts either way: its
+        // parts are the very same; the second's span is clipped differently
+        // only if the new one starts inside it, and here it does not.
+        for (const [key, parts] of first) expect(cache.parts.get(key)).toBe(parts);
+    });
+
+    it('starts over when a setting, the language or the box changes', () => {
+        const cache = createLayoutCache();
+        lay(track, {}, { cache });
+        const fit = { room: 300, measure: (text) => [...text].length * 10 };
+        for (const [settings, options] of [[{ lineLength: 32 }, {}], [{ lineLength: 32 }, { language: null }], [{ lineLength: 32 }, { language: null, fit }]]) {
+            expect(lay(track, settings, { ...options, cache })).toEqual(lay(track, settings, options));
+        }
+    });
+});
+
 // The box on screen (packages/video/src/withHTMLSubtitles/subtitleBox.js):
 // a line of two or more words is never wider than the box in the font shown,
 // so the browser never wraps a cue into more lines than the setting. Review

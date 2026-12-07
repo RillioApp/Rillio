@@ -536,11 +536,12 @@ const mergeParts = (a, b) => {
  * @param {Iterable<{ startMs: number, endMs: number, text: string, onsets: number[] }>} sentences
  *   what the shell recognized (transcribe.rs `Sentence`), in any order
  * @param {{ readingSpeed: 'slow' | 'standard' | 'fast', lineLength: number, lines: number }} settings
- * @param {{ language?: string | null, frameRate?: number | null, fit?: { room: number, measure: (text: string) => number } | null }} [options]
+ * @param {{ language?: string | null, frameRate?: number | null, fit?: { room: number, measure: (text: string) => number } | null, cache?: object | null }} [options]
  *   the language shown (its break rules), the video's frame rate (the gap),
  *   the box on screen: the width a line may take and a text's width in the
  *   cue's font, px (a line of two or more words is never wider; null: the
- *   viewer's line length alone)
+ *   viewer's line length alone); `cache`: a createLayoutCache() kept
+ *   between layouts of a growing track
  * @returns {{ startMs: number, endMs: number, text: string }[]} in order, never overlapping
  */
 const layoutTrack = (sentences, settings, options = {}) => {
@@ -560,7 +561,18 @@ const layoutTrack = (sentences, settings, options = {}) => {
         const endMs = Math.max(sentence.endMs, sentence.startMs);
         return { ...sentence, endMs: next ? Math.min(endMs, next.startMs) : endMs };
     });
-    const parts = spans.flatMap((sentence) => layoutSentence(sentence, settings, language, fit));
+    const cache = options.cache === undefined || options.cache === null ? null : forContext(options.cache, { settings, language, fit });
+    const used = new Map();
+    const parts = spans.flatMap((sentence) => {
+        if (cache === null) return layoutSentence(sentence, settings, language, fit);
+        const key = `${sentence.startMs}:${sentence.endMs}:${sentence.onsets.join(',')}:${sentence.text}`;
+        const laid = cache.parts.get(key) || layoutSentence(sentence, settings, language, fit);
+        used.set(key, laid);
+        return laid;
+    });
+    // Only this track's sentences are kept (a sentence whose span changed
+    // is a new key; its old one goes).
+    if (cache !== null) cache.parts = used;
     // Strictly in order across sentences too: two sentences heard from the
     // same moment, or a sentence heard in no time, follow one another.
     for (let k = 1; k < parts.length; k += 1) {
@@ -595,6 +607,28 @@ const layoutTrack = (sentences, settings, options = {}) => {
     return timeParts(parts, gapMs);
 };
 
+/**
+ * A cache for layoutTrack (`options.cache`): the AI track grows a batch at a
+ * time and is laid out again after each, and a sentence laid out before
+ * (same text, span and onsets) is reused. A sentence's parts depend only on
+ * it, the settings, the language and the box, so the cache holds for one of
+ * each and starts over when any changes.
+ */
+const createLayoutCache = () => ({ context: null, parts: new Map() });
+
+const forContext = (cache, context) => {
+    const known = cache.context;
+    const same = known !== null && known.language === context.language && known.fit === context.fit &&
+        known.settings.readingSpeed === context.settings.readingSpeed &&
+        known.settings.lineLength === context.settings.lineLength &&
+        known.settings.lines === context.settings.lines;
+    if (!same) {
+        cache.context = { ...context, settings: { ...context.settings } };
+        cache.parts = new Map();
+    }
+    return cache;
+};
+
 /** The parts' cues in video time (the out-time rule in the header). */
 const timeParts = (parts, gapMs) => {
     return parts.map((part, k) => {
@@ -620,6 +654,7 @@ const timeParts = (parts, gapMs) => {
 
 module.exports = {
     layoutTrack,
+    createLayoutCache,
     widthOf,
     tokenize,
     READING_SPEEDS,

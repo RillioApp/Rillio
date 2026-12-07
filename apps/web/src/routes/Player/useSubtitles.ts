@@ -57,7 +57,7 @@ const { appliedSubtitlesOffset } = require('./subtitleOffset');
 const { toVtt } = require('./generatedVtt');
 // The one layout of AI subtitles: sentences to cues (jest-covered in
 // tests/subtitleLayout.spec.js), under the viewer's settings.
-const { layoutTrack } = require('./subtitleLayout');
+const { layoutTrack, createLayoutCache } = require('./subtitleLayout');
 // The AI track's lines are measured in the font they are drawn in.
 const { measureIn, forget: forgetMeasures } = require('./textMeasure');
 
@@ -158,6 +158,8 @@ const useSubtitles = ({
     const subtitleLayoutRef = useRef<SubtitleLayout>(getSubtitleLayout());
     // The box on screen the AI track is laid out to (see its effect below).
     const fitRef = useRef<BoxFit | null>(null);
+    // Each variant's laid-out sentences, reused by the next layout.
+    const layoutCaches = useRef<Map<number, object>>(new Map());
     const updateVariants = useCallback((action: object): AiVariants => {
         const next: AiVariants = reduceVariants(aiVariantsRef.current, action);
         if (next !== aiVariantsRef.current) {
@@ -420,7 +422,13 @@ const useSubtitles = ({
         const aid = aiVariantsRef.current.selected;
         const segments = aid === null ? undefined : variantSegments.current.get(aid);
         const language = aid === null ? null : variantLang.current.get(aid) ?? null;
-        const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit: fitRef.current });
+        // One cache per variant: each batch lays out only its new sentences.
+        let cache = null;
+        if (aid !== null) {
+            cache = layoutCaches.current.get(aid) ?? createLayoutCache();
+            layoutCaches.current.set(aid, cache);
+        }
+        const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit: fitRef.current, cache });
         videoRef.current.setGeneratedSubtitles(toVtt(cues), language, t('SUBTITLES_GENERATED_LABEL'));
     }, [t]);
 
@@ -774,6 +782,7 @@ const useSubtitles = ({
     useEffect(() => {
         variantSegments.current = new Map();
         variantLang.current = new Map();
+        layoutCaches.current = new Map();
         updateVariants({ type: 'reset' });
         selectGeneratedWhenReady.current = false;
         // The dialog belongs to the stream it was opened on: the stop below
