@@ -34,5 +34,6 @@ renameSync(join(outDir, 'rillio_core_web_bg.wasm'), join(pkgRoot, 'rillio_core_w
 babel('wasm_build/rillio_core_web.js', 'rillio_core_web.js');
 babel('src/bridge.js', 'bridge.js');
 babel('src/worker.js', 'worker.js');
+babel('src/serverOrigin.js', 'serverOrigin.js');
 
 console.log('[build] ok');

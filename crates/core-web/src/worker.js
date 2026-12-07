@@ -13,13 +13,21 @@ const bridge = new Bridge(self, self);
 //
 // Both live at module scope rather than inside init(): the push must not have
 // to wait for, or race with, core startup.
-let streamingServerUrl = null;
-self.rillio_streaming_server_url = () => streamingServerUrl;
+//
+// In the shell a symbolic request WAITS for that push (src/serverOrigin.js):
+// until then 127.0.0.1:11470 may be another process's port.
+const { createServerOrigin } = require('./serverOrigin');
+const serverOrigin = createServerOrigin();
+self.rillio_streaming_server_origin = () => serverOrigin.resolve();
 self.setStreamingServerUrl = async (url) => {
-    streamingServerUrl = typeof url === 'string' && url.length > 0 ? url : null;
+    serverOrigin.set(url);
 };
 
-self.init = async () => {
+// `awaitStreamingServerUrl`: true in the desktop shell, false in a browser
+// (apps/web core/createTransport); missing keeps the gate closed. Set before
+// the runtime exists, so before any fetch.
+self.init = async ({ awaitStreamingServerUrl } = {}) => {
+    serverOrigin.setAwaitShell(awaitStreamingServerUrl);
     // TODO remove the document shim when this PR is merged
     // https://github.com/cfware/babel-plugin-bundled-import-meta/pull/26
     self.document = {

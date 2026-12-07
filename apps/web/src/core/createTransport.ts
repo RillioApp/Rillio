@@ -1,6 +1,7 @@
 import Bridge from '@rillio/core-web/bridge';
 import { getItem, setItem, removeItem } from 'rillio/common/profileStorage';
 import { DEFAULT_SERVER_ORIGIN, getServerUrl, isServerUrlReady, subscribeServerUrl } from 'rillio/common/serverAddress';
+import { isShell } from 'rillio/common/Platform/shell/isShell';
 
 // The wasm core's storage RPC resolves ['rillioStorage', ...] on window (see
 // crates/core-web/src/worker.js): every core bucket read/write lands in the
@@ -17,12 +18,12 @@ const bridge = new Bridge(window, worker);
 let resolveCoreInitialized: () => void;
 const coreInitialized = new Promise<void>((resolve) => { resolveCoreInitialized = resolve; });
 
-// On a fallback-port boot the core can probe /settings on the symbolic port
-// BEFORE the address handshake resolves and the worker's fetch rewrite exists:
-// connection refused, streamingServer.baseUrl stays null, and nothing ever
-// re-probes - every playback then dies as UNSUPPORTED_STREAM. Once the real
-// address has reached the worker, re-load the model exactly once so the probe
-// runs again through the rewrite.
+// In the shell the worker never sends a symbolic request before the real
+// address arrives (crates/core-web/src/serverOrigin.js): it waits, and a wait
+// past its bound fails loudly. A probe that failed that way leaves
+// streamingServer.baseUrl null and nothing ever re-probes - every playback
+// would then die as UNSUPPORTED_STREAM. So once the real address has reached
+// the worker, re-load the model exactly once so the probe runs again.
 let streamingServerReloaded = false;
 const reloadStreamingServerOnce = (): void => {
     if (streamingServerReloaded) return;
@@ -53,7 +54,11 @@ subscribeServerUrl(pushServerUrl);
 
 const createTransport = (): CoreTransport => {
     const init = (args: object): Promise<void> => {
-        return bridge.call(['init'], [args]).then(() => {
+        // In the shell the symbolic port may be another process's: the worker
+        // holds every server request until the shell reports the real one.
+        // isShell() keys on __TAURI_INTERNALS__, which Tauri injects before any
+        // page script, so it is settled here.
+        return bridge.call(['init'], [{ ...args, awaitStreamingServerUrl: isShell() }]).then(() => {
             resolveCoreInitialized();
         });
     };
