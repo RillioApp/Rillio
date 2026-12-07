@@ -27,16 +27,23 @@ describe('appliedSubtitlesOffset', () => {
     });
 
     it('moves the line with every step of the Position control while the menu is open', () => {
-        // Measured from the top of the controls: below the lift, max() would
-        // swallow the steps and the control would seem dead.
-        const at = (base) => appliedSubtitlesOffset(base, LIFT, 'editing');
-        expect(at(1) - at(0)).toBe(1);
-        expect(at(6) - at(5)).toBe(1);
-        expect(at(5)).toBe(5 + LIFT);
+        // The range above the controls: below the lift, max() would swallow
+        // the steps; capping base + lift at 100 left the top steps dead
+        // (review 0.1.55 round 2 P3-6). Every lift chromeLiftPercent gives.
+        for (const lift of [0, 5, LIFT, 30]) {
+            const at = (base) => appliedSubtitlesOffset(base, lift, 'editing');
+            expect(at(0)).toBe(lift);
+            expect(at(100)).toBe(100);
+            for (let base = 0; base < 100; base += 1) {
+                expect(at(base + 1)).toBeGreaterThan(at(base));
+            }
+        }
+        expect(appliedSubtitlesOffset(50, 20, 'editing')).toBe(60);
     });
 
     it('never goes past the top of the picture', () => {
-        expect(appliedSubtitlesOffset(95, LIFT, 'editing')).toBe(100);
+        expect(appliedSubtitlesOffset(95, LIFT, 'editing')).toBeLessThanOrEqual(100);
+        expect(appliedSubtitlesOffset(100, LIFT, 'editing')).toBe(100);
         expect(appliedSubtitlesOffset(100, LIFT, 'shown')).toBe(100);
     });
 });
