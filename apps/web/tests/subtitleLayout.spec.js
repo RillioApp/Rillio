@@ -356,6 +356,28 @@ describe('subtitle layout: durations', () => {
         expect(same[0].endMs - same[0].startMs).toBeGreaterThanOrEqual(SHORTEST_PART_MS);
     });
 
+    it('never shows a short line early with the one before it: only a cue it follows closely takes it', () => {
+        // Review round 2: "え？" said at 6 s, 3 s after the sentence before
+        // ends, was merged into it and shown from 0 s. The next sentence
+        // fills its two lines, so neither neighbour may take it: it stays a
+        // brief cue of its own, at its own time.
+        const cues = lay([
+            sentence(0, 3000, 'あの時はどうしても言えなかった。'),
+            sentence(6000, 6200, 'え？'),
+            sentence(6250, 12000, '本当はずっと君のことを待っていたんだよ、それだけは忘れないで。'),
+        ], {}, { language: 'ja' });
+        const shown = cues.find((cue) => cue.text.includes('え？'));
+        expect(shown.startMs).toBe(6000);
+        expect(cues[0].text).not.toContain('え？');
+        // Said right after the one before (under 500 ms), it still joins it.
+        const close = lay([
+            sentence(0, 3000, 'あの時はどうしても言えなかった。'),
+            sentence(3200, 3400, 'え？'),
+            sentence(3450, 9000, '本当はずっと君のことを待っていたんだよ、それだけは忘れないで。'),
+        ], {}, { language: 'ja' });
+        expect(close[0].text).toContain('え？');
+    });
+
     it('keeps a short cue when no neighbour can take its words within the limits: the words win', () => {
         const first = 'We crossed the river before the sun came up, and nobody saw us.'; // 64
         const second = 'They left the village behind them and never once looked back at it.'; // 69

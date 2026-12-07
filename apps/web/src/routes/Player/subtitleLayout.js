@@ -585,8 +585,9 @@ const layoutTrack = (sentences, settings, options = {}) => {
         parts[k] = { ...parts[k], startMs, speechEndMs: Math.max(parts[k].speechEndMs, startMs) };
     }
     // A cue that could be up less than the 833 ms floor (the next one comes
-    // too soon) shares a cue with the next, or else the one before, when the
-    // merged cue still fits the lines and 7 s of speech (standards-research
+    // too soon) shares a cue with the next, or else with the one before when
+    // it follows that one's speech closely, when the merged cue still fits
+    // the lines and 7 s of speech (standards-research
     // 5.2 Step 4.5; BBC 3.8: two short sentences in one cue). When neither
     // fits, the short cue stays: the recognized words win over the floor,
     // since dropping or cutting text is worse than a brief cue.
@@ -598,7 +599,12 @@ const layoutTrack = (sentences, settings, options = {}) => {
             continue;
         }
         const withNext = k + 1 < parts.length ? mergeParts(parts[k], parts[k + 1]) : null;
-        const withPrevious = withNext === null && k > 0 ? mergeParts(parts[k - 1], parts[k]) : null;
+        // The cue before takes it only when it was said right after that
+        // one's speech (a gap the timing would close anyway): a merged cue
+        // starts with the earlier part, so a line said seconds later would
+        // be shown seconds before it is said (review round 2).
+        const follows = k > 0 && parts[k].startMs - parts[k - 1].speechEndMs < CHAIN_UNDER_MS;
+        const withPrevious = withNext === null && follows ? mergeParts(parts[k - 1], parts[k]) : null;
         if (withNext !== null) {
             // Looked at again: the merged cue may still be short.
             parts.splice(k, 2, withNext);
