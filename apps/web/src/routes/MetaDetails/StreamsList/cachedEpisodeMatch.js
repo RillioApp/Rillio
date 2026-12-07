@@ -152,6 +152,7 @@ const movieOffer = (entry, files, view) => {
         total: file ? file.length : entry.total,
         // Without a file listing, the torrent's selection is the movie.
         selected: file ? file.selected === true : true,
+        pinned: entry.pinned === true,
         state: entry.state,
         meta: ownMeta ?? pageMeta(view, streams, fileIdx),
         playHref: fileIdx === undefined ? null : hrefFor(streams, fileIdx),
@@ -186,6 +187,7 @@ const episodeOffer = (entry, files, view) => {
         downloaded: file.downloaded,
         total: file.length,
         selected: file.selected === true,
+        pinned: entry.pinned === true,
         state: entry.state,
         // Re-aimed at the viewed episode, so the player deep link opens this
         // episode (and its library progress), not the one first recorded.
@@ -213,10 +215,11 @@ const episodeOffer = (entry, files, view) => {
  * metaTransportUrl } of the title on screen, for torrents with no sidecar of
  * this title.
  *
- * Returns { infoHash, name, fileIdx, downloaded, total, selected, state, meta,
- * playHref } per offer: fileIdx is the file to play, downloaded/total are that
- * file's (the torrent's selection for a movie), selected whether the engine is
- * fetching it, meta builds the player deep link,
+ * Returns { infoHash, name, fileIdx, downloaded, total, selected, pinned,
+ * state, meta, playHref } per offer: fileIdx is the file to play,
+ * downloaded/total are that file's (the torrent's selection for a movie),
+ * selected whether the engine is fetching it, pinned whether the torrent is
+ * kept (a Preload, Keep on the Cached page), meta builds the player deep link,
  * and playHref, when set, is an addon's own deep link for exactly that file.
  */
 const matchCachedEpisode = ({ entries, filesByHash, metaId, videoId, season, episode, addonStreams, page }) => {

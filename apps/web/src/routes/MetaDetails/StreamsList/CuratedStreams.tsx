@@ -28,7 +28,7 @@ import { ModalRoute } from 'rillio/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from 'rillio/components/ui/popover';
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from 'rillio/components/ui/command';
 import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
-import { curateStreams, recommendStream, autoPickStream, rankingComparator, onDeviceShare, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
+import { curateStreams, recommendStream, autoPickStream, rankingComparator, onDeviceShare, keptOnDevice, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
 import type { CachedStream } from './useCachedStreams';
 import { StreamInfoButton } from './StreamInfo';
 import { useRememberedColours, useProbingEnabled, useColourProbes, type Colours, type ColourRecord } from './useStreamColours';
@@ -431,10 +431,12 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
     const cachedRef = React.useRef(cached);
     cachedRef.current = cached;
     const cachedKey = React.useMemo(() => cached
-        .map((file) => `${file.infoHash}:${String(file.fileIdx)}:${file.downloaded}:${file.total}`)
+        .map((file) => `${file.infoHash}:${String(file.fileIdx)}:${file.downloaded}:${file.total}:${String(file.pinned)}`)
         .join('|'), [cached]);
     // cachedKey stands in for cached (read through the ref).
     const onDevice = React.useMemo(() => onDeviceShare(cachedRef.current), [cachedKey]);
+    // A copy kept here (complete, pinned: a Preload) is what auto-pick plays.
+    const kept = React.useMemo(() => keptOnDevice(cachedRef.current), [cachedKey]);
     const bySpeed = React.useMemo(() => rankingComparator('speed', { screen, picks: [], onDevice }), [screen, onDevice]);
     const [allOpen, setAllOpen] = React.useState(false);
 
@@ -524,10 +526,11 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
     // Auto-pick plays only what Rillio's own player plays (streamQuality
     // autoPickStream); with nothing like that it opens the list.
     // It ranks with the PREFERENCE's preset (not the page toggle, which the
-    // viewer may have moved), so what plays is what Settings says.
+    // viewer may have moved), so what plays is what Settings says; a copy
+    // kept on this device comes before any ranking.
     const autoRec = React.useMemo(
-        () => autoPickStream({ streams, lang, colourOf, watching, preset: autoPickPreset, screen, onDevice }),
-        [streams, lang, colourOf, watching, autoPickPreset, screen, onDevice],
+        () => autoPickStream({ streams, lang, colourOf, watching, preset: autoPickPreset, screen, onDevice, kept }),
+        [streams, lang, colourOf, watching, autoPickPreset, screen, onDevice, kept],
     );
     useAutoPick(autoPick, autoRec !== null && playHref(autoRec.entry.stream) !== null ? autoRec.entry.stream : null);
 

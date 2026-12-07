@@ -392,15 +392,39 @@ const playsInApp = (stream) => typeof stream.infoHash === 'string' || isDirectLi
 // the streams but only out of the app, nothing is auto-played (the list
 // opens and the viewer chooses), rather than the in-app pool's
 // language-not-available fallback playing another language.
+// A copy the viewer KEPT comes before any ranking: a stream whose file is
+// complete on this device in a pinned torrent (a Preload, Keep on the Cached
+// page) is what plays, so Watch from anywhere plays what was preloaded, never
+// a second download of another release (`kept(stream)`, see keptOnDevice).
+// Among several kept copies the ranking decides.
 // Same arguments as curateStreams + recommendStream. null when nothing
 // qualifies: the caller opens the list.
-const autoPickStream = ({ streams, lang, colourOf, watching, preset, screen, onDevice }) => {
+const autoPickStream = ({ streams, lang, colourOf, watching, preset, screen, onDevice, kept }) => {
     const inApp = streams.filter(playsInApp);
+    const keptInApp = typeof kept === 'function' ? inApp.filter(kept) : [];
+    if (keptInApp.length > 0) {
+        return recommendStream(curateStreams(keptInApp, lang, colourOf, watching), preset, screen, lang, onDevice);
+    }
     if (lang) {
         const wanted = (stream) => langScore(parseLanguages(`${stream.name || ''} ${stream.description || ''}`), lang) === 2;
         if (streams.some(wanted) && !inApp.some(wanted)) return null;
     }
     return recommendStream(curateStreams(inApp, lang, colourOf, watching), preset, screen, lang, onDevice);
+};
+
+// Which streams play a copy kept on this device, as autoPickStream's `kept`
+// input: `cached` is useCachedStreams' list (each offer's file bytes and its
+// torrent's `pinned`). Complete and pinned only: a partial file still needs
+// its swarm, and one nobody kept is just left over. A stream matches on its
+// torrent AND its file, as in onDeviceShare.
+const keptOnDevice = (cached) => {
+    const kept = new Set();
+    for (const file of Array.isArray(cached) ? cached : []) {
+        if (typeof file.infoHash !== 'string' || typeof file.fileIdx !== 'number') continue;
+        if (file.pinned === true && file.total > 0 && file.downloaded >= file.total) kept.add(`${file.infoHash.toLowerCase()}:${file.fileIdx}`);
+    }
+    return (stream) => typeof stream.infoHash === 'string' && typeof stream.fileIdx === 'number' &&
+        kept.has(`${stream.infoHash.toLowerCase()}:${stream.fileIdx}`);
 };
 
 // How much of each cached FILE is on this device, as the ranking's onDevice
@@ -530,6 +554,7 @@ module.exports = {
     rankingComparator,
     playsInApp,
     onDeviceShare,
+    keptOnDevice,
     PRESET_RANKING,
     probeCandidates,
     PROBES_PER_TITLE,

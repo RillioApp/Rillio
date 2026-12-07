@@ -39,7 +39,7 @@
 
 const autoPickRules = require('../StreamsList/autoPick');
 const { matchCachedEpisode, tiedEntries } = require('../StreamsList/cachedEpisodeMatch');
-const { autoPickStream, onDeviceShare } = require('../StreamsList/streamQuality');
+const { autoPickStream, onDeviceShare, keptOnDevice } = require('../StreamsList/streamQuality');
 const { describePreload } = require('../../Player/preloadStatus');
 const { colourKey } = require('../../../common/colourKind');
 const { onDisk } = require('../../../common/cachedFileBytes');
@@ -284,15 +284,19 @@ const entriesToList = (entries, metaId, streams, filesByHash) =>
  * preset, the screen, and what is on this device for these streams
  * (onDeviceOf(streams): episodeOnDevice).
  */
-const watchRanker = ({ lang, colourOf, watching, preset, screen, onDeviceOf }) => (streams) => autoPickStream({
-    streams,
-    lang,
-    colourOf,
-    watching,
-    preset,
-    screen,
-    onDevice: onDeviceShare(onDeviceOf(streams)),
-});
+const watchRanker = ({ lang, colourOf, watching, preset, screen, onDeviceOf }) => (streams) => {
+    const cached = onDeviceOf(streams);
+    return autoPickStream({
+        streams,
+        lang,
+        colourOf,
+        watching,
+        preset,
+        screen,
+        onDevice: onDeviceShare(cached),
+        kept: keptOnDevice(cached),
+    });
+};
 
 // A complete copy first, then one being kept (pinned), then the larger share.
 const share = (offer) => (offer.total > 0 ? offer.downloaded / offer.total : 0);

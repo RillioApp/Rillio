@@ -467,6 +467,72 @@ describe('Preload ranks with Watch\'s own inputs', () => {
     });
 });
 
+// Review round 2 P1: Preload took the binge match, Watch (the streams page's
+// auto-pick) ranked another stream and played it, so the preload was wasted.
+// One rule at the owner: a complete copy of the episode kept on this device
+// (pinned: preloaded, or kept on the Cached page) is what Watch plays.
+describe('Watch plays the copy Preload kept', () => {
+    const { matchCachedEpisode } = require('../src/routes/MetaDetails/StreamsList/cachedEpisodeMatch');
+    const { onDeviceShare, keptOnDevice } = require('../src/routes/MetaDetails/StreamsList/streamQuality');
+    const WEB = 'torrentio|1080p|WEB';
+    const E6 = `${SHOW}:1:6`;
+    const web6 = { infoHash: '5'.repeat(40), fileIdx: 0, name: 'T\n1080p', description: 'Show.S01E06.1080p.WEB 💾 1.5 GB 👤 200', behaviorHints: { bingeGroup: WEB } };
+    const bluray6 = { infoHash: '6'.repeat(40), fileIdx: 0, name: 'T\n1080p', description: 'Show.S01E06.1080p.BluRay 💾 6 GB 👤 500', behaviorHints: { bingeGroup: 'torrentio|1080p|BluRay' } };
+    const uhd6 = { infoHash: '4'.repeat(40), fileIdx: 0, name: 'T\n4K', description: 'Show.S01E06.2160p.HDR.WEB 💾 9 GB 👤 300', behaviorHints: { bingeGroup: 'torrentio|4k|HDR' } };
+    const listed = [uhd6, bluray6, web6].map((s) => listedStream(s, torrentio.transportUrl));
+    const video = { id: E6, season: 1, episode: 6, streams: [], lastStreamInfoHash: null };
+    const anchor = { videoId: E5, streamTransportUrl: torrentio.transportUrl, stream: { infoHash: '7'.repeat(40), fileIdx: 0, name: 'T\n1080p', description: 'Show.S01E05.1080p.WEB', behaviorHints: { bingeGroup: WEB } } };
+    const metaVideos = [4, 5, 6, 7].map((n) => ({ id: `${SHOW}:1:${n}`, season: 1, episode: n }));
+    const showPage = { type: 'series', name: 'Show', metaTransportUrl: null };
+    const screen = { hdr: false, resolutionHeight: 1080 };
+    const onDeviceWith = (pinned) => matchCachedEpisode({
+        entries: [{ infoHash: web6.infoHash, pinned, state: 'live' }],
+        filesByHash: { [web6.infoHash]: [{ index: 0, path: 'Show.S01E06.1080p.WEB.mkv', length: GB, downloaded: GB, selected: true, video: true }] },
+        metaId: SHOW, videoId: E6, season: 1, episode: 6, addonStreams: listed, page: showPage,
+    });
+    // CuratedStreams' autoPickStream call, with useCachedStreams' list.
+    const watch = (cached) => autoPickStream({
+        streams: listed, lang: 'eng', colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
+        onDevice: onDeviceShare(cached), kept: keptOnDevice(cached),
+    });
+
+    it('Preload and the ranking disagree; once the preloaded copy is complete and kept, Watch plays it', async () => {
+        jest.useFakeTimers();
+        const pending = resolvePreloadSource({
+            video, type: 'series', addons: [torrentio], fetchStreams: () => Promise.resolve(listed), rank: ranker(video),
+            anchor, bingeMatch: coreBingeMatch, metaVideos,
+        });
+        await jest.runAllTimersAsync();
+        const preload = await pending;
+        jest.useRealTimers();
+        expect(preload).toMatchObject({ via: 'binge', stream: { infoHash: web6.infoHash } });
+        // Nothing on the device: Watch ranks, and ranks another stream.
+        expect(watch([]).entry.stream.infoHash).not.toBe(web6.infoHash);
+        // The preload done and kept: Watch plays it.
+        expect(watch(onDeviceWith(true)).entry.stream.infoHash).toBe(web6.infoHash);
+    });
+
+    it('only a kept, complete copy: one nobody kept, or still downloading, leaves Watch to its ranking', () => {
+        const ranked = watch([]).entry.stream.infoHash;
+        expect(watch(onDeviceWith(false)).entry.stream.infoHash).toBe(ranked);
+        const partial = onDeviceWith(true).map((offer) => ({ ...offer, downloaded: offer.total / 2 }));
+        expect(watch(partial).entry.stream.infoHash).toBe(ranked);
+    });
+
+    it('the cached offers say whether their torrent is kept', () => {
+        expect(onDeviceWith(true)[0].pinned).toBe(true);
+        expect(onDeviceWith(false)[0].pinned).toBe(false);
+    });
+
+    it('Preload\'s own ranking follows the same rule (watchRanker)', () => {
+        const rank = watchRanker({
+            lang: 'eng', colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
+            onDeviceOf: () => onDeviceWith(true),
+        });
+        expect(rank(listed).entry.stream.infoHash).toBe(web6.infoHash);
+    });
+});
+
 // The pack as the Cache page lists it: E04 complete, E05 being preloaded.
 const DIR = 'Show.S01.1080p.BluRay';
 const packFiles = () => [
