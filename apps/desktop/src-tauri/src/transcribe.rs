@@ -16,9 +16,16 @@
 //!      WebRTC voice detector's runs, joined across short pauses) and
 //!      recognize each region; hand the lines to the web layer as they land.
 //!
-//! Qwen3-ASR gives no timestamps, so a line's timing is its region's: a region
-//! is sent whole (its start is where the speech starts) and its text is split
-//! at sentence ends, each line timed by its share of the characters. Chunks
+//! Qwen3-ASR gives no timestamps, so a sentence's timing is its region's: a
+//! region is sent whole (its start is where the speech starts) and its text
+//! is split at sentence ends, each sentence timed by its share of the
+//! characters. What leaves here is SENTENCES with that timing evidence (their
+//! speech span and where speech resumes inside it), never cues: how a
+//! sentence is cut into cues, broken into lines and held on screen is the
+//! web's one layout module (apps/web/src/routes/Player/subtitleLayout.js),
+//! applied where the language shown and the viewer's settings are known, so
+//! the transcript is stored raw and a settings change needs no recognition.
+//! Chunks
 //! are about 10 s, their edges snapped to the quietest moment near each 10 s
 //! mark, computed the same way from either side, so no region is cut mid-word
 //! by a chunk edge and each chunk can still be worked, cached and retried on
@@ -68,7 +75,7 @@ const VAD_LEAD_MS: i64 = 1_000;
 const REGION_GAP_MS: i64 = 300;
 const MIN_REGION_MS: i64 = 250;
 const PAD_MS: i64 = 200;
-/// Where a region's text breaks into lines: after these, or a full stop
+/// Where a region's text breaks into sentences: after these, or a full stop
 /// followed by a space. A piece shorter than `MIN_LINE_CHARS` stays with its
 /// neighbour.
 const SENTENCE_ENDS: &[char] = &['。', '！', '？', '!', '?', '♪'];
@@ -82,37 +89,35 @@ const DETECT_REGIONS: usize = 5;
 /// 3: a line keeps only its own onset and cues never overlap, and a tag is
 /// overruled only by regions against it over `TAG_OVERRULE_SPAN_MS` (a
 /// build of 0.1.55 before these could save overlapping cues, or a whole
-/// track in an opening song's language).
-const SEGMENTATION: u32 = 3;
+/// track in an opening song's language). 4: sentences with their speech span
+/// and onsets, laid out by the web (3 saved cues already held for reading
+/// time, without onsets).
+const SEGMENTATION: u32 = 4;
 /// A chunk whose decode failed (torrent region not downloaded yet) is retried
 /// after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// The Tauri event every status/segments update rides on.
 const EVENT: &str = "subtitles-generate";
-/// Readable timing (see [`readable`]): a region's lines are timed by their
-/// share of its characters, so a two-word line could flash. Every line stays
-/// up at least `MIN_CUE_MS` or `MS_PER_CHAR` per character (~18 chars/s, a
-/// comfortable reading speed), and no line ever overlaps the next
-/// (`CUE_GAP_MS` between them).
-const MIN_CUE_MS: i64 = 1_200;
-const MS_PER_CHAR: i64 = 55;
-const CUE_GAP_MS: i64 = 80;
-/// The least a line is shown, when the next one starts right after it. The
-/// web applies the same rule over the whole track (generatedVtt.js, same
-/// names).
-const SHORTEST_CUE_MS: i64 = 300;
 
 /// How often the transcript is written to disk while a run is in flight (it
 /// is also written when the file finishes).
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
-/// One line, in video time.
+/// One recognized sentence in video time, with the evidence its layout times
+/// it by: where its speech starts and ends (estimated inside its region, see
+/// [`sentences_of`]) and where speech resumes inside it after a pause
+/// (`onsets`, in order, strictly inside the span). Not a cue: it has no line
+/// breaks and no display duration (subtitleLayout.js makes those).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct Segment {
+pub struct Sentence {
     start_ms: i64,
     end_ms: i64,
     text: String,
+    /// Absent in a transcript saved before segmentation 4 (rejected by
+    /// [`Cache::mismatch`], which needs the file to parse to say why).
+    #[serde(default)]
+    onsets: Vec<i64>,
 }
 
 /// What the web layer receives on `subtitles-generate`. Every event names
@@ -126,7 +131,7 @@ enum Event {
     /// `language`: the ISO code of the language spoken, once known; null
     /// while it is not (before the vote locks, also after a tag was
     /// overruled), and the web then drops the label it held.
-    Segments { url: String, audio_track: AudioTrack, language: Option<String>, segments: Vec<Segment> },
+    Segments { url: String, audio_track: AudioTrack, language: Option<String>, segments: Vec<Sentence> },
 }
 
 /// What a transcript is OF: one audio track of one stream. Two tracks of the
@@ -155,8 +160,8 @@ struct Inner {
     /// Bumped by every start and stop: the worker whose generation this no
     /// longer is exits after its current region.
     generation: u64,
-    /// Recognized chunks (chunk index -> its lines), per url.
-    done: BTreeMap<u32, Vec<Segment>>,
+    /// Recognized chunks (chunk index -> its sentences), per url.
+    done: BTreeMap<u32, Vec<Sentence>>,
     /// Chunks whose decode failed, and when to try them again.
     retry_after: BTreeMap<u32, Instant>,
     /// The spoken language (the model's name for it): the track's tag when
@@ -422,7 +427,7 @@ pub async fn subtitles_generate_start(
                 inner.restore(cache);
             }
         }
-        let replay: Vec<Segment> = inner.done.values().flatten().cloned().collect();
+        let replay: Vec<Sentence> = inner.done.values().flatten().cloned().collect();
         (inner.begin(), replay, inner.language_code(), inner.complete())
     };
     if !replay.is_empty() {
@@ -986,14 +991,14 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         if job.with_current(|inner| inner.heard(&heard, at_ms))?.is_none() {
             return Ok(false);
         }
-        lines.extend(region_lines(&heard.text, region, start_ms));
+        lines.extend(region_sentences(&heard.text, region, start_ms));
     }
-    let segments = readable(lines);
+    let segments = lines;
     let took = t0.elapsed().as_secs_f64();
     stats.audio_s += voiced_s;
     stats.busy_s += took;
     tracing::info!(
-        "transcribe: chunk {chunk} ({:.1}s from {:.1}s, {} regions, {voiced_s:.1}s voiced) -> {} lines in {} ms; run RTF {:.3} over {:.0}s of speech",
+        "transcribe: chunk {chunk} ({:.1}s from {:.1}s, {} regions, {voiced_s:.1}s voiced) -> {} sentences in {} ms; run RTF {:.3} over {:.0}s of speech",
         (end_ms - start_ms) as f64 / 1000.0,
         start_ms as f64 / 1000.0,
         regions.len(),
@@ -1078,7 +1083,7 @@ struct Cache {
     #[serde(default)]
     overruled: Option<String>,
     end_chunk: Option<u32>,
-    chunks: BTreeMap<u32, Vec<Segment>>,
+    chunks: BTreeMap<u32, Vec<Sentence>>,
 }
 
 impl Cache {
@@ -1145,9 +1150,15 @@ fn save_cache(app: &AppHandle, arc: &Arc<Mutex<Inner>>, manifest: &Manifest) {
     write_cache(app, &key, &cache);
 }
 
-/// Write a transcript: a JSON sidecar (what a later run resumes from) and the
-/// VTT next to it (what a person can take elsewhere). Both atomic. Nothing
-/// is written for a transcript with no chunk yet.
+/// Write a transcript: a JSON sidecar of its sentences (what a later run
+/// resumes from), atomically. Nothing is written for a transcript with no
+/// chunk yet.
+///
+/// No VTT is written beside it any more: cues are the web's layout of the
+/// sentences under the viewer's settings, and a second layout here would be
+/// a twin of it (nothing read the file; it was for taking elsewhere). One
+/// left by an older release next to this transcript is removed, since it
+/// shows the cues of a segmentation the JSON no longer holds.
 fn write_cache(app: &AppHandle, key: &StreamKey, cache: &Cache) {
     if cache.chunks.is_empty() {
         return;
@@ -1155,6 +1166,11 @@ fn write_cache(app: &AppHandle, key: &StreamKey, cache: &Cache) {
     let (Some(json_path), Some(vtt_path)) = (cache_path(app, key, "json"), cache_path(app, key, "vtt")) else {
         return;
     };
+    match std::fs::remove_file(&vtt_path) {
+        Ok(()) => tracing::info!("transcribe: removed {} (an older release's cues)", vtt_path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("transcribe: removing {}: {e}", vtt_path.display()),
+    }
     if let Some(dir) = json_path.parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
             tracing::warn!("transcribe: creating {}: {e}", dir.display());
@@ -1174,33 +1190,6 @@ fn write_cache(app: &AppHandle, key: &StreamKey, cache: &Cache) {
         }
         Err(e) => tracing::warn!("transcribe: serializing the transcript: {e}"),
     }
-    let vtt = to_vtt(cache.chunks.values().flatten());
-    if let Err(e) = write(&vtt_path, vtt.as_bytes()) {
-        tracing::warn!("transcribe: writing {}: {e}", vtt_path.display());
-    }
-}
-
-/// The transcript as one WebVTT document (same shape the web layer builds
-/// from the live batches, so the saved file matches what was on screen).
-fn to_vtt<'a>(segments: impl Iterator<Item = &'a Segment>) -> String {
-    let stamp = |ms: i64| {
-        let ms = ms.max(0);
-        format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, (ms % 3_600_000) / 60_000, (ms % 60_000) / 1000, ms % 1000)
-    };
-    let mut sorted: Vec<&Segment> = segments.collect();
-    sorted.sort_by_key(|s| s.start_ms);
-    let mut out = String::from("WEBVTT\n\n");
-    for (i, segment) in sorted.iter().enumerate() {
-        // The rule of [`readable`] (and of the web's generatedVtt.js) over
-        // the whole track: across chunk edges a held line may reach into
-        // the next chunk's first line.
-        let mut end = segment.end_ms.max(segment.start_ms + SHORTEST_CUE_MS);
-        if let Some(next) = sorted.get(i + 1) {
-            end = end.min(next.start_ms - CUE_GAP_MS).max(segment.start_ms + SHORTEST_CUE_MS).min(next.start_ms);
-        }
-        out.push_str(&format!("{} --> {}\n{}\n\n", stamp(segment.start_ms), stamp(end), segment.text));
-    }
-    out
 }
 
 /// What a chunk decodes, in video ms: from the voice detector's lead-in
@@ -1356,25 +1345,28 @@ fn join_text(into: &mut String, next: &str) {
     into.push_str(next);
 }
 
-/// The lines of what one region was heard to say, in video time
+/// The sentences of what one region was heard to say, in video time
 /// (`span_ms`: where the region's bins count from).
-fn region_lines(text: &str, region: &Region, span_ms: i64) -> Vec<Segment> {
+fn region_sentences(text: &str, region: &Region, span_ms: i64) -> Vec<Sentence> {
     let onsets: Vec<i64> = region.onsets.iter().map(|&b| span_ms + bin_ms(b)).collect();
-    lines_of(text, span_ms + bin_ms(region.speech.0), span_ms + bin_ms(region.speech.1), &onsets)
+    sentences_of(text, span_ms + bin_ms(region.speech.0), span_ms + bin_ms(region.speech.1), &onsets)
 }
 
-/// A region's text as lines at sentence ends, timed across its speech
-/// (`start_ms`..`end_ms`) by their share of its characters, each line after
-/// the first moved to the nearest place speech resumes (`onsets_ms`, in
-/// order) within `ONSET_SNAP_MS`. An onset is a line's only when it lies
-/// after the line before's start and no nearer the NEXT line's share than
-/// its own: past that midpoint it is where the next line starts, and taking
-/// it put a short line ("Okay.") at the next line's onset, 1.5 s late, and
-/// left the next line none (review 0.1.55 P2-1). So each onset serves at
-/// most one line and lines keep their order. Pieces too short to stand
-/// alone stay with a neighbour; non-speech pieces are dropped.
-fn lines_of(text: &str, start_ms: i64, end_ms: i64, onsets_ms: &[i64]) -> Vec<Segment> {
-    let mut lines = lines_by_share(text, start_ms, end_ms);
+/// A region's text as sentences, timed across its speech
+/// (`start_ms`..`end_ms`) by their share of its characters, each sentence
+/// after the first moved to the nearest place speech resumes (`onsets_ms`,
+/// in order) within `ONSET_SNAP_MS`. An onset is a sentence's only when it
+/// lies after the sentence before's start and no nearer the NEXT sentence's
+/// share than its own: past that midpoint it is where the next one starts,
+/// and taking it put a short line ("Okay.") at the next line's onset, 1.5 s
+/// late, and left the next line none (review 0.1.55 P2-1). So each onset
+/// serves at most one sentence and sentences keep their order. A sentence's
+/// speech ends where the next one's starts (the last's where the region's
+/// does), and it carries the onsets strictly inside that span: the web's
+/// layout times the parts of a long sentence by them. Pieces too short to
+/// stand alone stay with a neighbour; non-speech pieces are dropped.
+fn sentences_of(text: &str, start_ms: i64, end_ms: i64, onsets_ms: &[i64]) -> Vec<Sentence> {
+    let mut lines = sentences_by_share(text, start_ms, end_ms);
     let shares: Vec<i64> = lines.iter().map(|l| l.start_ms).collect();
     for i in 1..lines.len() {
         let share = shares[i];
@@ -1395,18 +1387,21 @@ fn lines_of(text: &str, start_ms: i64, end_ms: i64, onsets_ms: &[i64]) -> Vec<Se
         lines[i - 1].end_ms = start;
         lines[i].end_ms = lines[i].end_ms.max(start);
     }
+    for line in &mut lines {
+        line.onsets = onsets_ms.iter().copied().filter(|&o| o > line.start_ms && o < line.end_ms).collect();
+    }
     lines
 }
 
-/// Whether a region's text gives any line at all ([`lines_by_share`]):
-/// "♪ ♪" or "[Music]" does not.
+/// Whether a region's text gives any sentence at all
+/// ([`sentences_by_share`]): "♪ ♪" or "[Music]" does not.
 fn gives_lines(text: &str) -> bool {
-    !lines_by_share(text, 0, 0).is_empty()
+    !sentences_by_share(text, 0, 0).is_empty()
 }
 
-/// [`lines_of`] before the onsets: lines at sentence ends, timed by their
-/// share of the characters.
-fn lines_by_share(text: &str, start_ms: i64, end_ms: i64) -> Vec<Segment> {
+/// [`sentences_of`] before the onsets: sentences at sentence ends, timed by
+/// their share of the characters.
+fn sentences_by_share(text: &str, start_ms: i64, end_ms: i64) -> Vec<Sentence> {
     let chars: Vec<char> = text.chars().collect();
     let mut pieces = Vec::new();
     let mut current = String::new();
@@ -1444,31 +1439,11 @@ fn lines_by_share(text: &str, start_ms: i64, end_ms: i64) -> Vec<Segment> {
         .map(|text| {
             chars_before += text.chars().count() as i64;
             let end = start_ms + (end_ms - start_ms) * chars_before / total;
-            let line = Segment { start_ms: at, end_ms: end, text };
+            let line = Sentence { start_ms: at, end_ms: end, text, onsets: Vec::new() };
             at = end;
             line
         })
         .collect()
-}
-
-/// Timing a person can read (constants above): hold each line for its
-/// reading time, never overlap the next. Lines are never merged: a merge
-/// shows the later line's words before they are said. A line right before
-/// the next is still shown `SHORTEST_CUE_MS` (over the gap), but never past
-/// the next line's start: two lines on screen at once read as one.
-fn readable(mut out: Vec<Segment>) -> Vec<Segment> {
-    for i in 0..out.len() {
-        let start = out[i].start_ms;
-        let chars = out[i].text.chars().count() as i64;
-        let held = start + MIN_CUE_MS.max(chars * MS_PER_CHAR);
-        let mut end = out[i].end_ms.max(held);
-        match out.get(i + 1).map(|n| n.start_ms) {
-            Some(next_start) => end = end.min(next_start - CUE_GAP_MS).max(start + SHORTEST_CUE_MS).min(next_start),
-            None => end = end.max(start + SHORTEST_CUE_MS),
-        }
-        out[i].end_ms = end;
-    }
-    out
 }
 
 /// Non-speech markers ("[Music]", "(applause)") and text without a letter or
@@ -1487,8 +1462,8 @@ fn clean_text(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn seg(start_ms: i64, end_ms: i64, text: &str) -> Segment {
-        Segment { start_ms, end_ms, text: text.into() }
+    fn seg(start_ms: i64, end_ms: i64, text: &str) -> Sentence {
+        Sentence { start_ms, end_ms, text: text.into(), onsets: Vec::new() }
     }
 
     /// Start spawns one worker; a second start while it lives spawns none;
@@ -1852,40 +1827,31 @@ mod tests {
         assert!(inner.complete());
     }
 
-    /// A 300 ms "Yes." does not flash and does not merge: every line keeps
-    /// its own start, a short line is held for the minimum, a long one for
-    /// its reading time, and nothing runs into the next line.
-    #[test]
-    fn timing_is_readable() {
-        let out = readable(vec![
-            seg(1000, 1300, "Yes."),
-            seg(1500, 2600, "We should leave after lunch."),
-            seg(9000, 9800, "The last train back leaves at a quarter past nine, so do not dawdle."),
-            seg(20000, 20400, "Fine."),
-        ]);
-        let reading = |s: &Segment| s.start_ms + MIN_CUE_MS.max(s.text.chars().count() as i64 * MS_PER_CHAR);
-        assert_eq!(out.iter().map(|s| s.start_ms).collect::<Vec<_>>(), vec![1000, 1500, 9000, 20000], "{out:?}");
-        assert_eq!(out[0].end_ms, 1500 - CUE_GAP_MS);
-        assert_eq!(out[1].end_ms, reading(&out[1]));
-        assert!(out[1].end_ms > 2600 && out[1].end_ms < out[2].start_ms);
-        assert_eq!(out[2].end_ms, reading(&out[2]));
-        assert_eq!(out[3].end_ms, 20000 + MIN_CUE_MS);
-        // A line right before the next is still shown 300 ms: the floor wins
-        // over the gap (never over the next start, see below).
-        let out = readable(vec![seg(0, 100, "One."), seg(330, 2000, "Two.")]);
-        assert_eq!(out[0].end_ms, 300);
-    }
-
     /// A region's text splits at sentence ends, timed by character share.
     #[test]
-    fn a_region_becomes_lines_timed_by_their_share() {
-        let lines = lines_of("Hello there. How are you today? Ok.", 1_000, 4_500, &[]);
+    fn a_region_becomes_sentences_timed_by_their_share() {
+        let lines = sentences_of("Hello there. How are you today? Ok.", 1_000, 4_500, &[]);
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["Hello there.", "How are you today? Ok."]);
         assert_eq!(lines[0].start_ms, 1_000);
         assert_eq!(lines[1].start_ms, lines[0].end_ms);
         assert_eq!(lines[1].end_ms, 4_500);
-        assert!(lines_of("[Music]", 0, 1000, &[]).is_empty());
+        assert!(sentences_of("[Music]", 0, 1000, &[]).is_empty());
+    }
+
+    /// Michael on 0.1.55: a 232-character sentence on one line ("Way too
+    /// much text"). The shell no longer lays anything out: the sentence
+    /// leaves whole, spanning its speech and no longer (no reading-time hold
+    /// here), with the onsets inside it; the web's layout cuts it into cues
+    /// (subtitleLayout.spec.js has the cues this sentence becomes).
+    #[test]
+    fn a_long_sentence_leaves_whole_with_its_evidence() {
+        let text = "I know I don't need to remind you, but once the magic knights decide to enter the fray, they will never stop fighting in order to protect the clover kingdom and its people, even if it means they must put their own lives on the line.";
+        let sentences = sentences_of(text, 20_000, 35_000, &[19_000, 24_100, 31_250, 35_000]);
+        assert_eq!(sentences, vec![Sentence { start_ms: 20_000, end_ms: 35_000, text: text.into(), onsets: vec![24_100, 31_250] }]);
+        // A five-character line in an 11 s region is that region's span:
+        // how long it shows is the layout's (one second there).
+        assert_eq!(sentences_of("Yeah.", 10_000, 21_400, &[]), vec![seg(10_000, 21_400, "Yeah.")]);
     }
 
     /// "Sometimes the subtitles are showing too soon, sooner than speech"
@@ -1905,13 +1871,17 @@ mod tests {
         let regions = regions(&speech);
         // Pauses: 250->255 (50 ms), 260->280 (200 ms, an onset), 285->295 (100 ms, an onset).
         assert_eq!(regions, vec![Region { audio: (80, 570), speech: (100, 550), onsets: vec![280, 295] }]);
-        let lines = region_lines("Short one. And then a much longer sentence follows it here.", &regions[0], 10_000);
+        let lines = region_sentences("Short one. And then a much longer sentence follows it here.", &regions[0], 10_000);
         assert_eq!(lines[0].start_ms, 11_000, "the speech's start, not the padding's");
         // By share the second line would start at 11000 + 4500 * 10/59, about
         // 11763; the nearest place speech resumes is 12800.
         assert_eq!(lines[1].start_ms, 12_800);
         assert_eq!(lines[0].end_ms, 12_800);
         assert_eq!(lines[1].end_ms, 15_500);
+        // Each carries the onsets strictly inside its own span: 12800 is
+        // where the second starts, 12950 is inside it.
+        assert_eq!(lines[0].onsets, Vec::<i64>::new());
+        assert_eq!(lines[1].onsets, vec![12_950]);
     }
 
     /// An onset is used once and lines stay in order; one too far from a
@@ -1920,10 +1890,10 @@ mod tests {
     fn line_onsets_keep_the_lines_in_order() {
         // Shares: 2800 and 5600. 2900 goes to the second line; 3000 is
         // 2600 from the third's share, past ONSET_SNAP_MS.
-        let lines = lines_of("One two three. Four five six. Seven eight nine.", 0, 9_000, &[2_900, 3_000]);
+        let lines = sentences_of("One two three. Four five six. Seven eight nine.", 0, 9_000, &[2_900, 3_000]);
         let starts: Vec<i64> = lines.iter().map(|l| l.start_ms).collect();
         assert_eq!(starts, [0, 2_900, 5_600]);
-        let far = lines_of("One two three. Four five six.", 0, 20_000, &[19_000]);
+        let far = sentences_of("One two three. Four five six.", 0, 20_000, &[19_000]);
         assert_eq!(far[1].start_ms, 10_000);
         assert!(lines.windows(2).all(|w| w[0].end_ms == w[1].start_ms));
     }
@@ -1932,26 +1902,15 @@ mod tests {
     /// Speech 0..10 s, one onset at 6 s where the third sentence starts.
     /// Shares: 0, 4166, 4761. The onset is 1834 ms from "Okay."'s share but
     /// 1239 ms from the third line's, so it is the third line's: "Okay." keeps
-    /// its share, and no cue runs into the next one.
+    /// its share, and its speech runs to where the next one starts.
     #[test]
     fn a_line_never_takes_a_later_lines_onset() {
         let text = "First sentence is long enough here. Okay. Then the final long sentence goes on and on.";
-        let lines = lines_of(text, 0, 10_000, &[6_000]);
+        let lines = sentences_of(text, 0, 10_000, &[6_000]);
         let starts: Vec<i64> = lines.iter().map(|l| l.start_ms).collect();
         assert_eq!(starts, [0, 4_166, 6_000], "{lines:?}");
-        let cues = readable(lines);
-        assert!(cues.windows(2).all(|w| w[0].end_ms <= w[1].start_ms), "a cue overlaps the next: {cues:?}");
-        assert!(cues.iter().all(|c| c.end_ms > c.start_ms), "{cues:?}");
-        assert_eq!(cues[1].end_ms, 6_000 - CUE_GAP_MS, "\"Okay.\" shows until the next line, {cues:?}");
-    }
-
-    /// Lines that start closer than the 300 ms floor still never overlap:
-    /// the floor yields to the next line's start.
-    #[test]
-    fn the_shortest_cue_never_overlaps_the_next() {
-        let cues = readable(vec![seg(0, 100, "One."), seg(120, 2000, "Two."), seg(150, 2100, "Three.")]);
-        assert!(cues.windows(2).all(|w| w[0].end_ms <= w[1].start_ms), "{cues:?}");
-        assert!(cues.iter().all(|c| c.end_ms > c.start_ms), "{cues:?}");
+        assert!(lines.windows(2).all(|w| w[0].end_ms == w[1].start_ms), "{lines:?}");
+        assert!(lines.iter().all(|l| l.onsets.is_empty()), "the onset starts a sentence, it is inside none: {lines:?}");
     }
 
     fn key(url: &str, aid: u32) -> StreamKey {
@@ -2027,6 +1986,21 @@ mod tests {
         assert_eq!(older.mismatch(english, "m"), Some("different chunking, model or segmentation"));
     }
 
+    /// A transcript 0.1.55 saved (segmentation 3: cues already held for
+    /// reading time, no onsets) still parses, so the log says why it is not
+    /// resumed, and it is not: its lines would be laid out a second time.
+    #[test]
+    fn a_transcript_of_laid_out_cues_is_not_resumed() {
+        let english = AudioTrack::new(1).unwrap();
+        let json = format!(
+            r#"{{"format": {CACHE_FORMAT}, "audio_track": 1, "chunk_s": 10.0, "model": "m", "segmentation": 3, "language": "English", "end_chunk": null,
+                "chunks": {{"0": [{{"startMs": 1000, "endMs": 2200, "text": "Yeah."}}]}}}}"#
+        );
+        let older: Cache = serde_json::from_str(&json).expect("an older transcript still parses");
+        assert_eq!(older.chunks[&0], vec![seg(1000, 2200, "Yeah.")]);
+        assert_eq!(older.mismatch(english, "m"), Some("different chunking, model or segmentation"));
+    }
+
     /// Switching the audio track restarts generation for the new track: the
     /// running worker is superseded (it can no longer write), the old lines,
     /// language and vote go, and the next start spawns a worker. The same
@@ -2065,30 +2039,6 @@ mod tests {
         assert_eq!(DecodeFailure::of(&error), DecodeFailure::NoSuchTrack);
         let mut inner = Inner { end_chunk: Some(60), ..Inner::default() };
         assert!(decode_failed(&mut inner, &mut DecodeWatch::default(), 0, DecodeFailure::NoSuchTrack, 0));
-    }
-
-    /// The saved file is the same document the viewer saw: sorted, no
-    /// overlaps, hh:mm:ss.mmm stamps.
-    #[test]
-    fn saved_vtt_is_well_formed() {
-        let segments = vec![seg(3_600_000, 3_602_000, "An hour in."), seg(1_000, 9_000, "Held far too long."), seg(5_000, 6_000, "Next.")];
-        let vtt = to_vtt(segments.iter());
-        assert!(vtt.starts_with("WEBVTT\n\n"), "{vtt}");
-        let lines: Vec<&str> = vtt.lines().collect();
-        assert_eq!(lines[2], "00:00:01.000 --> 00:00:04.920");
-        assert_eq!(lines[3], "Held far too long.");
-        assert_eq!(lines[5], "00:00:05.000 --> 00:00:06.000");
-        assert_eq!(lines[8], "01:00:00.000 --> 01:00:02.000");
-    }
-
-    /// Review 0.1.55 round 2 P3-1, the saved file's half: the 300 ms floor
-    /// never runs past the next line's start, as in [`readable`].
-    #[test]
-    fn the_saved_vtt_never_overlaps() {
-        let segments = vec![seg(0, 250, "Eh."), seg(250, 500, "Oh."), seg(500, 750, "Ah."), seg(750, 1950, "Fine.")];
-        let vtt = to_vtt(segments.iter());
-        let lines: Vec<&str> = vtt.lines().filter(|l| l.contains("-->")).collect();
-        assert_eq!(lines, ["00:00:00.000 --> 00:00:00.250", "00:00:00.250 --> 00:00:00.500", "00:00:00.500 --> 00:00:00.750", "00:00:00.750 --> 00:00:01.950"], "{vtt}");
     }
 
     #[test]
@@ -2138,8 +2088,9 @@ mod tests {
     /// edges, voice regions, lines) over a 16 kHz WAV, recognized by the
     /// engine; prints load time, the first chunk's latency, the real-time
     /// factor, and pauses at each phase (PHASE lines, with this PID) so an
-    /// outside poller can read the process's video memory. Writes the lines
-    /// to `$RILLIO_ASR_OUT` when set.
+    /// outside poller can read the process's video memory. Writes the
+    /// sentences (JSON, as the web receives them) to `$RILLIO_ASR_OUT` when
+    /// set.
     ///   RILLIO_MODELS_DIR=<component-v1> RILLIO_ASR_FIXTURE=<speech.wav>
     ///   cargo test --lib transcribe::tests::engine_on_a_fixture -- --ignored --nocapture
     #[test]
@@ -2192,12 +2143,11 @@ mod tests {
                     eprintln!("STATE at {:.2}s: prior {:?} language {:?} overruled {:?}", (start_ms + bin_ms(r.speech.0)) as f64 / 1000.0, inner.prior, inner.language, inner.overruled);
                 }
                 eprintln!("region {:.2}-{:.2}s {:?}: {}", (start_ms + bin_ms(a)) as f64 / 1000.0, (start_ms + bin_ms(b)) as f64 / 1000.0, heard.language, heard.text);
-                lines.extend(region_lines(&heard.text, &r, start_ms));
+                lines.extend(region_sentences(&heard.text, &r, start_ms));
             }
             let took = t.elapsed().as_secs_f64();
             busy += took;
-            let lines = readable(lines);
-            eprintln!("chunk {chunk}: {:.1}-{:.1}s, {} lines, {:.0} ms", start_ms as f64 / 1000.0, end_ms as f64 / 1000.0, lines.len(), took * 1000.0);
+            eprintln!("chunk {chunk}: {:.1}-{:.1}s, {} sentences, {:.0} ms", start_ms as f64 / 1000.0, end_ms as f64 / 1000.0, lines.len(), took * 1000.0);
             out.extend(lines);
         }
         eprintln!(
@@ -2212,7 +2162,9 @@ mod tests {
             inner.trial,
         );
         if let Ok(path) = std::env::var("RILLIO_ASR_OUT") {
-            std::fs::write(path, to_vtt(out.iter())).unwrap();
+            // The sentences as the web receives them; their cues are the
+            // web's layout (node apps/web/src/routes/Player/subtitleLayout.js).
+            std::fs::write(path, serde_json::to_vec(&out).unwrap()).unwrap();
         }
         phase("after-recognition");
         drop(engine);
