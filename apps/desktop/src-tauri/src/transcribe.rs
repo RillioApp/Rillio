@@ -819,9 +819,10 @@ struct Stats {
 /// English, median e^12.3, so 100 leaves real speech in another language
 /// alone with room to spare; 60 English clips: none named Japanese. Those
 /// odds were of the teacher-forced " Name<asr_text>"; the one-pass score of
-/// the name's first token (`asr::Engine::language_logprobs`) gives the same
-/// log-odds within 0.001 on all 55 clips named other than English, and the
-/// same decision on all 115 (review 0.1.55 P2-2, measured 2026-12-07).
+/// the name's first token (`asr::Engine::language_logprobs`, and
+/// `language_log_odds`, which reads the same row) gives the same log-odds
+/// within 0.001 on all 55 clips named other than English, and the same
+/// decision on all 115 (review 0.1.55 P2-2, measured 2026-12-07).
 const TAG_PRIOR_ODDS: f64 = 100.0;
 
 /// A tag's trial ([`Inner::heard`]): `TAG_TRIAL_REGIONS` text regions heard
@@ -861,47 +862,47 @@ const TAG_TRIAL_STEP_MS: i64 = TAG_OVERRULE_SPAN_MS / (TAG_OVERRULED_AT as i64 -
 /// the tests).
 trait Hearing {
     fn recognize(&mut self, audio: &[f32], language: Option<&str>) -> Result<asr::Heard, String>;
-    /// Each language's log-probability for the region, from one pass.
-    fn language_logprobs(&mut self, audio: &[f32], languages: &[&str]) -> Result<Vec<f32>, String>;
+    /// How much likelier the model names `other` than `tagged` for the
+    /// region (log-odds), from one pass.
+    fn language_log_odds(&mut self, audio: &[f32], other: &str, tagged: &str) -> Result<f32, String>;
 }
 
 impl Hearing for asr::Engine {
     fn recognize(&mut self, audio: &[f32], language: Option<&str>) -> Result<asr::Heard, String> {
         asr::Engine::recognize(self, audio, language)
     }
-    fn language_logprobs(&mut self, audio: &[f32], languages: &[&str]) -> Result<Vec<f32>, String> {
-        asr::Engine::language_logprobs(self, audio, languages)
+    fn language_log_odds(&mut self, audio: &[f32], other: &str, tagged: &str) -> Result<f32, String> {
+        asr::Engine::language_log_odds(self, audio, other, tagged)
     }
 }
 
-/// Whether a region the model named `other` stays in that language against
-/// the track's `prior`: the model's odds for it (`other_logprob` against
-/// `prior_logprob`, the same region) must beat [`TAG_PRIOR_ODDS`].
-fn other_language_stands(other_logprob: f32, prior_logprob: f32) -> bool {
-    (other_logprob - prior_logprob) as f64 > TAG_PRIOR_ODDS.ln()
+/// Whether a region the model named another language stays in it against
+/// the track's prior: the model's log-odds for it over the prior (the same
+/// region) must beat [`TAG_PRIOR_ODDS`].
+fn other_language_stands(log_odds: f32) -> bool {
+    log_odds as f64 > TAG_PRIOR_ODDS.ln()
 }
 
 /// One region heard with the track's tagged language as the prior. The model
 /// names the language itself (no extra work when it names the prior, the
-/// usual case); when it names another, both are scored on the region in one
-/// pass and the other stands only by [`other_language_stands`], else the
-/// region is heard again in the prior. The result is labelled with the
-/// language it came out in ([`Inner::heard`] counts the ones that stood).
+/// usual case); when it names another, the two are scored against each
+/// other on the region in one pass (any name it writes, ours or not, see
+/// `asr::Engine::language_log_odds`) and the other stands only by
+/// [`other_language_stands`], else the region is heard again in the prior.
+/// The result is labelled with the language it came out in
+/// ([`Inner::heard`] counts the ones that stood).
 fn hear_with_prior(engine: &mut impl Hearing, audio: &[f32], prior: &str) -> Result<asr::Heard, String> {
     let heard = engine.recognize(audio, None)?;
     let Some(named) = heard.language.clone() else { return Ok(heard) };
     if named.eq_ignore_ascii_case(prior) || heard.text.trim().is_empty() {
         return Ok(heard);
     }
-    let scores = engine.language_logprobs(audio, &[&named, prior])?;
-    let &[other, tagged] = scores.as_slice() else {
-        return Err(format!("transcribe: {} language scores for 2 languages", scores.len()));
-    };
-    if other_language_stands(other, tagged) {
-        tracing::debug!("transcribe: a region stays {named} against the track's {prior} (log-odds {:.2})", other - tagged);
+    let log_odds = engine.language_log_odds(audio, &named, prior)?;
+    if other_language_stands(log_odds) {
+        tracing::debug!("transcribe: a region stays {named} against the track's {prior} (log-odds {log_odds:.2})");
         return Ok(heard);
     }
-    tracing::debug!("transcribe: a region the model named {named} is heard in the track's {prior} (log-odds {:.2})", other - tagged);
+    tracing::debug!("transcribe: a region the model named {named} is heard in the track's {prior} (log-odds {log_odds:.2})");
     engine.recognize(audio, Some(prior))
 }
 
@@ -1662,12 +1663,10 @@ mod tests {
             let language = language.unwrap_or(self.named);
             Ok(asr::Heard { language: Some(language.into()), text: format!("words in {language}") })
         }
-        fn language_logprobs(&mut self, _audio: &[f32], languages: &[&str]) -> Result<Vec<f32>, String> {
-            self.calls.push(format!("score {}", languages.join(" ")));
-            languages
-                .iter()
-                .map(|language| self.logprobs.iter().find(|(l, _)| l == language).map(|(_, lp)| *lp).ok_or_else(|| format!("no score for {language}")))
-                .collect()
+        fn language_log_odds(&mut self, _audio: &[f32], other: &str, tagged: &str) -> Result<f32, String> {
+            self.calls.push(format!("score {other} {tagged}"));
+            let lp = |language: &str| self.logprobs.iter().find(|(l, _)| *l == language).map(|(_, lp)| *lp).ok_or_else(|| format!("no score for {language}"));
+            Ok(lp(other)? - lp(tagged)?)
         }
     }
 
@@ -1697,8 +1696,8 @@ mod tests {
         assert_eq!(heard.text, "words in Japanese");
         assert_eq!(sure.calls.len(), 2, "no second decode");
 
-        assert!(other_language_stands(-0.01, -0.01 - (TAG_PRIOR_ODDS.ln() as f32) - 0.01));
-        assert!(!other_language_stands(-0.01, -0.01 - (TAG_PRIOR_ODDS.ln() as f32) + 0.01));
+        assert!(other_language_stands(TAG_PRIOR_ODDS.ln() as f32 + 0.01));
+        assert!(!other_language_stands(TAG_PRIOR_ODDS.ln() as f32 - 0.01));
     }
 
     /// Review 0.1.55 P2-2: a region the model names against the tag is
@@ -2239,7 +2238,7 @@ mod tests {
         asr::verify(&manifest, &root.path).unwrap();
         let adapter = asr::pick_adapter(&asr::adapters()).unwrap();
         let mut engine = asr::Engine::load(&adapter, &root.path).unwrap();
-        let mut rows = vec!["clip\ttrue\tnamed\tlp_true\tlp_named\tlp_prior\tdecided\ttext".to_owned()];
+        let mut rows = vec!["clip\ttrue\tnamed\tlp_true\tlp_named\tlp_prior\tdecided\ttext\tpair_log_odds".to_owned()];
         for line in list.lines().filter(|l| !l.trim().is_empty()) {
             let (path, truth) = line.split_once('\t').expect("path TAB language");
             let audio = qwen3_asr_gpu::load_wav16k(std::path::Path::new(path)).unwrap();
@@ -2250,10 +2249,13 @@ mod tests {
             let scores = engine.language_logprobs(&audio, &names).unwrap();
             let score = |language: &str| names.iter().position(|n| *n == language).map_or(f32::NAN, |i| scores[i]);
             let (lp_true, lp_named, lp_prior) = (score(truth), score(&named), score(&prior));
+            // What hear_with_prior decides on: the pair's log-odds (equal
+            // to lp_named - lp_prior when the names part at once).
+            let pair = if named.is_empty() { f32::NAN } else { engine.language_log_odds(&audio, &named, &prior).unwrap() };
             let decided = hear_with_prior(&mut engine, &audio, &prior).unwrap();
             let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
             let row = format!(
-                "{name}\t{truth}\t{named}\t{lp_true:.3}\t{lp_named:.3}\t{lp_prior:.3}\t{}\t{}",
+                "{name}\t{truth}\t{named}\t{lp_true:.3}\t{lp_named:.3}\t{lp_prior:.3}\t{}\t{}\t{pair:.3}",
                 decided.language.unwrap_or_default(),
                 decided.text.replace(['\t', '\n'], " ")
             );

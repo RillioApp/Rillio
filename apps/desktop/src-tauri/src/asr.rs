@@ -288,7 +288,9 @@ impl Engine {
     /// the name has begun. Two names sharing a first token are an error: this
     /// score could not tell them apart. Comparable between languages for the
     /// same audio. (It replaced a teacher-forced pass per language, each
-    /// re-running the encoder: review 0.1.55 P2-2.)
+    /// re-running the encoder: review 0.1.55 P2-2.) The measurements use it;
+    /// the tag's prior decides with [`Engine::language_log_odds`], which
+    /// takes any two names the model writes.
     pub fn language_logprobs(&mut self, wav16k: &[f32], languages: &[&str]) -> Result<Vec<f32>, String> {
         use qwen3_asr::Recognizer as _;
         let model = self.model.as_mut().ok_or("asr: the engine was released")?;
@@ -317,6 +319,51 @@ impl Engine {
         token_logprobs(&logits, &firsts)
     }
 
+    /// How much likelier the model is to name `a` than `b` as this region's
+    /// language: the log-odds of the two names, read where their token
+    /// sequences (" Name<asr_text>", what the model writes after
+    /// "language") part. Names with first tokens of their own (any two of
+    /// the model's 30) part at once: ONE pass over the region
+    /// (`prefill_logits`), as `language_logprobs`. Names the model is not
+    /// limited to can share a start ("Malayalam" is Malay + alam, review
+    /// 0.1.55 round 2 P3-5): then the shared tokens are forced and the
+    /// distribution after them is read (`forced_logits`, one pass too, rare).
+    /// Either way the shared tokens' probability cancels, and what follows
+    /// the parting token is the output format, near-certain once the name
+    /// has parted.
+    pub fn language_log_odds(&mut self, wav16k: &[f32], a: &str, b: &str) -> Result<f32, String> {
+        use qwen3_asr::Recognizer as _;
+        let model = self.model.as_mut().ok_or("asr: the engine was released")?;
+        let (tokens_a, tokens_b) = (name_tokens(model.tokenizer(), a)?, name_tokens(model.tokenizer(), b)?);
+        let Some(part) = parting(&tokens_a, &tokens_b).map_err(|e| format!("asr: {a} and {b}: {e}"))? else {
+            return Ok(0.0);
+        };
+        let request = qwen3_asr::Request { prefix: "language".into(), ..Default::default() };
+        let shared = &tokens_a[..part.at];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if shared.is_empty() {
+                model.prefill_logits(wav16k, &request).map(|(_ids, logits)| logits)
+            } else {
+                // Rows: one per forced token and the one after the last;
+                // the last is the distribution after the shared tokens.
+                model.forced_logits(wav16k, &request, shared).map(|(logits, _encoded)| {
+                    let vocab = logits.len() / (shared.len() + 1);
+                    logits[shared.len() * vocab..].to_vec()
+                })
+            }
+        }));
+        let row = match result {
+            Ok(Ok(row)) => row,
+            Ok(Err(e)) => return Err(format!("asr: scoring the language failed: {e:#}")),
+            Err(_) => {
+                self.release();
+                return Err("asr: the graphics driver failed while scoring the language".into());
+            }
+        };
+        let lps = token_logprobs(&row, &[part.a, part.b])?;
+        Ok(lps[0] - lps[1])
+    }
+
     /// Drops the model (its buffers and recorded decode step) and asks the
     /// device's pools to give the freed pages back to the driver.
     fn release(&mut self) {
@@ -339,6 +386,33 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// What the model writes for a language name after "language": the name's
+/// tokens, then the text tag.
+fn name_tokens(tokenizer: &qwen3_asr::text::AsrTokenizer, name: &str) -> Result<Vec<u32>, String> {
+    tokenizer.encode(&format!(" {name}<asr_text>")).map_err(|e| format!("asr: tokenizing the language name {name}: {e:#}"))
+}
+
+/// Where two names' token sequences part: after `at` shared tokens, `a`
+/// writes token `a`, `b` writes `b`.
+#[derive(Debug, PartialEq, Eq)]
+struct Parting {
+    at: usize,
+    a: u32,
+    b: u32,
+}
+
+/// [`Parting`] of two sequences; None when they are the same (the same
+/// name: no odds either way). One ending where the other goes on cannot
+/// happen for two " Name<asr_text>" (both end with the tag), and fails loud.
+fn parting(a: &[u32], b: &[u32]) -> Result<Option<Parting>, String> {
+    let at = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    match (a.get(at), b.get(at)) {
+        (Some(&ta), Some(&tb)) => Ok(Some(Parting { at, a: ta, b: tb })),
+        (None, None) => Ok(None),
+        _ => Err(format!("one name's tokens are a prefix of the other's ({a:?}, {b:?})")),
     }
 }
 
@@ -515,6 +589,93 @@ mod tests {
         }
         assert!(token_logprobs(&row, &[3]).is_err(), "a token past the vocabulary");
         assert!(token_logprobs(&[], &[0]).is_err(), "no logits");
+    }
+
+    /// Review 0.1.55 round 2 P3-5: two names are scored where their tokens
+    /// part. The model's own names part at the first token; a name outside
+    /// them can share a start with one of them ("Malayalam" = Malay + alam)
+    /// and parts later, which used to end the whole transcription with an
+    /// error ("begin with the same token").
+    #[test]
+    fn two_names_are_scored_where_their_tokens_part() {
+        const TAG: u32 = 900;
+        let malay = [77, TAG];
+        let malayalam = [77, 12, TAG];
+        assert_eq!(parting(&malayalam, &malay), Ok(Some(Parting { at: 1, a: 12, b: TAG })));
+        assert_eq!(parting(&[5, TAG], &[6, TAG]), Ok(Some(Parting { at: 0, a: 5, b: 6 })));
+        assert_eq!(parting(&malay, &malay), Ok(None), "the same name");
+        assert!(parting(&[77], &[77, 12]).is_err(), "a sequence without the tag fails loud");
+    }
+
+    /// The same with the model's own tokenizer (ignored: needs the model
+    /// folder, CPU only): every pair of the model's 30 names parts at the
+    /// first token; names outside them that the model may still write, and
+    /// that share a first token with one of the 30, part later and are
+    /// scored, not refused.
+    ///   RILLIO_MODELS_DIR=<component-v1> cargo test --lib asr::tests::real_names_part -- --ignored
+    #[test]
+    #[ignore]
+    fn real_names_part() {
+        let dir = std::env::var(MODELS_DIR_ENV).expect(MODELS_DIR_ENV);
+        let tokenizer = qwen3_asr::text::AsrTokenizer::load(&std::path::Path::new(&dir).join("tokenizer.json"), 151_676).unwrap();
+        let tokens = |name: &str| name_tokens(&tokenizer, name).unwrap();
+        let own = qwen3_asr::text::SUPPORTED_LANGUAGES;
+        for a in own {
+            for b in own.iter().filter(|b| **b != a) {
+                assert_eq!(parting(&tokens(a), &tokens(b)).unwrap().map(|p| p.at), Some(0), "{a} / {b}");
+            }
+        }
+        let mut later = Vec::new();
+        for other in ["Malayalam", "Hebrew", "Ukrainian", "Tamil", "Bengali", "Urdu", "Catalan", "Norwegian", "Slovak", "Serbian", "Croatian", "Bulgarian", "Latvian", "Lithuanian", "Swahili", "Tagalog", "Mandarin", "Portuguese (Brazil)", "Indonesian Malay"] {
+            for name in own {
+                let part = parting(&tokens(other), &tokens(name)).unwrap().expect("different names");
+                if part.at > 0 {
+                    later.push(format!("{other}/{name}@{}", part.at));
+                }
+            }
+        }
+        eprintln!("names that part after the first token: {later:?}");
+        assert!(later.iter().any(|p| p.starts_with("Malayalam/Malay@")), "{later:?}");
+    }
+
+    /// `language_log_odds` on a real GPU (ignored, through gpu-go), review
+    /// 0.1.55 round 2 P3-5: per clip, for a pair that parts at once and one
+    /// that shares a first token, the pair's log-odds against the full
+    /// teacher-forced " Name<asr_text>" of each (one forced pass per name).
+    /// They differ only by the tokens after the parting one.
+    ///   RILLIO_MODELS_DIR=<component-v1> RILLIO_LANG_CLIPS=<path TAB language per line>
+    ///   cargo test --lib asr::tests::pair_odds_on_real_clips -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn pair_odds_on_real_clips() {
+        use qwen3_asr::Recognizer as _;
+        let list = std::fs::read_to_string(std::env::var("RILLIO_LANG_CLIPS").expect("RILLIO_LANG_CLIPS")).unwrap();
+        let manifest = Manifest::embedded();
+        let root = model_root(&std::env::temp_dir(), &manifest);
+        assert!(root.dev, "set {MODELS_DIR_ENV}");
+        verify(&manifest, &root.path).unwrap();
+        let mut engine = Engine::load(&pick_adapter(&adapters()).unwrap(), &root.path).unwrap();
+        let full = |engine: &mut Engine, audio: &[f32], language: &str| -> f32 {
+            let model = engine.model.as_mut().unwrap();
+            let forced = name_tokens(model.tokenizer(), language).unwrap();
+            let request = qwen3_asr::Request { prefix: "language".into(), ..Default::default() };
+            let (logits, _) = model.forced_logits(audio, &request, &forced).unwrap();
+            let vocab = logits.len() / (forced.len() + 1);
+            forced.iter().enumerate().map(|(i, &t)| token_logprobs(&logits[i * vocab..(i + 1) * vocab], &[t]).unwrap()[0]).sum()
+        };
+        let mut worst = [0.0f32; 2];
+        for line in list.lines().filter(|l| !l.trim().is_empty()).step_by(6) {
+            let (path, _) = line.split_once('\t').expect("path TAB language");
+            let audio = qwen3_asr_gpu::load_wav16k(std::path::Path::new(path)).unwrap();
+            for (i, (a, b)) in [("Japanese", "English"), ("Malayalam", "Malay")].into_iter().enumerate() {
+                let pair = engine.language_log_odds(&audio, a, b).unwrap();
+                let whole = full(&mut engine, &audio, a) - full(&mut engine, &audio, b);
+                assert!(pair.is_finite() && whole.is_finite());
+                worst[i] = worst[i].max((pair - whole).abs());
+                eprintln!("{path}\t{a}/{b}\tpair {pair:.3}\tfull {whole:.3}");
+            }
+        }
+        eprintln!("RESULT largest |pair - full|: parting at once {:.4}, parting later {:.4}", worst[0], worst[1]);
     }
 
     /// THE SCORING COST on a real GPU (ignored, through gpu-go), review
