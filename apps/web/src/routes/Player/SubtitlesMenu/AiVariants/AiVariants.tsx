@@ -50,7 +50,8 @@ const AiVariants = ({ variants, addable, selected, onSelect, onAdd }: Props) => 
                     className={cn(ROW, selected === row.aid && 'bg-accent-soft')}
                 >
                     <div className={'flex flex-1 flex-col gap-1'}>
-                        <div className={'flex-1 truncate text-[1.1rem] leading-6 text-fg'}>{label(row)}</div>
+                        {/* Wraps rather than truncates: "From English audio" is cut to "From English au..." in the column's width. */}
+                        <div className={'flex-1 break-words text-[1.1rem] leading-6 text-fg'}>{label(row)}</div>
                         <div className={'truncate text-[0.9rem] text-fg-muted'}>{t('SUBTITLES_AI')}</div>
                     </div>
                     {selected === row.aid ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
