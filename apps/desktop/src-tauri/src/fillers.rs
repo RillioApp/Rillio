@@ -1,57 +1,99 @@
 //! What counts as WORDS in a line the recognizer heard (transcribe.rs): the
 //! model is sure of the language of a grunt, a sigh or a laugh, and writes it
-//! in whatever language it picked ("嗯。" on an English film), so a region
-//! stands in another language than the track's only when it has words in it
-//! (Michael 2026-12-08, rule 2: "we know when the model is too sure and we
-//! should handle it on our own").
+//! in whatever language it picked ("嗯。" on an English film), so a region is
+//! evidence of a language only when it has words in it (Michael 2026-12-08,
+//! rule 2: "we know when the model is too sure and we should handle it on
+//! our own"); and a sentence with none is a filler line, which the viewer
+//! may choose not to see.
 //!
 //! [`words`] counts a text's lexical units: what is left after punctuation
-//! and the language's fillers are taken out, in the language's own units (a
+//! and the languages' fillers are taken out, in the language's own units (a
 //! word between spaces or punctuation; one per character in a script
 //! written without spaces, kana and Han). The fillers are DATA, below: per
 //! language, the non-lexical sounds a recognizer writes as text, hesitations
-//! ("uh", "えっと"), backchannels ("mhm", "うん", "嗯", "응"), reactions
-//! ("oh", "哇", "헉") and laughter ("ha", "はは"). Lexical answers are words
-//! and stay out ("yes", "yeah", "okay", "はい"). A language without a list
-//! counts every word it writes.
+//! ("uh", "えっと"), backchannels ("うん", "嗯", "응"), reactions ("oh",
+//! "哇", "헉") and laughter ("ha", "あはは"). Answers are words, never
+//! fillers, also when they sound like one ([`ANSWERS`]: "ええ", "uh-huh"), as
+//! are lexical ones ("yes", "yeah", "okay", "はい"). A language without a
+//! list counts every word it writes.
 //!
-//! Matching is forgiving of how a sound is spelled out: case, katakana or
-//! hiragana, a long-vowel mark or tilde ("あー", "えー〜"), a trailing small
-//! tsu ("えっ"), a held letter ("hmmm", "ああ", "嗯嗯") and a filler said
-//! twice or more in one token ("うんうん", "haha", "啊哈") all read as the
-//! listed filler.
+//! Matching is forgiving of how a sound is spelled out: NFKC (halfwidth
+//! "ｳﾝ", fullwidth "Ｈｍｍ"), case, katakana or hiragana, small kana as full
+//! ("はぁ"), a long-vowel mark or tilde ("あー", "えー〜"), a small tsu
+//! anywhere ("えっ", "あっあっ"), a held letter ("hmmm", "ああ", "嗯嗯").
+//! A token is a filler when it is ONE listed filler, once or said over again
+//! ("haha", "うんうん"); only a token all in Han may be several different
+//! ones ("啊哈", "嗯哼"), each a character of its own. Mixed, short fillers
+//! spelled real words ("Mum" read as "m" "u" "m", review of rule 2 P1-1).
+
+use unicode_normalization::UnicodeNormalization;
 
 /// Each language's fillers, by the recognizer's language name, as written
 /// (they are normalized like the text when read, see [`normalize`]).
 const FILLERS: &[(&str, &str)] = &[
-    ("English", "uh um er erm hm mm mhm ah oh eh huh ha hah heh hehe aw ow ugh phew whoa wow sh psst tsk hmph argh ahem"),
-    ("Japanese", "あ え お う ん うん ううん はあ ふう へえ ほう わあ うわ は ひ ふ へ ほ ひい きゃ ぎゃ えっと えと あの まあ"),
-    ("Chinese", "嗯 啊 哦 噢 喔 呃 额 額 唉 哎 欸 诶 誒 嘿 哈 呵 哼 哇 呀 咦 唔 呣 哟 喲 嘻"),
+    ("English", "uh um er erm hm mm ah oh eh huh ha hah heh hehe aw ow ugh phew whoa wow sh psst pfft tsk hmph argh ahem"),
+    (
+        "Japanese",
+        "あ え お う ん うん はあ ふう へえ ほう わあ うわ うわあ は ひ ふ へ ほ ひい きゃ ぎゃ えっと えと あの まあ あはは えへへ うふふ ちっ くっ ぐっ",
+    ),
+    ("Chinese", "嗯 啊 哦 噢 喔 呃 额 額 唉 哎 欸 诶 誒 嘿 哈 呵 哼 哇 呀 咦 唔 呣 哟 喲 嘻 呜 嗚"),
     // Not 唔: in Cantonese it is "not".
-    ("Cantonese", "嗯 啊 吖 哦 喔 噢 哎 唉 欸 誒 诶 嘿 哈 呵 哼 哇 嘩 哗 咦 呀"),
-    ("Korean", "아 어 에 오 우 음 응 으 흠 헉 와 우와 하 허 흥 휴 에이 아이고 어머"),
+    ("Cantonese", "嗯 啊 吖 哦 喔 噢 哎 唉 欸 誒 诶 嘿 哈 呵 哼 哇 嘩 哗 咦 呀 呜 嗚"),
+    ("Korean", "아 어 에 오 우 음 응 으 흠 흐음 헉 와 우와 하 하아 허 흥 휴 후 에이 아이고 어머"),
     ("Spanish", "eh ah oh ay uf hm mm ja je uy"),
     ("French", "euh ah oh hein bah hum hm pff ouf"),
     ("German", "äh ähm öh hm ah oh ach tja hä"),
     ("Portuguese", "ah oh eh hum hm ahn ai ué"),
     ("Italian", "eh ah oh ehm mah boh uh hm"),
-    ("Russian", "э а о м хм ой ах ох эх ага угу ха"),
+    ("Russian", "э а о м хм ой ах ох эх ха"),
 ];
 
-/// How many lexical units `text` holds, heard in `language` (the model's
-/// name for it; None or one without a list: no fillers are taken out).
-pub fn words(text: &str, language: Option<&str>) -> usize {
-    let fillers: Vec<String> = language
-        .and_then(|language| FILLERS.iter().find(|(name, _)| name.eq_ignore_ascii_case(language)))
-        .map_or_else(Vec::new, |(_, list)| list.split_whitespace().map(normalize).collect());
-    tokens(text)
-        .into_iter()
-        .filter(|token| !is_filler(&normalize(token), &fillers))
-        .map(|token| match token.chars().filter(|&c| unspaced(c)).count() {
+/// Answers that sound like fillers but say yes, no or so-so: always words
+/// (review of rule 2 P2-1), matched as written (no held letter read as one:
+/// "ええ" is yes where "え" is a gasp), a hyphen between the parts of one
+/// ("uh-huh" is the tokens "uh" "huh"). 응 and うん stay fillers: Michael
+/// named both as such (rule 2: "嗯, うん, 응").
+const ANSWERS: &[(&str, &str)] = &[
+    ("English", "uh-huh uh-uh mm-hmm mm-hm mhm mhmm mmhmm"),
+    ("Japanese", "ええ ううん まあまあ"),
+    ("Russian", "ага угу"),
+];
+
+/// How many lexical units `text` holds, heard in `languages` (the model's
+/// names: each one's fillers and answers apply; none, or none with a list:
+/// no fillers are taken out). A token all in Han is read with the Chinese
+/// fillers too (a "嗯" the model wrote in a Japanese line), unless one of
+/// the languages is Cantonese, whose list leaves out 唔 ("not").
+pub fn words(text: &str, languages: &[&str]) -> usize {
+    let list = |table: &[(&str, &str)], language: &str| -> Vec<String> {
+        table.iter().filter(|(name, _)| name.eq_ignore_ascii_case(language)).flat_map(|(_, list)| list.split_whitespace().map(str::to_owned)).collect()
+    };
+    let fillers: Vec<String> = languages.iter().flat_map(|language| list(FILLERS, language)).map(|f| normalize(&f)).collect();
+    let cantonese = languages.iter().any(|language| language.eq_ignore_ascii_case("Cantonese"));
+    let han_fillers: Vec<String> = if cantonese { fillers.clone() } else { fillers.iter().cloned().chain(list(FILLERS, "Chinese").iter().map(|f| normalize(f))).collect() };
+    let answers: Vec<Vec<String>> = languages.iter().flat_map(|language| list(ANSWERS, language)).map(|a| a.split('-').map(as_written).collect()).collect();
+    let tokens = tokens(&text.nfkc().collect::<String>());
+    let mut count = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        let answer = answers.iter().find(|parts| tokens.len() - i >= parts.len() && parts.iter().zip(&tokens[i..]).all(|(part, token)| *part == as_written(token)));
+        if let Some(parts) = answer {
+            count += 1;
+            i += parts.len();
+            continue;
+        }
+        let token = &tokens[i];
+        i += 1;
+        let all_han = token.chars().all(han);
+        if is_filler(&normalize(token), if all_han { &han_fillers } else { &fillers }, all_han) {
+            continue;
+        }
+        count += match token.chars().filter(|&c| unspaced(c)).count() {
             0 => 1,
             characters => characters,
-        })
-        .sum()
+        };
+    }
+    count
 }
 
 /// The text's tokens: runs of letters and digits, an apostrophe between two
@@ -78,32 +120,54 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// A token or a listed filler as compared: lowercase, katakana as hiragana,
-/// without long-vowel marks or tildes or a trailing small tsu, a held
-/// character once ("hmmm" is "hm", "ああ" is "あ").
-fn normalize(token: &str) -> String {
-    let mut chars: Vec<char> = token
-        .chars()
+/// A token as written, for answers: NFKC, lowercase, katakana as hiragana
+/// (small kana stay small: "ええ" is yes, "えぇ？" a gasp).
+fn as_written(token: &str) -> String {
+    token
+        .nfkc()
         .flat_map(char::to_lowercase)
         .map(|c| match c {
             // Katakana ァ..ヶ to hiragana ぁ..ゖ.
             '\u{30A1}'..='\u{30F6}' => char::from_u32(c as u32 - 0x60).unwrap_or(c),
             _ => c,
         })
-        .filter(|c| !matches!(c, 'ー' | 'ｰ' | '〜' | '～' | '~'))
-        .collect();
-    while chars.last() == Some(&'っ') {
-        chars.pop();
-    }
+        .collect()
+}
+
+/// A token as a sound: [`as_written`], small kana as full, without
+/// long-vowel marks, tildes or small tsu.
+fn light(token: &str) -> String {
+    as_written(token)
+        .chars()
+        .map(|c| match c {
+            'ぁ' => 'あ',
+            'ぃ' => 'い',
+            'ぅ' => 'う',
+            'ぇ' => 'え',
+            'ぉ' => 'お',
+            _ => c,
+        })
+        .filter(|c| !matches!(c, 'ー' | 'ｰ' | '〜' | '～' | '~' | 'っ'))
+        .collect()
+}
+
+/// A token or a listed filler as compared: [`light`], and a held character
+/// once ("hmmm" is "hm", "ああ" is "あ").
+fn normalize(token: &str) -> String {
+    let mut chars: Vec<char> = light(token).chars().collect();
     chars.dedup();
     chars.into_iter().collect()
 }
 
-/// Whether a normalized token is one or more of the fillers back to back
-/// ("うんうん", "haha", "啊哈").
-fn is_filler(token: &str, fillers: &[String]) -> bool {
-    if token.is_empty() || fillers.is_empty() {
+/// Whether a normalized token is a filler: one of `fillers`, once or over
+/// again ("haha", "うんうん"); when `mixed` (a token all in Han), also
+/// several different ones back to back ("啊哈").
+fn is_filler(token: &str, fillers: &[String], mixed: bool) -> bool {
+    if token.is_empty() {
         return false;
+    }
+    if !mixed {
+        return fillers.iter().any(|f| !f.is_empty() && token.len() % f.len() == 0 && token.as_bytes().chunks(f.len()).all(|c| c == f.as_bytes()));
     }
     // reach[i]: the first i bytes are fillers back to back.
     let mut reach = vec![false; token.len() + 1];
@@ -113,7 +177,7 @@ fn is_filler(token: &str, fillers: &[String]) -> bool {
             continue;
         }
         for filler in fillers {
-            if token[i..].starts_with(filler.as_str()) {
+            if !filler.is_empty() && token[i..].starts_with(filler.as_str()) {
                 reach[i + filler.len()] = true;
             }
         }
@@ -121,9 +185,15 @@ fn is_filler(token: &str, fillers: &[String]) -> bool {
     reach[token.len()]
 }
 
+/// A Han character (CJK ideographs, their extension A and compatibility
+/// block).
+fn han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
 /// A character of a script written without spaces between words, counted
-/// one unit each: kana and Han (CJK ideographs, their extension A and
-/// compatibility block, halfwidth katakana).
+/// one unit each: kana and Han (halfwidth katakana reads as full after
+/// NFKC).
 fn unspaced(c: char) -> bool {
-    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF66}'..='\u{FF9F}')
+    han(c) || matches!(c, '\u{3040}'..='\u{30FF}')
 }

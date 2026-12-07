@@ -312,7 +312,10 @@ impl Inner {
         // unnamed "♪" filled trial slots that never counted against the tag
         // (review 0.1.55 round 2 P3-4), and a grunt the model is sure is
         // Chinese says nothing of the track's language (rule 2).
-        let Some(name) = heard.language.clone().filter(|name| has_words(&heard.text, Some(name))) else {
+        let Some(name) = heard.language.clone().filter(|name| {
+            let languages: Vec<&str> = std::iter::once(name.as_str()).chain(self.prior.as_deref()).collect();
+            has_words(&heard.text, &languages)
+        }) else {
             return;
         };
         let spaced = self.spaced(at_ms);
@@ -922,8 +925,8 @@ const MIN_WORDS: usize = 1;
 
 /// Whether a region's text holds words in `language` ([`MIN_WORDS`]): a
 /// line at all ([`gives_lines`]) and one that is not only fillers.
-fn has_words(text: &str, language: Option<&str>) -> bool {
-    gives_lines(text) && crate::fillers::words(text, language) >= MIN_WORDS
+fn has_words(text: &str, languages: &[&str]) -> bool {
+    gives_lines(text) && crate::fillers::words(text, languages) >= MIN_WORDS
 }
 
 /// What one region was heard as: `shown`, its lines; `evidence`, what it
@@ -966,8 +969,7 @@ fn hear(engine: &mut impl Hearing, audio: &[f32], language: Option<&str>, prior:
 fn trial_sample(engine: &mut impl Hearing, audio: &[f32], prior: &str) -> Result<RegionHeard, String> {
     let free = engine.recognize(audio, None)?;
     let named_prior = free.language.as_deref().is_some_and(|named| named.eq_ignore_ascii_case(prior));
-    let Some(named) = free.language.clone().filter(|named| has_words(&free.text, Some(named))) else {
-        tracing::debug!("transcribe: a trial sample holds no words ({:?} {:?}): no evidence", free.language, free.text);
+    let Some(named) = free.language.clone().filter(|named| has_words(&free.text, &[named, prior])) else {
         let shown = if named_prior { free } else { engine.recognize(audio, Some(prior))? };
         return Ok(RegionHeard { shown, evidence: None });
     };
@@ -1051,6 +1053,9 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         let audio: Vec<f32> = heard_audio.iter().map(|&s| s as f32 / 32768.0).collect();
         voiced_s += audio.len() as f64 / SAMPLE_RATE as f64;
         let heard = hear(engine, &audio, language.as_deref(), prior.as_deref(), sample)?;
+        if sample && heard.evidence.is_none() {
+            tracing::debug!("transcribe: the trial sample at {:.2} s holds no words ({:?}): no evidence", at_ms as f64 / 1000.0, heard.shown.text);
+        }
         if let Some(evidence) = &heard.evidence {
             if job.with_current(|inner| inner.heard(evidence, at_ms))?.is_none() {
                 return Ok(false);
@@ -1511,12 +1516,14 @@ fn sentences_by_share(text: &str, start_ms: i64, end_ms: i64) -> Vec<Sentence> {
         .collect()
 }
 
-/// Non-speech markers ("[Music]", "(applause)") and text without a letter or
+/// Non-speech markers ("[Music]", "(applause)", "（笑）") and text without a letter or
 /// digit in it ("♪ ♪", "。", "...") are not lines; everything else is
 /// trimmed. Grunts ("ああ") are letters: they stay.
 fn clean_text(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    let bracketed = (trimmed.starts_with('[') && trimmed.ends_with(']')) || (trimmed.starts_with('(') && trimmed.ends_with(')'));
+    let bracketed = [('[', ']'), ('(', ')'), ('（', '）'), ('［', '］'), ('【', '】')]
+        .iter()
+        .any(|&(open, close)| trimmed.starts_with(open) && trimmed.ends_with(close));
     if bracketed || !trimmed.chars().any(char::is_alphanumeric) {
         return None;
     }
@@ -1982,7 +1989,7 @@ mod tests {
     }
 
     /// Rule 2's measure (fillers.rs): a text's words are what is left after
-    /// punctuation and its language's fillers, one per word between spaces
+    /// punctuation and its languages' fillers, one per word between spaces
     /// or punctuation, one per character in kana and Han. The fillers here
     /// are whole regions the model named against the track in the replays
     /// (Sintel, Tomb Raider King s01e09) and their spellings.
@@ -1993,32 +2000,135 @@ mod tests {
             ("嗯。", "Chinese"),
             ("哼。", "Chinese"),
             ("啊哈。", "Chinese"),
+            ("嗯哼。", "Chinese"),
             ("啊。", "Chinese"),
             ("哇！", "Chinese"),
             ("嗯嗯", "Chinese"),
             ("아.", "Korean"),
-            ("ううん…", "Japanese"),
             ("えっ？", "Japanese"),
             ("あー", "Japanese"),
             ("ウン", "Japanese"),
             ("うんうん", "Japanese"),
             ("Hmm.", "English"),
-            ("Mm-hmm.", "English"),
+            ("Hmmmm?!", "English"),
             ("Uh, um...", "English"),
             ("Hahaha!", "English"),
             ("♪ ♪", "Japanese"),
         ];
         for (text, language) in fillers {
-            assert_eq!(words(text, Some(language)), 0, "{text:?} in {language}");
+            assert_eq!(words(text, &[language]), 0, "{text:?} in {language}");
         }
-        assert_eq!(words("Oh, I don't know.", Some("English")), 3);
-        assert_eq!(words("あ、そうか。", Some("Japanese")), 3);
-        assert_eq!(words("开。", Some("Cantonese")), 1);
-        assert_eq!(words("아, 그래 나게.", Some("Korean")), 2);
-        // A filler is one in its own language only; a language without a
-        // list counts every word.
-        assert_eq!(words("嗯。", Some("English")), 1);
-        assert_eq!(words("Hmm.", None), 1);
+        assert_eq!(words("Oh, I don't know.", &["English"]), 3);
+        assert_eq!(words("あ、そうか。", &["Japanese"]), 3);
+        assert_eq!(words("开。", &["Cantonese"]), 1);
+        assert_eq!(words("아, 그래 나게.", &["Korean"]), 2);
+        // A language without a list counts every word.
+        assert_eq!(words("Hmm.", &[]), 1);
+    }
+
+    /// Review of rule 2, P1-1: a token is a filler only as ONE filler said
+    /// once or over again ("haha", "うんうん"); fillers mixed in one token
+    /// only in Han, where each is one character ("啊哈"). Mixed, short
+    /// fillers spelled real words ("Mum!" was "m" + "u" + "m"). Real one-word
+    /// lines of every language with a list (the review's probe,
+    /// E:\ml-tools\rillio-review-rule2).
+    #[test]
+    fn real_one_word_lines_are_words_in_every_listed_language() {
+        use crate::fillers::words;
+        let lines = [
+            ("English", &["Mum!", "Show!", "Shower.", "Ham.", "Hash.", "Sheer.", "Shah.", "Mower.", "Meh.", "No.", "Oops.", "Hey!"][..]),
+            ("Japanese", &["あほ！", "アホ！", "へん！", "ほん。", "うえ！", "あう。", "おう！", "ほお。", "ね。", "はい。"][..]),
+            ("Chinese", &["好啊。", "走呀！", "对。"][..]),
+            ("Cantonese", &["係。", "唔。", "开。"][..]),
+            ("Korean", &["우아!", "네.", "난초"][..]),
+            ("Spanish", &["No.", "Sí."][..]),
+            ("French", &["Ouais.", "Non."][..]),
+            ("German", &["Ja.", "Ach so.", "Nein."][..]),
+            ("Portuguese", &["Sim.", "Não."][..]),
+            ("Italian", &["Sì.", "No."][..]),
+            ("Russian", &["Мама!", "Мам!", "Хам!", "Мох.", "Ого!", "Да."][..]),
+        ];
+        for (language, texts) in lines {
+            for text in texts {
+                assert!(words(text, &[language]) >= 1, "{text:?} in {language} counted no word");
+            }
+        }
+        // Laughs and cries said over again, by name.
+        for (text, language) in [("あはは", "Japanese"), ("えへへ", "Japanese"), ("うふふ", "Japanese"), ("うわあああ！", "Japanese"), ("하아...", "Korean"), ("HAHAHA!", "English")] {
+            assert_eq!(words(text, &[language]), 0, "{text:?} in {language}");
+        }
+    }
+
+    /// Review of rule 2, P2-1: an answer is never a filler, whatever the
+    /// viewer's setting for fillers: "ええ" (polite yes) is not "え" held,
+    /// "ううん" is no. 응 and うん stay fillers: Michael named both (rule 2,
+    /// "嗯, うん, 응"), and the official subtitles of Tomb Raider King leave
+    /// out every うん the replay heard alone.
+    #[test]
+    fn answers_are_words() {
+        use crate::fillers::words;
+        for (text, language) in [
+            ("ええ。", "Japanese"),
+            ("ううん。", "Japanese"),
+            ("まあまあ。", "Japanese"),
+            ("Uh-uh.", "English"),
+            ("Mm-hmm.", "English"),
+            ("Uh-huh.", "English"),
+            ("Mhm.", "English"),
+            ("Ага.", "Russian"),
+            ("угу", "Russian"),
+        ] {
+            assert_eq!(words(text, &[language]), 1, "{text:?} in {language}");
+        }
+        assert_eq!(words("응.", &["Korean"]), 0);
+        assert_eq!(words("うん。", &["Japanese"]), 0);
+    }
+
+    /// Review of rule 2, P2-2 and P3: small kana read as their full size, a
+    /// small tsu anywhere is a catch of breath, halfwidth and fullwidth
+    /// forms read as their plain ones (NFKC), and the sounds the review
+    /// found missing are listed.
+    #[test]
+    fn spellings_of_fillers_read_as_the_filler() {
+        use crate::fillers::words;
+        for (text, language) in [
+            ("はぁ…", "Japanese"),
+            ("へぇ", "Japanese"),
+            ("ふぅ。", "Japanese"),
+            ("あぁ。", "Japanese"),
+            ("えぇ？", "Japanese"),
+            ("ひぃ！", "Japanese"),
+            ("あっあっ", "Japanese"),
+            ("えーっと…", "Japanese"),
+            ("ｳﾝ", "Japanese"),
+            ("ｱｰ", "Japanese"),
+            ("Ｈｍｍ。", "English"),
+            ("ちっ", "Japanese"),
+            ("くっ", "Japanese"),
+            ("ぐっ", "Japanese"),
+            ("呜呜。", "Chinese"),
+            ("Pfft.", "English"),
+            ("흐음...", "Korean"),
+            ("후...", "Korean"),
+        ] {
+            assert_eq!(words(text, &[language]), 0, "{text:?} in {language}");
+        }
+    }
+
+    /// Review of rule 2, P3: whether a sample is wordless is read with the
+    /// language the model named AND the track's, and a token all in Han with
+    /// the Chinese list too: "Hmm." the model named Chinese on an English
+    /// track, or "嗯。" it named Japanese, says nothing of a language.
+    #[test]
+    fn wordless_evidence_is_read_with_the_named_and_the_tracks_fillers() {
+        assert!(!has_words("Hmm.", &["Chinese", "English"]));
+        assert!(!has_words("嗯。", &["Japanese"]));
+        assert!(!has_words("（笑）", &["Japanese"]), "a fullwidth bracketed marker is not a line");
+        let mut inner = Inner::default();
+        inner.tagged(Some("eng"));
+        inner.heard(&asr::Heard { language: Some("Chinese".into()), text: "Hmm.".into() }, 0);
+        inner.heard(&asr::Heard { language: Some("Japanese".into()), text: "嗯。".into() }, TAG_TRIAL_STEP_MS);
+        assert!(inner.trial.is_empty(), "trial {:?}", inner.trial);
     }
 
     /// The tag holds when it is not overruled by a clear majority of its
@@ -2208,6 +2318,9 @@ mod tests {
         let english = AudioTrack::new(1).unwrap();
         let older = Cache { segmentation: 2, ..saved(CACHE_FORMAT, Some(1)) };
         assert_eq!(older.mismatch(english, "m"), Some("different chunking, model or segmentation"));
+        // Review of rule 2, P3: the segmentation before this build's too.
+        let previous = Cache { segmentation: SEGMENTATION - 1, ..saved(CACHE_FORMAT, Some(1)) };
+        assert_eq!(previous.mismatch(english, "m"), Some("different chunking, model or segmentation"));
     }
 
     /// A transcript 0.1.55 saved (segmentation 3: cues already held for
