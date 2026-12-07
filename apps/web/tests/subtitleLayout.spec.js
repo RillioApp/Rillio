@@ -529,6 +529,22 @@ describe('subtitle layout: any input comes out in order', () => {
         for (const cue of tight) expect(cue.endMs - cue.startMs).toBeGreaterThan(300);
     });
 
+    it('drops a malformed sentence loudly and lays out the rest', () => {
+        // Review round 4: one malformed sentence threw, and every sentence
+        // after it was never shown again.
+        const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            const dropped = [];
+            const bad = { startMs: Number.NaN, endMs: 2000, text: 'Broken.', onsets: [] };
+            const cues = lay([sentence(0, 1500, 'Before it.'), bad, sentence(3000, 4500, 'After it.'), null], {}, { onDropped: (s) => dropped.push(s) });
+            expect(cues.map((cue) => cue.text)).toEqual(['Before it.', 'After it.']);
+            expect(dropped).toEqual([bad, null]);
+            expect(error).toHaveBeenCalledWith(expect.stringMatching(/dropped a malformed sentence.*Broken\./));
+        } finally {
+            error.mockRestore();
+        }
+    });
+
     it('two sentences heard from the same moment come out one after the other', () => {
         const cues = lay([sentence(1000, 2000, 'Alpha.'), sentence(1000, 3000, 'Beta.')]);
         expectOrdered(cues);

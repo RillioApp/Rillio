@@ -224,13 +224,8 @@ const checkFit = (fit) => {
     return fit;
 };
 
-const checkSentence = (sentence) => {
-    const ok = sentence && isTime(sentence.startMs) && isTime(sentence.endMs) && isString(sentence.text) &&
-        Array.isArray(sentence.onsets) && sentence.onsets.every(isTime);
-    if (!ok) {
-        throw new Error(`subtitleLayout: not a sentence: ${JSON.stringify(sentence)}`);
-    }
-};
+const isSentence = (sentence) => Boolean(sentence) && isTime(sentence.startMs) && isTime(sentence.endMs) &&
+    isString(sentence.text) && Array.isArray(sentence.onsets) && sentence.onsets.every(isTime);
 
 /**
  * The script a sentence is laid out in (SCRIPTS' keys): a track whose
@@ -619,12 +614,13 @@ const mergeParts = (a, b) => {
  * @param {Iterable<{ startMs: number, endMs: number, text: string, onsets: number[] }>} sentences
  *   what the shell recognized (transcribe.rs `Sentence`), in any order
  * @param {{ readingSpeed: 'slow' | 'standard' | 'fast', lineLength: number, lines: number }} settings
- * @param {{ language?: string | null, frameRate?: number | null, fit?: { room: number, measure: (text: string) => number } | null, cache?: object | null }} [options]
+ * @param {{ language?: string | null, frameRate?: number | null, fit?: { room: number, measure: (text: string) => number } | null, cache?: object | null, onDropped?: (sentence: unknown) => void }} [options]
  *   the language shown (its break rules), the video's frame rate (the gap),
  *   the box on screen: the width a line may take and a text's width in the
  *   cue's font, px (a line of two or more words is never wider; null: the
  *   viewer's line length alone); `cache`: a createLayoutCache() kept
- *   between layouts of a growing track
+ *   between layouts of a growing track; `onDropped`: called with each
+ *   malformed sentence left out
  * @returns {{ startMs: number, endMs: number, text: string }[]} in order, never overlapping
  */
 const layoutTrack = (sentences, settings, options = {}) => {
@@ -633,8 +629,16 @@ const layoutTrack = (sentences, settings, options = {}) => {
     const fit = options.fit === undefined || options.fit === null ? null : checkFit(options.fit);
     const frameRate = isTime(options.frameRate) && options.frameRate > 0 ? options.frameRate : DEFAULT_FRAME_RATE;
     const gapMs = Math.round(GAP_FRAMES * 1000 / frameRate);
-    const sorted = [...sentences];
-    sorted.forEach(checkSentence);
+    // A malformed sentence is dropped, loudly (console.error naming it, and
+    // `onDropped` for the caller to count and show), and the rest are laid
+    // out: one bad sentence must not stop every one after it from showing
+    // (review round 4).
+    const sorted = [...sentences].filter((sentence) => {
+        if (isSentence(sentence)) return true;
+        console.error(`subtitleLayout: dropped a malformed sentence: ${JSON.stringify(sentence)}`);
+        if (typeof options.onDropped === 'function') options.onDropped(sentence);
+        return false;
+    });
     sorted.sort((a, b) => a.startMs - b.startMs);
     // A sentence's speech ends no later than the next one's starts: one
     // said over another (the recognizer heard two voices, or two regions
