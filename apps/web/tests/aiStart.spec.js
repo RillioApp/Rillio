@@ -2,7 +2,7 @@
 // refused start gives back, and what a refused series default falls back to.
 // Review 1 of 0.1.54: P2-2 and P3-1.
 
-const { createStartQueue, selectionToRestore, choiceForDefault } = require('../src/routes/Player/aiStart');
+const { createStartQueue, selectionToRestore, choiceForDefault, aiStillChosen } = require('../src/routes/Player/aiStart');
 
 const deferred = () => {
     let resolve;
@@ -69,6 +69,94 @@ describe('createStartQueue: one start at a time, the last one wins', () => {
         });
         await expect(queue.start({ audioTrack: 1 })).rejects.toThrow('boom');
         await expect(queue.start({ audioTrack: 2 })).resolves.toEqual({ superseded: false });
+    });
+});
+
+// Review 2 of 0.1.54, P3: a stop went to the shell at once, outside the queue,
+// so a start in flight or waiting could land AFTER the viewer's Off (AI saved
+// for the series over their last pick) or after they left the player (a worker
+// transcribing the old file on the GPU with nobody to stop it).
+describe('createStartQueue: a stop is ordered with the starts', () => {
+    it('a stop waits for the start in flight, then is sent; that start counts as overtaken', async () => {
+        const sent = [];
+        const first = deferred();
+        const queue = createStartQueue((args) => {
+            sent.push(`start ${args.audioTrack}`);
+            return first.promise;
+        }, () => {
+            sent.push('stop');
+            return Promise.resolve();
+        });
+        const a = queue.start({ audioTrack: 1 });
+        await flush();
+        const stopped = queue.stop();
+        await flush();
+        expect(sent).toEqual(['start 1']);
+        first.resolve();
+        await expect(a).resolves.toEqual({ superseded: true });
+        await stopped;
+        expect(sent).toEqual(['start 1', 'stop']);
+    });
+
+    it('a stop clears a waiting start: it is never sent', async () => {
+        const sent = [];
+        const first = deferred();
+        const queue = createStartQueue((args) => {
+            sent.push(`start ${args.audioTrack}`);
+            return args.audioTrack === 1 ? first.promise : Promise.resolve();
+        }, () => {
+            sent.push('stop');
+            return Promise.resolve();
+        });
+        const a = queue.start({ audioTrack: 1 });
+        const b = queue.start({ audioTrack: 2 });
+        const stopped = queue.stop();
+        first.resolve();
+        await expect(b).resolves.toEqual({ superseded: true });
+        await expect(a).resolves.toEqual({ superseded: true });
+        await stopped;
+        expect(sent).toEqual(['start 1', 'stop']);
+    });
+
+    it('a start after a stop still goes out, after the stop', async () => {
+        const sent = [];
+        const first = deferred();
+        const queue = createStartQueue((args) => {
+            sent.push(`start ${args.audioTrack}`);
+            return args.audioTrack === 1 ? first.promise : Promise.resolve();
+        }, () => {
+            sent.push('stop');
+            return Promise.resolve();
+        });
+        queue.start({ audioTrack: 1 });
+        queue.stop();
+        const c = queue.start({ audioTrack: 3 });
+        first.resolve();
+        await expect(c).resolves.toEqual({ superseded: false });
+        expect(sent).toEqual(['start 1', 'stop', 'start 3']);
+    });
+
+    it('with nothing in flight a stop is sent at once, and a refused stop is passed on', async () => {
+        const queue = createStartQueue(() => Promise.resolve(), () => Promise.reject(new Error('stop failed')));
+        await expect(queue.stop()).rejects.toThrow('stop failed');
+        await expect(queue.start({ audioTrack: 1 })).resolves.toEqual({ superseded: false });
+    });
+});
+
+describe('aiStillChosen: an accepted start saves AI for the series only if AI is still the pick', () => {
+    const from = { embedded: null, extra: null };
+
+    it('yes while the AI track is selected, or its selection is still on the way', () => {
+        expect(aiStillChosen({ current: { embedded: null, extra: 'GENERATED' }, from, generatedId: 'GENERATED', picksSince: 0 })).toBe(true);
+        expect(aiStillChosen({ current: from, from, generatedId: 'GENERATED', picksSince: 0 })).toBe(true);
+    });
+
+    it('no once the viewer picked another track', () => {
+        expect(aiStillChosen({ current: { embedded: 'EMBEDDED_2', extra: null }, from, generatedId: 'GENERATED', picksSince: 1 })).toBe(false);
+    });
+
+    it('no once the viewer picked Off again, though Off is also what was selected before', () => {
+        expect(aiStillChosen({ current: from, from, generatedId: 'GENERATED', picksSince: 1 })).toBe(false);
     });
 });
 

@@ -20,7 +20,7 @@ import type {
 const { describeTrack, readChoice, decideDefault, mayAutoGenerate, trackLanguage, OFF } = require('./subtitleChoice');
 // Starting AI subtitles: start order, what a refusal gives back, and the
 // default's fallback (jest-covered in tests/aiStart.spec.js).
-const { createStartQueue, selectionToRestore, choiceForDefault } = require('./aiStart');
+const { createStartQueue, selectionToRestore, choiceForDefault, aiStillChosen } = require('./aiStart');
 
 // What the shell's `subtitles_autosync` command answers (src-tauri autosync.rs).
 type AutoSyncOutcome =
@@ -169,6 +169,23 @@ const useSubtitles = ({
     // the first lines are still coming reads as "stop", not as "waiting".
     const selectGeneratedWhenReady = useRef(false);
     const pendingFrom = useRef<{ embedded: string | null, extra: string | null }>({ embedded: null, extra: null });
+    // Explicit picks of another track (or Off) so far: an AI start accepted
+    // after one must not save AI for the series (aiStillChosen).
+    const explicitPicks = useRef(0);
+    // stopGenerate, for the explicit picks declared above it.
+    const stopGenerateRef = useRef<() => void>(() => {});
+    // An explicit pick of another track or Off while the AI selection is
+    // still on the way: that pick is the viewer's last word, so the start
+    // stops here (its selection would otherwise land over the pick with the
+    // first lines). Once the AI track was seen selected, the
+    // stop-on-other-track effect below does this.
+    const pickedOtherTrack = useCallback(() => {
+        explicitPicks.current += 1;
+        if (selectGeneratedWhenReady.current) {
+            selectGeneratedWhenReady.current = false;
+            stopGenerateRef.current();
+        }
+    }, []);
 
     videoRef.current = video;
     settingsRef.current = settings;
@@ -234,6 +251,7 @@ const useSubtitles = ({
     // for this very source; and the series choice, by traits, which the core
     // carries to the next episodes whatever they play from.
     const rememberTrack = useCallback((track: SubtitleTrack, embedded: boolean) => {
+        if (track.id !== GENERATED_TRACK_ID) pickedOtherTrack();
         lastSelectedTrack.current = { id: track.id, embedded };
         streamStateChanged({
             subtitleTrack: {
@@ -243,14 +261,15 @@ const useSubtitles = ({
             },
             subtitleChoice: describeTrack(track, embedded),
         });
-    }, [streamStateChanged]);
+    }, [pickedOtherTrack, streamStateChanged]);
 
     // "No subtitles" is a choice too, remembered for the series as off (it
     // used to clear the record, which read back as "no choice" and brought
     // the default language back on the next episode).
     const rememberOff = useCallback(() => {
+        pickedOtherTrack();
         streamStateChanged({ subtitleTrack: null, subtitleChoice: OFF });
-    }, [streamStateChanged]);
+    }, [pickedOtherTrack, streamStateChanged]);
 
     const disableSubtitles = useCallback(() => {
         defaultTrackSelected.current = true;
@@ -404,15 +423,29 @@ const useSubtitles = ({
     // after the yes, while it downloads, until they hide it).
     const [modelRequest, setModelRequest] = useState<AiModelsRequest | null>(null);
 
+    // Starts and stops reach the shell one at a time, in order, the newest
+    // start winning; a stop clears a start still waiting (aiStart.js).
+    const startQueue = useRef<{
+        start: (args: object) => Promise<{ superseded: boolean }>,
+        stop: () => Promise<unknown>,
+    } | null>(null);
+    if (startQueue.current === null) {
+        startQueue.current = createStartQueue(
+            (args: object) => getTauri().core.invoke('subtitles_generate_start', args),
+            () => getTauri().core.invoke('subtitles_generate_stop'),
+        );
+    }
+
     const stopGenerate = useCallback(() => {
         const tauri = getTauri();
         if (tauri?.core?.invoke && generateRef.current.state !== 'idle') {
-            tauri.core.invoke('subtitles_generate_stop').catch((error: unknown) => {
+            startQueue.current!.stop().catch((error: unknown) => {
                 console.error('subtitles_generate_stop failed', error);
             });
         }
         setGenerate((current) => ({ ...current, state: 'idle', progress: null, detail: null }));
     }, []);
+    stopGenerateRef.current = stopGenerate;
 
     // An explicit AI pick is remembered for the series: "AI" and the audio
     // language of the variant (an automatic start records nothing). Only once
@@ -423,12 +456,6 @@ const useSubtitles = ({
         streamStateChanged({ subtitleTrack: null, subtitleChoice: aiChoice(videoRef.current.state.audioTracks, aid) });
     }, [streamStateChanged]);
 
-    // Starts reach the shell one at a time, the newest winning (aiStart.js).
-    const startQueue = useRef<{ start: (args: object) => Promise<{ superseded: boolean }> } | null>(null);
-    if (startQueue.current === null) {
-        startQueue.current = createStartQueue((args: object) => getTauri().core.invoke('subtitles_generate_start', args));
-    }
-
     // This episode's series AI default was refused: the default decision then
     // reads the AI choice as none and falls back to the language default.
     const [aiDefaultRefused, setAiDefaultRefused] = useState(false);
@@ -438,7 +465,7 @@ const useSubtitles = ({
     // `manual`: the viewer picked AI (an auto-start never asks about the
     // download, it just does not start). `download`: the viewer said yes to
     // the model download. `onAccepted` / `onRefused`: the shell's answer, for
-    // the newest start only.
+    // the newest start only (`onAccepted` only while AI is still the pick).
     const startGenerate = useCallback(({ manual, download = false, onAccepted, onRefused }: {
         manual: boolean,
         download?: boolean,
@@ -484,8 +511,21 @@ const useSubtitles = ({
                 videoRef.current.setExtraSubtitlesTrack(null);
             }
         };
+        const picksAtStart = explicitPicks.current;
         startQueue.current!.start({ url, audioTrack, download }).then(({ superseded }) => {
-            if (!superseded) onAccepted?.();
+            if (superseded) return;
+            // Accepted: AI is saved for the series only if it is still the
+            // viewer's pick (they may have picked Off or a track meanwhile).
+            const still = aiStillChosen({
+                current: {
+                    embedded: videoRef.current.state.selectedSubtitlesTrackId,
+                    extra: videoRef.current.state.selectedExtraSubtitlesTrackId,
+                },
+                from,
+                generatedId: GENERATED_TRACK_ID,
+                picksSince: explicitPicks.current - picksAtStart,
+            });
+            if (still) onAccepted?.();
         }, (error: unknown) => {
             restore();
             onRefused?.();

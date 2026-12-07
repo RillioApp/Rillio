@@ -12,40 +12,87 @@
 // and the outcome of a start that was overtaken while in flight is not acted
 // on ({ superseded: true }). Only the newest start's answer counts: accepted
 // ({ superseded: false }) or refused (the promise rejects with the refusal).
-const createStartQueue = (send) => {
+//
+// A STOP GOES THROUGH THE SAME LINE. Sent on its own it could reach the shell
+// before a start in flight or waiting, which then landed after the viewer's
+// Off (AI saved for the series over their last pick) or after they left the
+// player (a worker transcribing the old file with nobody left to stop it).
+// So a stop clears the waiting start (never sent), waits for the start in
+// flight (whose outcome then counts as overtaken), and is sent next. A start
+// made after the stop still goes out, after it. `stop()` settles with the
+// stop's own answer.
+const createStartQueue = (sendStart, sendStop) => {
     let busy = false;
-    let pending = null;
+    // In sending order: at most one stop, then at most one start.
+    let pendingStop = null;
+    let pendingStart = null;
+    const overtaken = () => pendingStop !== null || pendingStart !== null;
+    const runStart = (job) => Promise.resolve()
+        .then(() => sendStart(job.args))
+        .then(
+            () => {
+                job.resolve({ superseded: overtaken() });
+            },
+            (error) => {
+                if (overtaken()) {
+                    console.warn('subtitles: a start overtaken by a newer one was refused', error);
+                    job.resolve({ superseded: true });
+                } else {
+                    job.reject(error);
+                }
+            },
+        );
+    const runStop = (job) => Promise.resolve()
+        .then(() => sendStop())
+        .then(job.resolve, job.reject);
     const runNext = () => {
-        if (pending === null) {
+        let run;
+        if (pendingStop !== null) {
+            const job = pendingStop;
+            pendingStop = null;
+            run = () => runStop(job);
+        } else if (pendingStart !== null) {
+            const job = pendingStart;
+            pendingStart = null;
+            run = () => runStart(job);
+        } else {
             busy = false;
             return;
         }
         busy = true;
-        const job = pending;
-        pending = null;
-        Promise.resolve()
-            .then(() => send(job.args))
-            .then(
-                () => {
-                    job.resolve({ superseded: pending !== null });
-                },
-                (error) => {
-                    if (pending !== null) {
-                        console.warn('subtitles: a start overtaken by a newer one was refused', error);
-                        job.resolve({ superseded: true });
-                    } else {
-                        job.reject(error);
-                    }
-                },
-            )
-            .then(runNext);
+        run().then(runNext);
     };
     const start = (args) => new Promise((resolve, reject) => {
-        if (pending !== null) pending.resolve({ superseded: true });
-        pending = { args, resolve, reject };
+        if (pendingStart !== null) pendingStart.resolve({ superseded: true });
+        pendingStart = { args, resolve, reject };
         if (!busy) runNext();
     });
-    return { start };
+    const stop = () => new Promise((resolve, reject) => {
+        if (pendingStart !== null) pendingStart.resolve({ superseded: true });
+        pendingStart = null;
+        if (pendingStop !== null) {
+            // One stop already waits: this one settles with it.
+            const waiting = pendingStop;
+            pendingStop = {
+                resolve: (value) => { waiting.resolve(value); resolve(value); },
+                reject: (error) => { waiting.reject(error); reject(error); },
+            };
+        } else {
+            pendingStop = { resolve, reject };
+        }
+        if (!busy) runNext();
+    });
+    return { start, stop };
+};
+
+// Whether an ACCEPTED start may save AI for the series: only while AI is still
+// the viewer's pick. The AI track is selected, or its selection is still on
+// the way (the current selection is still `from`) AND the viewer made no
+// explicit pick since the start (`picksSince`): picking Off again leaves the
+// selection equal to `from` too, and that Off is their last word.
+const aiStillChosen = ({ current, from, generatedId, picksSince }) => {
+    if (picksSince > 0) return false;
+    return current.extra === generatedId || (current.embedded === from.embedded && current.extra === from.extra);
 };
 
 // What a refused start gives back: the selection from before the AI pick
@@ -65,4 +112,4 @@ const selectionToRestore = ({ current, from, generatedId }) => {
 const choiceForDefault = (choice, aiRefused) =>
     aiRefused && choice !== null && choice !== undefined && choice.kind === 'ai' ? null : choice;
 
-module.exports = { createStartQueue, selectionToRestore, choiceForDefault };
+module.exports = { createStartQueue, selectionToRestore, choiceForDefault, aiStillChosen };
