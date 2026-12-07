@@ -9,7 +9,7 @@ import { serverFetch } from 'rillio/common/serverFetch';
 // "Download to cache": ask the local streaming server to fetch a torrent
 // stream in the background and PIN it (the cache sweeper never evicts pinned
 // torrents) - watch-later without having to stream it now. Returns a callback
-// that accepts a stream-like object ({ infoHash, fileIdx? }). It answers null
+// that accepts a stream-like object ({ infoHash, fileIdx?, fileMustInclude? }). It answers null
 // when it could not act (not a torrent stream / no server), otherwise a
 // promise of the file the server fetches, rejected with the reason when the
 // request failed. `quiet` leaves the started/failed toasts to the caller (the
@@ -39,9 +39,14 @@ const useCacheDownload = () => {
             });
             return null;
         }
-        const body: { infoHash: string; fileIdx?: number } = { infoHash: stream.infoHash };
+        const body: { infoHash: string; fileIdx?: number; fileMustInclude?: string[] } = { infoHash: stream.infoHash };
         if (typeof stream.fileIdx === 'number') {
             body.fileIdx = stream.fileIdx;
+        }
+        // The player's `?f=`: a season-pack stream with no index names its
+        // episode's file this way, and the server resolves it as a play does.
+        if (Array.isArray(stream.fileMustInclude) && stream.fileMustInclude.length > 0) {
+            body.fileMustInclude = stream.fileMustInclude.filter((pattern: unknown) => typeof pattern === 'string');
         }
         return serverFetch(new URL('cache/download', serverUrl), {
             method: 'POST',
