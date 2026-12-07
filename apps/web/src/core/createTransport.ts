@@ -1,6 +1,6 @@
 import Bridge from '@rillio/core-web/bridge';
 import { getItem, setItem, removeItem } from 'rillio/common/profileStorage';
-import { DEFAULT_SERVER_ORIGIN, getServerUrl, isServerUrlReady, subscribeServerUrl } from 'rillio/common/serverAddress';
+import { getServerUrl, isServerUrlReady, subscribeServerUrl } from 'rillio/common/serverAddress';
 import { isShell } from 'rillio/common/Platform/shell/isShell';
 
 // The wasm core's storage RPC resolves ['rillioStorage', ...] on window (see
@@ -51,11 +51,12 @@ const reloadStreamingServerIfProbeFailed = (): void => {
 const pushServerUrl = (url: string): void => {
     bridge.call(['setStreamingServerUrl'], [url])
         .then(() => {
-            // Only a boot whose real address DIFFERS from the symbolic one can
-            // have had its first probe fail at the gate. The check waits for
-            // the rewrite to be in place (this then-chain), so a re-probe goes
-            // to the real port.
-            if (url.replace(/\/+$/, '') !== DEFAULT_SERVER_ORIGIN) reloadStreamingServerIfProbeFailed();
+            // Whatever the address, 11470 included: the gate can fail a probe
+            // by its timeout on any boot (an engine that binds late), and the
+            // reload still happens only if the probe did fail. The check waits
+            // for the rewrite to be in place (this then-chain), so a re-probe
+            // goes to the real port.
+            reloadStreamingServerIfProbeFailed();
         })
         .catch((error: unknown) => console.error('createTransport: handing the server address to the core worker failed', error));
 };
