@@ -70,6 +70,58 @@ test('a bridge that never attaches is an error, not a silent drop', async () => 
     expect(errors.join('\n')).toMatch(/mpv-observe-prop/);
 });
 
+test('a bridge that attaches after a send gave up still carries the next send', async () => {
+    // A missed window fails THAT send loudly; it is not a verdict on the app's
+    // life. The next action waits on its own terms and goes out.
+    const { send, invoked, errors, attach } = setup({ waitMs: 1000 });
+    send('mpv-observe-prop', 'mpv-version');
+    jest.advanceTimersByTime(1000);
+    await flush();
+    expect(errors).toHaveLength(1);
+    attach();
+    send('mpv-observe-prop', 'mpv-version');
+    await flush();
+    expect(invoked).toEqual([['shell_send', 'mpv-observe-prop', ['mpv-version']]]);
+    expect(errors).toHaveLength(1);
+});
+
+test('each send waits its own full window, counted from when it was made', async () => {
+    const { send, invoked, errors, attach } = setup({ waitMs: 1000 });
+    send('first');
+    jest.advanceTimersByTime(900);
+    await flush();
+    send('second');
+    jest.advanceTimersByTime(100);
+    await flush();
+    // `first` gave up at 1000 ms; `second`, made at 900 ms, waits until 1900.
+    expect(errors.join('\n')).toMatch(/first/);
+    expect(errors.join('\n')).not.toMatch(/second/);
+    jest.advanceTimersByTime(500);
+    await flush();
+    attach();
+    jest.advanceTimersByTime(10);
+    await flush();
+    expect(invoked).toEqual([['shell_send', 'second', []]]);
+    expect(errors).toHaveLength(1);
+});
+
+test('sends that wait on a late bridge still go out in the order they were made', async () => {
+    const { send, invoked, errors, attach } = setup({ waitMs: 1000 });
+    send('lost');
+    jest.advanceTimersByTime(1000);
+    await flush();
+    send('a');
+    send('b');
+    send('c');
+    jest.advanceTimersByTime(300);
+    await flush();
+    attach();
+    jest.advanceTimersByTime(10);
+    await flush();
+    expect(invoked.map(([, method]) => method)).toEqual(['a', 'b', 'c']);
+    expect(errors).toHaveLength(1);
+});
+
 test('outside the shell (the legacy WebView host) sends still post', async () => {
     const { send, posted, invoked } = setup({ inShell: false });
     send('app-ready');

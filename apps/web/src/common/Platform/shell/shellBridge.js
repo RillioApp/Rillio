@@ -9,8 +9,14 @@
 // A send made before the Tauri API had attached used to go there, and the
 // player channel sends its mpv observes ONCE: that player then waited for
 // mpv's version for good. So a send waits for the API (it is normally there
-// before the first send), and a bridge that never comes is an error naming
-// what was not sent, not a silent drop.
+// before the first send), and a send the bridge never comes for is an error
+// naming what was not sent, not a silent drop.
+//
+// EACH SEND WAITS ON ITS OWN TERMS: its window runs from when it was made, and
+// a send that missed its window fails alone. The bridge is looked for again on
+// every send, so a bridge that attaches late carries the next action; one
+// missed window is not a verdict on the app's life (it used to be: the first
+// failed wait was kept, and every send after it failed until a restart).
 //
 // Outside the shell (the legacy WebView host) sends still post the old
 // INVOKE_METHOD message.
@@ -20,33 +26,46 @@ const INVOKE_METHOD = 6;
 // `inShell()`: running inside the Tauri shell (its internals are injected
 // before any page script). `getApi()`: the Tauri JS API once attached.
 const createShellSend = ({ inShell, getApi, postMessage, onError, waitMs = 10000, pollMs = 10 }) => {
-    let bridge = null;
-    const tauriBridge = () => {
-        if (bridge === null) {
-            bridge = new Promise((resolve, reject) => {
-                const started = Date.now();
-                const poll = () => {
-                    const api = getApi();
-                    if (api && api.core && typeof api.core.invoke === 'function') {
-                        resolve(api);
-                        return;
-                    }
-                    if (Date.now() - started >= waitMs) {
-                        reject(new Error(`the Tauri API did not attach within ${waitMs} ms`));
-                        return;
-                    }
-                    setTimeout(poll, pollMs);
-                };
-                poll();
-            });
+    // Sends waiting for the bridge, oldest first: { method, args, deadline }.
+    // FIFO keeps them in the order they were made, and since every send gets
+    // the same window, the deadlines grow along the queue too.
+    const waiting = [];
+    let poll = null;
+    const readyApi = () => {
+        const api = getApi();
+        return api && api.core && typeof api.core.invoke === 'function' ? api : null;
+    };
+    const invoke = (api, { method, args }) => {
+        try {
+            Promise.resolve(api.core.invoke('shell_send', { method, args }))
+                .catch((error) => onError('Shell', 'shell_send failed', method, error));
+        } catch (error) {
+            onError('Shell', 'shell_send failed', method, error);
         }
-        return bridge;
+    };
+    const pump = () => {
+        poll = null;
+        const api = readyApi();
+        while (waiting.length > 0) {
+            if (api !== null) {
+                invoke(api, waiting.shift());
+            } else if (Date.now() >= waiting[0].deadline) {
+                const { method } = waiting.shift();
+                onError('Shell', 'shell_send failed', method, new Error(`the Tauri API did not attach within ${waitMs} ms of this send`));
+            } else {
+                break;
+            }
+        }
+        if (waiting.length > 0 && poll === null) {
+            poll = setTimeout(pump, pollMs);
+        }
     };
     return (method, ...args) => {
         if (inShell()) {
-            tauriBridge()
-                .then((api) => api.core.invoke('shell_send', { method, args }))
-                .catch((error) => onError('Shell', 'shell_send failed', method, error));
+            waiting.push({ method, args, deadline: Date.now() + waitMs });
+            if (poll === null) {
+                pump();
+            }
             return;
         }
         try {
