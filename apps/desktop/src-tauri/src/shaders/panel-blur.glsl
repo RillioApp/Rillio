@@ -418,6 +418,32 @@ float rillio_sd_panels(vec2 p, vec2 size) {
     return d;
 }
 
+// How much of the blur survives at p, 1 everywhere except where a panel runs
+// past the edge of the VIDEO RECTANGLE into a letterbox/pillarbox bar. The bar
+// is not part of OUTPUT, so mpv paints it plain black, and a blur that stayed at
+// full strength up to the video's edge met that black in a hard vertical (or
+// horizontal) line partway across the panel. A real blur of the whole picture
+// would have bled the bar's black into the video there, so the blur fades to
+// black over one blur radius as it reaches an edge a panel crosses. Edges no
+// panel crosses (a drawer flush with an unbarred window edge) are untouched,
+// with one output pixel of slack for the float maths of the rect conversion.
+float rillio_bar_fade(vec2 p, vec2 size) {
+    float f = 1.0;
+    vec2 slack = 1.0 / size;
+    for (int i = 0; i < MAX_RECTS; i++) {
+        if (float(i) >= count) break;
+        vec4 r = rillio_rect(i);
+        vec2 half_size = r.zw * 0.5 * size;
+        vec2 center = (r.xy + r.zw * 0.5) * size;
+        if (rillio_sd_rrect(p, center, half_size, rillio_corner(i)) > 0.5) continue;
+        if (r.x < -slack.x) f = min(f, smoothstep(0.0, radius, p.x));
+        if (r.x + r.z > 1.0 + slack.x) f = min(f, smoothstep(0.0, radius, size.x - p.x));
+        if (r.y < -slack.y) f = min(f, smoothstep(0.0, radius, p.y));
+        if (r.y + r.w > 1.0 + slack.y) f = min(f, smoothstep(0.0, radius, size.y - p.y));
+    }
+    return f;
+}
+
 vec4 hook()
 {
     vec2 p = HOOKED_pos * HOOKED_size;
@@ -434,6 +460,7 @@ vec4 hook()
     if (debug > 0.0) {
         blurred = vec4(1.0, 0.0, 1.0, 1.0);
     }
+    blurred.rgb *= rillio_bar_fade(p, HOOKED_size);
 
     // A 1px feather across the panel's own edge. The web panel is drawn over
     // this boundary with the same rounded rect, and any subpixel disagreement
