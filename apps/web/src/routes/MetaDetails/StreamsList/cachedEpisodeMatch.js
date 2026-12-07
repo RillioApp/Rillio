@@ -33,6 +33,7 @@
 // useCachedStreams does the fetching around it.
 
 const { parseEpisode } = require('../../../common/releaseParse');
+const { onDisk } = require('../../../common/cachedFileBytes');
 
 const lower = (value) => (typeof value === 'string' ? value.toLowerCase() : null);
 
@@ -149,6 +150,8 @@ const movieOffer = (entry, files, view) => {
         fileIdx,
         downloaded: file ? file.downloaded : entry.downloaded,
         total: file ? file.length : entry.total,
+        // Without a file listing, the torrent's selection is the movie.
+        selected: file ? file.selected === true : true,
         state: entry.state,
         meta: ownMeta ?? pageMeta(view, streams, fileIdx),
         playHref: fileIdx === undefined ? null : hrefFor(streams, fileIdx),
@@ -171,7 +174,10 @@ const episodeOffer = (entry, files, view) => {
         .sort((a, b) => b.length - a.length)[0];
     const file = byStream ?? byRecord ?? byName;
     if (file === undefined) return null;
-    if (!file.selected && !(file.downloaded > 0)) return null;
+    // Selected (downloading or queued), or its own bytes on disk: an
+    // unselected file holding only the shared pieces its neighbour's
+    // download credited to it is not (common/cachedFileBytes).
+    if (!file.selected && !onDisk(file)) return null;
 
     return {
         infoHash: entry.infoHash,
@@ -179,6 +185,7 @@ const episodeOffer = (entry, files, view) => {
         fileIdx: file.index,
         downloaded: file.downloaded,
         total: file.length,
+        selected: file.selected === true,
         state: entry.state,
         // Re-aimed at the viewed episode, so the player deep link opens this
         // episode (and its library progress), not the one first recorded.
@@ -206,9 +213,10 @@ const episodeOffer = (entry, files, view) => {
  * metaTransportUrl } of the title on screen, for torrents with no sidecar of
  * this title.
  *
- * Returns { infoHash, name, fileIdx, downloaded, total, state, meta, playHref }
- * per offer: fileIdx is the file to play, downloaded/total are that file's
- * (the torrent's selection for a movie), meta builds the player deep link,
+ * Returns { infoHash, name, fileIdx, downloaded, total, selected, state, meta,
+ * playHref } per offer: fileIdx is the file to play, downloaded/total are that
+ * file's (the torrent's selection for a movie), selected whether the engine is
+ * fetching it, meta builds the player deep link,
  * and playHref, when set, is an addon's own deep link for exactly that file.
  */
 const matchCachedEpisode = ({ entries, filesByHash, metaId, videoId, season, episode, addonStreams, page }) => {

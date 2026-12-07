@@ -14,6 +14,7 @@ type CoreTransport = {
     encodeStream: (stream: Stream) => Promise<string>,
     decodeStream: (stream: string) => Promise<Stream>,
     bingeMatch: (anchor: Stream, candidates: object[]) => Promise<number | null>,
+    addonStreams: (transportUrl: string, type: string, id: string) => Promise<Stream[]>,
 };
 
 type CoreStateListener = (models: string[]) => void;

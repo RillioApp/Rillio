@@ -97,6 +97,13 @@ const createTransport = (): CoreTransport => {
         return bridge.call(['bingeMatch'], [anchor, candidates]);
     };
 
+    // An addon's streams for one video, fetched and read by the core as the
+    // streams page gets them, loaded into no model (crates/core-web
+    // addon_streams).
+    const addonStreams = (transportUrl: string, type: string, id: string): Promise<Stream[]> => {
+        return bridge.call(['addonStreams'], [transportUrl, type, id]);
+    };
+
     return {
         init,
         getState,
@@ -104,6 +111,7 @@ const createTransport = (): CoreTransport => {
         encodeStream,
         decodeStream,
         bingeMatch,
+        addonStreams,
     };
 };
 

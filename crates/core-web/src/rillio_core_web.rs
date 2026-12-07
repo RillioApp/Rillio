@@ -8,7 +8,9 @@ use tracing::{error, info, Level};
 use tracing_wasm::WASMLayerConfigBuilder;
 use wasm_bindgen::{prelude::wasm_bindgen, JsValue, UnwrapThrowExt};
 
+use rillio_core::addon_transport::AddonTransport;
 use rillio_core::{
+    constants::STREAM_RESOURCE_NAME,
     constants::{
         LIBRARY_RECENT_STORAGE_KEY, LIBRARY_STORAGE_KEY, NOTIFICATIONS_STORAGE_KEY,
         PROFILE_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STREAMING_SERVER_URLS_STORAGE_KEY,
@@ -17,6 +19,7 @@ use rillio_core::{
     models::common::Loadable,
     runtime::{msg::Action, Env, EnvError, Runtime, RuntimeAction},
     types::{
+        addon::{ResourcePath, ResourceResponse},
         library::LibraryBucket,
         notifications::NotificationsBucket,
         profile::Profile,
@@ -312,6 +315,36 @@ pub fn binge_match(anchor: JsValue, candidates: JsValue) -> Result<JsValue, JsVa
         })
         .map(|index| JsValue::from_f64(index as f64))
         .unwrap_or(JsValue::NULL))
+}
+
+/// An addon's streams for one video, fetched and read by the core exactly as
+/// the streams page gets them (Env::addon_transport: the HTTP transport, or
+/// the legacy one for a legacy addon; ResourceResponse::Streams drops a
+/// stream it cannot read), without loading them into any model: the episode
+/// list's Preload asks for another episode's streams while the page shows
+/// this one. Resolves the streams as the core serializes them.
+#[wasm_bindgen]
+pub async fn addon_streams(
+    transport_url: String,
+    r#type: String,
+    id: String,
+) -> Result<JsValue, JsValue> {
+    let transport_url: url::Url = transport_url.parse().map_err(|error| {
+        JsValue::from_str(&format!("addon_streams: not a transport url: {error}"))
+    })?;
+    let path = ResourcePath::without_extra(STREAM_RESOURCE_NAME, &r#type, &id);
+    let response = WebEnv::addon_transport(&transport_url)
+        .resource(&path)
+        .await
+        .map_err(|error| JsValue::from_str(&format!("addon_streams: {error}")))?;
+    match response {
+        ResourceResponse::Streams { streams } => {
+            Ok(<JsValue as JsValueSerdeExt>::from_serde(&streams).expect("JsValue from Streams"))
+        }
+        _ => Err(JsValue::from_str(
+            "addon_streams: the addon answered something other than streams",
+        )),
+    }
 }
 
 pub fn stringify(js_value: &JsValue) -> Option<String> {

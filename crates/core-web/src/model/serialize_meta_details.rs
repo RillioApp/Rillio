@@ -199,7 +199,8 @@ pub fn serialize_meta_details<E: Env + 'static>(
                         videos: meta_item
                             .videos
                             .iter()
-                            .map(|video| model::Video {
+                            .zip(ctx.streams.last_stream_items(meta_item))
+                            .map(|(video, last_stream_item)| model::Video {
                                 video,
                                 upcoming: meta_item.preview.behavior_hints.has_scheduled_videos
                                     && video.released > Some(E::now()),
@@ -224,9 +225,7 @@ pub fn serialize_meta_details<E: Env + 'static>(
                                     &ctx.profile.settings,
                                 ))
                                 .into_web_deep_links(),
-                                last_stream_info_hash: ctx
-                                    .streams
-                                    .last_stream_item(&video.id, meta_item)
+                                last_stream_info_hash: last_stream_item
                                     .and_then(|item| torrent_info_hash(&item.stream)),
                             })
                             .collect::<Vec<_>>(),
@@ -469,4 +468,62 @@ pub fn serialize_meta_details<E: Env + 'static>(
             .map(|item| &item.stream),
     })
     .expect("JsValue from model::MetaDetails")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model;
+    use rillio_core::{
+        deep_links::VideoDeepLinks,
+        types::resource::{Stream, Video},
+    };
+
+    // The web reads these by name (apps/web VideosList: lastStreamInfoHash on
+    // each video, bingeAnchor on the meta item); a rename here must fail a
+    // test, not the episode list's Preload in silence.
+    #[test]
+    fn the_preload_fields_serialize_under_the_names_the_web_reads() {
+        let video: Video = serde_json::from_value(serde_json::json!({ "id": "tt1:1:2" })).unwrap();
+        let serialized = serde_json::to_value(model::Video {
+            video: &video,
+            upcoming: false,
+            watched: false,
+            progress: None,
+            scheduled: false,
+            deep_links: VideoDeepLinks {
+                meta_details_videos: String::new(),
+                meta_details_streams: String::new(),
+                player: None,
+                external_player: None,
+            },
+            last_stream_info_hash: Some("ab".repeat(20)),
+        })
+        .unwrap();
+        assert_eq!(serialized["lastStreamInfoHash"], "ab".repeat(20));
+
+        let stream: Stream = serde_json::from_value(serde_json::json!({
+            "infoHash": "ab".repeat(20),
+            "fileIdx": 3,
+            "behaviorHints": { "bingeGroup": "addon|1080p" },
+        }))
+        .unwrap();
+        let video_id = "tt1:1:1".to_owned();
+        let transport_url: url::Url = "https://addon.example/manifest.json".parse().unwrap();
+        let anchor = serde_json::to_value(model::BingeAnchor {
+            video_id: &video_id,
+            stream: &stream,
+            stream_transport_url: &transport_url,
+        })
+        .unwrap();
+        assert_eq!(anchor["videoId"], "tt1:1:1");
+        assert_eq!(
+            anchor["streamTransportUrl"],
+            "https://addon.example/manifest.json"
+        );
+        assert_eq!(
+            anchor["stream"]["behaviorHints"]["bingeGroup"],
+            "addon|1080p"
+        );
+        assert_eq!(anchor["stream"]["infoHash"], "ab".repeat(20));
+    }
 }

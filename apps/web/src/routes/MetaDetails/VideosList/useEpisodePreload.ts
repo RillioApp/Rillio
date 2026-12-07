@@ -11,11 +11,13 @@
 // sweeper never removes a pinned torrent (streaming-server engine.rs), so a
 // preloaded episode stays until the viewer removes it on the Cached page.
 //
-// Polls only while the list is mounted: the cache listing every
-// CACHE_POLL_MS (the streams page's cadence), and the engine stats of the
-// files that are downloading every PRELOAD_POLL_MS (the player's preload
+// Polls only while the list is mounted: the cache listing every POLL_MS
+// (the streams page's cadence, useCachedStreams), and the engine stats of
+// the files that are downloading every PRELOAD_POLL_MS (the player's preload
 // cadence). Announcements (ready, failed) are for preloads this list
-// started; a row's ring and icon come from the cache whoever started it.
+// started; a row's ring and icon come from the cache whoever started it. A
+// preload still finding its source when the list unmounts or the title
+// changes is dropped: nothing starts and nothing is said.
 
 import React from 'react';
 import { useTranslation } from 'react-i18next';
@@ -33,28 +35,38 @@ import type { TorrentFile } from 'rillio/routes/Cached/TorrentFiles';
 import type { PreloadProgress } from 'rillio/routes/Player/ControlBar/PreloadRing';
 import { lookupColours, keysOf, type Colours } from '../StreamsList/useStreamColours';
 import { canReadStreamInfo } from '../StreamsList/StreamInfo';
+import { POLL_MS } from '../StreamsList/useCachedStreams';
 
 const {
-    resolvePreloadSource, listedStream, addonStreamsUrl, watchingFor, episodeCacheOffers, rowState, menuItem, canStartPreload, detailsFile,
+    resolvePreloadSource, listedStream, watchingFor, episodeOnDevice, entriesToList, watchRanker,
+    episodeCacheOffers, rowState, menuItem, canStartPreload, detailsFile,
 } = require('./episodePreload');
 const { tiedEntries } = require('../StreamsList/cachedEpisodeMatch');
 const { pollSequential } = require('../StreamsList/pollSequential') as {
     pollSequential: (load: (isCurrent: () => boolean) => Promise<void>, intervalMs: number) => () => void,
 };
-const { autoPickStream, onDeviceShare } = require('../StreamsList/streamQuality');
 const { presetForPreference } = require('../StreamsList/autoPick');
 const { cachedOfferLink } = require('../StreamsList/cachedOfferLink');
 const { colourKey } = require('rillio/common/colourKind') as { colourKey: (stream: any) => string | null };
 const { nextStats, describePreload, isSettled, shortEpisodeLabel, PRELOAD_POLL_MS, PRELOAD_NOTICE_MS } = require('rillio/routes/Player/preloadStatus');
 
-// The cache listing's cadence: the streams page's ("On this device", useCachedStreams).
-const CACHE_POLL_MS = 3000;
-
 type CacheEntry = { infoHash: string, pinned?: boolean, state?: string, meta?: CacheMeta, issue?: unknown };
+type CacheListing = { entries: CacheEntry[], filesByHash: Record<string, TorrentFile[]> };
 type Offer = {
     infoHash: string, fileIdx: number, name: string, downloaded: number, total: number,
-    complete: boolean, pinned: boolean, meta?: CacheMeta, playHref: string | null,
+    // selected: the file is in the torrent's download selection.
+    complete: boolean, pinned: boolean, selected: boolean, meta?: CacheMeta, playHref: string | null,
 };
+
+// What a poll found, for telling an identical poll from a change: the
+// listing arrives as new arrays every POLL_MS.
+const listingKey = (listing: CacheListing): string => JSON.stringify([
+    listing.entries.map((entry) => [entry.infoHash, entry.pinned === true, entry.state ?? null, entry.meta ?? null]),
+    Object.keys(listing.filesByHash).sort().map((infoHash) => [
+        infoHash,
+        listing.filesByHash[infoHash].map((file) => [file.index, file.downloaded, file.selected]),
+    ]),
+]);
 type Run = {
     infoHash: string,
     fileIdx: number | null,
@@ -121,12 +133,17 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
     const chooseSources = React.useRef(new Map<string, () => void>());
     const setRun = (videoId: string, run: Run) => setRuns((current) => ({ ...current, [videoId]: run }));
 
+    // Which title's list a start belongs to: a source still being found when
+    // the title changes or the list unmounts is dropped (checked before the
+    // download starts and before anything is said).
+    const generation = React.useRef(0);
     // Reset with the title.
     React.useEffect(() => {
         setRuns({});
         setResolving({});
         inFlight.current.clear();
         chooseSources.current.clear();
+        return () => { generation.current += 1; };
     }, [metaId]);
 
     // Streams known for each episode: a Preload's (it was downloaded for
@@ -154,7 +171,17 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
 
     // The engine's cache listing, the Cached page's source: every torrent
     // with no issue, and the file listing of those tied to this title.
-    const [cache, setCache] = React.useState<{ entries: CacheEntry[], filesByHash: Record<string, TorrentFile[]> }>({ entries: [], filesByHash: {} });
+    const [cache, setCacheState] = React.useState<CacheListing>({ entries: [], filesByHash: {} });
+    const cacheRef = React.useRef(cache);
+    cacheRef.current = cache;
+    const cacheKey = React.useRef(listingKey(cache));
+    // A poll that found what the last one did changes nothing downstream.
+    const setCache = React.useCallback((listing: CacheListing) => {
+        const key = listingKey(listing);
+        if (key === cacheKey.current) return;
+        cacheKey.current = key;
+        setCacheState(listing);
+    }, []);
     const loggedFailure = React.useRef<string | null>(null);
     const load = React.useCallback((isCurrent: () => boolean): Promise<void> => {
         if (serverUrl === null || metaId === null) {
@@ -192,7 +219,7 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             });
         // evidenceKey stands in for the evidence (read through the ref).
     }, [serverUrl, metaId, evidenceKey]);
-    React.useEffect(() => pollSequential(load, CACHE_POLL_MS), [load]);
+    React.useEffect(() => pollSequential(load, POLL_MS), [load]);
 
     const page = React.useMemo(() => ({
         type,
@@ -220,7 +247,9 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
                 if (!isSettled(describePreload(run, stats[key] ?? null))) keys.add(key);
             }
             const offer = offers[video.id]?.best;
-            if (offer !== undefined && offer.pinned && !offer.complete) keys.add(statsKey(offer.infoHash, offer.fileIdx));
+            // Only a file being fetched: pinned and in the selection (an
+            // unselected file of a pinned pack is not downloading).
+            if (offer !== undefined && offer.pinned && offer.selected && !offer.complete) keys.add(statsKey(offer.infoHash, offer.fileIdx));
         }
         return [...keys].sort().join(',');
     }, [videos, runs, offers, stats]);
@@ -291,32 +320,39 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
         inFlight.current.add(video.id);
         chooseSources.current.set(video.id, chooseSource);
         setResolving((current) => ({ ...current, [video.id]: true }));
+        const gen = generation.current;
+        const current = () => generation.current === gen;
         // Read per click, as the streams page reads it per navigation.
         const preset: string = presetForPreference(getAutoPickPreference());
         const colours: Colours = {};
-        const onDevice = onDeviceShare(offers[video.id]?.all ?? []);
-        const fetchStreams = (addon: { transportUrl: string }) => fetch(addonStreamsUrl(addon.transportUrl, type, video.id))
-            .then((resp) => {
-                if (!resp.ok) throw new Error(`the addon responded ${resp.status}`);
-                return resp.json();
-            })
-            .then((body: { streams?: any[] }) => {
-                const streams = (Array.isArray(body?.streams) ? body.streams : []).map((stream) => listedStream(stream, addon.transportUrl));
-                const keys = keysOf(streams);
-                if (keys.length === 0) return streams;
-                // What the colour store remembers ranks HDR as the streams page does.
-                return lookupColours(serverUrl, keys)
-                    .then((found) => {
-                        Object.assign(colours, found);
-                        return streams;
+        // The cached torrents' files, those this list polls plus any the
+        // fetched streams tie to the title (the streams page lists them so).
+        const filesByHash: Record<string, TorrentFile[]> = { ...cacheRef.current.filesByHash };
+        const listFiles = (streams: any[]): Promise<void> => Promise.all(
+            entriesToList(cacheRef.current.entries, metaId, streams, filesByHash).map((entry: CacheEntry) =>
+                serverFetch(new URL(`cache/files/${entry.infoHash}`, serverUrl))
+                    .then((resp) => {
+                        if (!resp.ok) throw new Error(`cache/files responded ${resp.status}`);
+                        return resp.json() as Promise<TorrentFile[]>;
                     })
+                    .then((files) => { filesByHash[entry.infoHash] = files; })
+                    .catch((error) => console.error('useEpisodePreload: listing the files of', entry.infoHash, 'failed; ranked as not on this device', error))),
+        ).then(() => undefined);
+        // An addon's streams as the core fetches and reads them (its own
+        // transport, legacy addons included; what it would drop, dropped).
+        const fetchStreams = (addon: { transportUrl: string }) => core.transport.addonStreams(addon.transportUrl, type, video.id)
+            .then((answered) => {
+                const streams = answered.map((stream: any) => listedStream(stream, addon.transportUrl));
+                const keys = keysOf(streams);
+                // What the colour store remembers ranks HDR as the streams page does.
+                const remembered = keys.length === 0 ? Promise.resolve() : lookupColours(serverUrl, keys)
+                    .then((found) => { Object.assign(colours, found); })
                     .catch((error) => {
                         console.error('useEpisodePreload: the remembered colours could not be read; streams are judged by name', error);
-                        return streams;
                     });
+                return Promise.all([remembered, listFiles(streams)]).then(() => streams);
             });
-        const rank = (streams: any[]) => autoPickStream({
-            streams,
+        const rank = watchRanker({
             lang,
             colourOf: (stream: any) => {
                 const key = colourKey(stream);
@@ -325,15 +361,18 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             watching: watchingFor(video),
             preset,
             screen,
-            onDevice,
+            // What the streams page offers as on this device for these streams.
+            onDeviceOf: (streams: any[]) => episodeOnDevice({ entries: cacheRef.current.entries, filesByHash, metaId, video, streams, page }),
         });
         const anchor = metaItem?.bingeAnchor ?? null;
         const bingeMatch = (anchorStream: any, candidates: object[]) => core.transport.bingeMatch(anchorStream, candidates);
-        resolvePreloadSource({ video, type, addons, fetchStreams, rank, anchor, bingeMatch })
+        resolvePreloadSource({ video, type, addons, fetchStreams, rank, anchor, bingeMatch, metaTransportUrl })
             .then((result: { stream?: any, failure?: string, via?: 'own' | 'binge' | 'ranking' }) => {
+                if (!current()) return;
                 if (result.failure !== undefined) {
                     const reason = {
                         noAddons: 'PRELOAD_NO_ADDONS',
+                        noAnswer: 'PRELOAD_NO_ANSWER',
                         noSource: 'PRELOAD_NO_SOURCE',
                         notTorrent: result.via === 'binge' ? 'PRELOAD_SAME_SOURCE_NOT_TORRENT' : 'PRELOAD_PICK_NOT_TORRENT',
                     }[result.failure];
@@ -405,9 +444,10 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             })
             .catch((error: unknown) => {
                 console.error(`useEpisodePreload: Preload of ${video.id} failed`, error);
-                cannotPreload(label, error instanceof Error ? error.message : String(error), chooseSource);
+                if (current()) cannotPreload(label, error instanceof Error ? error.message : String(error), chooseSource);
             })
             .finally(() => {
+                if (!current()) return;
                 inFlight.current.delete(video.id);
                 setResolving((current) => {
                     const next = { ...current };

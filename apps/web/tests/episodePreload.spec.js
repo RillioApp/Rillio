@@ -7,7 +7,6 @@
 
 const {
     streamAddons,
-    addonStreamsUrl,
     listedStream,
     watchingFor,
     resolvePreloadSource,
@@ -16,6 +15,9 @@ const {
     menuItem,
     canStartPreload,
     detailsFile,
+    episodeOnDevice,
+    entriesToList,
+    watchRanker,
     ADDON_REQUEST_TIMEOUT_MS,
 } = require('../src/routes/MetaDetails/VideosList/episodePreload');
 const { autoPickStream, presetForPreference } = {
@@ -71,17 +73,8 @@ describe('streamAddons: the addons the core asks for an episode\'s streams', () 
         expect(picked.map((addon) => addon.transportUrl)).toEqual([torrentio.transportUrl, debrid.transportUrl]);
     });
 
-    it('leaves out legacy transports (not the addon protocol this fetches)', () => {
-        expect(streamAddons([legacy], 'series', E5)).toEqual([]);
-    });
-});
-
-describe('addonStreamsUrl', () => {
-    it('swaps manifest.json for the resource path the way the core does, query kept, id encoded', () => {
-        expect(addonStreamsUrl(debrid.transportUrl, 'series', E5))
-            .toBe('https://debrid.example/stream/series/tt0944947%3A1%3A5.json?key=1');
-        expect(addonStreamsUrl(torrentio.transportUrl, 'series', E5))
-            .toBe('https://torrentio.example/sort=qualitysize/stream/series/tt0944947%3A1%3A5.json');
+    it('includes legacy transports: the core asks them through its own legacy transport (review P3)', () => {
+        expect(streamAddons([legacy], 'series', E5)).toEqual([legacy]);
     });
 });
 
@@ -186,12 +179,83 @@ describe('resolvePreloadSource: the stream Watch would play', () => {
         expect(result).toEqual({ failure: 'noSource' });
     });
 
-    it('gives up on an addon that never answers after ADDON_REQUEST_TIMEOUT_MS', async () => {
+    it('gives up on an addon that never answers after ADDON_REQUEST_TIMEOUT_MS, and says no addon answered', async () => {
         const video = episode();
         jest.setSystemTime(0);
         const pending = resolvePreloadSource({ video, type: 'series', addons: [torrentio], fetchStreams: () => new Promise(() => {}), rank: ranker(video) });
         await jest.advanceTimersByTimeAsync(ADDON_REQUEST_TIMEOUT_MS);
-        await expect(pending).resolves.toEqual({ failure: 'noSource' });
+        await expect(pending).resolves.toEqual({ failure: 'noAnswer' });
+    });
+
+    it('when every addon fails, says no addon answered (review P3)', async () => {
+        const { result } = await resolveWith(episode(), {
+            [torrentio.transportUrl]: { delay: 10, fail: true },
+            [debrid.transportUrl]: { delay: 20, fail: true },
+        }, [torrentio, debrid]);
+        expect(result).toEqual({ failure: 'noAnswer' });
+    });
+
+    it('breaks a tie by profile order, as Watch does, not by which addon answered first (review P2a, probe 3)', async () => {
+        const slowFirst = { transportUrl: 'https://first.example/manifest.json', manifest: { types: ['series'], resources: ['stream'] } };
+        const fastSecond = { transportUrl: 'https://second.example/manifest.json', manifest: { types: ['series'], resources: ['stream'] } };
+        const s1 = { infoHash: '1'.repeat(40), fileIdx: 0, name: 'First\n1080p', description: 'Show.S01E05.1080p.WEB 💾 2 GB' };
+        const s2 = { infoHash: '2'.repeat(40), fileIdx: 0, name: 'Second\n1080p', description: 'Show.S01E05.1080p.WEB 💾 2 GB' };
+        const video = episode();
+        const { result } = await resolveWith(video, {
+            [slowFirst.transportUrl]: { delay: 300, streams: [s1] },
+            [fastSecond.transportUrl]: { delay: 10, streams: [s2] },
+        }, [slowFirst, fastSecond]);
+        const watch = ranker(video)([listedStream(s1, slowFirst.transportUrl), listedStream(s2, fastSecond.transportUrl)]);
+        expect(watch.entry.stream.infoHash).toBe(s1.infoHash);
+        expect(result.stream.infoHash).toBe(s1.infoHash);
+    });
+});
+
+// Review P1b: when the meta carries streams for the episode, the core shows
+// THOSE (meta_streams) and asks no addon; Watch picks among them.
+describe('resolvePreloadSource: the meta\'s own streams', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    const META = cinemeta.transportUrl;
+    const metaA = { infoHash: 'd'.repeat(40), fileIdx: 0, name: 'Meta\n1080p', description: 'Show.S01E05.1080p 💾 2 GB 👤 50' };
+    const metaB = { infoHash: 'e'.repeat(40), fileIdx: 0, name: 'Meta\n720p', description: 'Show.S01E05.720p 💾 1 GB 👤 50' };
+    const addonS = { infoHash: 'f'.repeat(40), fileIdx: 0, name: 'Torrentio\n1080p', description: 'Show.S01E05.1080p 💾 4 GB 👤 900' };
+    const resolveMeta = async (video, addons, anchor = null) => {
+        const fetchStreams = jest.fn(() => Promise.resolve([listedStream(addonS, torrentio.transportUrl)]));
+        const result = resolvePreloadSource({ video, type: 'series', addons, fetchStreams, rank: ranker(video), metaTransportUrl: META, anchor, bingeMatch: coreBingeMatch });
+        await jest.runAllTimersAsync();
+        return { result: await result, fetchStreams };
+    };
+
+    it('ranks two or more meta streams and asks no addon (probe 2)', async () => {
+        const video = episode({ streams: [metaA, metaB] });
+        const { result, fetchStreams } = await resolveMeta(video, [torrentio]);
+        const watch = ranker(video)([metaA, metaB].map((s) => listedStream(s, META)));
+        expect(result.via).toBe('ranking');
+        expect(result.stream.infoHash).toBe(watch.entry.stream.infoHash);
+        expect(result.stream.addonTransportUrl).toBe(META);
+        expect(fetchStreams).not.toHaveBeenCalled();
+    });
+
+    it('needs no stream addon for them (probe 2b)', async () => {
+        const { result } = await resolveMeta(episode({ streams: [metaA, metaB] }), []);
+        expect(result.stream.infoHash).toBe(metaA.infoHash);
+    });
+
+    it('the binge anchor applies among them when it came from the meta addon', async () => {
+        const group = 'meta|720p';
+        const video = episode({ streams: [metaA, { ...metaB, behaviorHints: { bingeGroup: group } }] });
+        const anchor = { videoId: E4, stream: { infoHash: 'e'.repeat(40), fileIdx: 0, behaviorHints: { bingeGroup: group } }, streamTransportUrl: META };
+        const { result } = await resolveMeta(video, [torrentio], anchor);
+        expect(result.via).toBe('binge');
+        expect(result.stream.infoHash).toBe(metaB.infoHash);
+    });
+
+    it('a YouTube video with no streams plays from YouTube: notTorrent, no addon asked', async () => {
+        const { result, fetchStreams } = await resolveMeta(episode({ id: 'yt_id:UCchannel:dQw4w9WgXcQ', streams: [] }), [torrentio]);
+        expect(result).toEqual({ failure: 'notTorrent', via: 'own' });
+        expect(fetchStreams).not.toHaveBeenCalled();
     });
 
     it('fails with noAddons when no installed addon offers streams for the episode', async () => {
@@ -344,6 +408,57 @@ describe('resolvePreloadSource: the player\'s rule first (same addon, binge matc
     });
 });
 
+// Review P2b and the Watch-inputs note: Preload's ranking is fed the way the
+// streams page feeds Watch (StreamsList -> useCachedStreams ->
+// CuratedStreams), from the same raw data: the cache listing, the addon
+// streams just fetched, the remembered stream, the viewer's settings.
+describe('Preload ranks with Watch\'s own inputs', () => {
+    const { matchCachedEpisode } = require('../src/routes/MetaDetails/StreamsList/cachedEpisodeMatch');
+    const { onDeviceShare } = require('../src/routes/MetaDetails/StreamsList/streamQuality');
+    const cached = 'c'.repeat(40);
+    const sCached = { infoHash: cached, fileIdx: 0, name: 'T\n1080p', description: 'Show.S01E05.1080p 💾 2 GB 👤 3' };
+    const sBig = { infoHash: '9'.repeat(40), fileIdx: 0, name: 'T\n1080p', description: 'Show.S01E05.1080p 💾 2 GB 👤 900' };
+    // Tied to the title only by an addon listing it for this episode (no sidecar).
+    const entries = [{ infoHash: cached, pinned: false, state: 'live' }];
+    const filesByHash = { [cached]: [{ index: 0, path: 'Show.S01E05.1080p.mkv', length: 2 * GB, downloaded: 2 * GB, selected: true, video: true }] };
+    const video = { id: E5, season: 1, episode: 5, streams: [], lastStreamInfoHash: null };
+    const showPage = { type: 'series', name: 'Show', metaTransportUrl: null };
+
+    it('a cached copy tied only by the fetched streams counts as on this device, as on the streams page (probe 4)', () => {
+        const listed = [sBig, sCached].map((s) => listedStream(s, torrentio.transportUrl));
+        const hook = episodeOnDevice({ entries, filesByHash, metaId: SHOW, video, streams: listed, page: showPage });
+        const page = matchCachedEpisode({ entries, filesByHash, metaId: SHOW, videoId: E5, season: 1, episode: 5, addonStreams: listed, page: showPage });
+        expect(hook).toEqual(page);
+        expect(hook).toHaveLength(1);
+        expect(entriesToList(entries, SHOW, listed, {})).toEqual(entries);
+        expect(entriesToList(entries, SHOW, listed, filesByHash)).toEqual([]);
+    });
+
+    it('so under Fastest start it picks the copy already here, not a second download', async () => {
+        jest.useFakeTimers();
+        const screen = { hdr: false, resolutionHeight: 1080 };
+        const lastStream = null;
+        // Watch: CuratedStreams' autoPickStream call with StreamsList's inputs.
+        const listed = [sBig, sCached].map((s) => listedStream(s, torrentio.transportUrl));
+        const onPage = matchCachedEpisode({ entries, filesByHash, metaId: SHOW, videoId: E5, season: 1, episode: 5, addonStreams: listed, page: showPage });
+        const watch = autoPickStream({
+            streams: listed, lang: 'eng', colourOf: undefined,
+            watching: lastStream, preset: presetForPreference('speed'), screen, onDevice: onDeviceShare(onPage),
+        });
+        // Preload: the hook's ranker over what the addon answered.
+        const rank = watchRanker({
+            lang: 'eng', colourOf: undefined, watching: watchingFor(video), preset: presetForPreference('speed'), screen,
+            onDeviceOf: (streams) => episodeOnDevice({ entries, filesByHash, metaId: SHOW, video, streams, page: showPage }),
+        });
+        const pending = resolvePreloadSource({ video, type: 'series', addons: [torrentio], fetchStreams: () => Promise.resolve(listed), rank });
+        await jest.runAllTimersAsync();
+        const result = await pending;
+        jest.useRealTimers();
+        expect(watch.entry.stream.infoHash).toBe(cached);
+        expect(result.stream.infoHash).toBe(cached);
+    });
+});
+
 // The pack as the Cache page lists it: E04 complete, E05 being preloaded.
 const DIR = 'Show.S01.1080p.BluRay';
 const packFiles = () => [
@@ -421,7 +536,7 @@ describe('rowState and the menu item: no second download, the state said', () =>
     });
 
     it('a pinned download found in the cache (any source: this list, the player, the streams page) is running too', () => {
-        const offer = { infoHash: PACK, fileIdx: 4, complete: false, pinned: true, downloaded: 1, total: 2 };
+        const offer = { infoHash: PACK, fileIdx: 4, complete: false, pinned: true, selected: true, downloaded: 1, total: 2 };
         const state = rowState({ resolving: false, run: null, runStats: null, offer, offerStats: stats({ engineState: 'paused' }) });
         expect(state.kind).toBe('running');
         expect(canStartPreload(state)).toBe(false);
@@ -454,6 +569,30 @@ describe('rowState and the menu item: no second download, the state said', () =>
         expect(menuItem(state).disabled).toBe(false);
     });
 
+    it('a pinned pack\'s file that is not selected is not downloading, whatever bytes it holds', () => {
+        // Review P1a: the next episode of a preloaded pack sat at "Preloading 0%".
+        const offer = { infoHash: PACK, fileIdx: 5, complete: false, pinned: true, selected: false, downloaded: 40 * MB, total: 2 * GB };
+        const state = rowState({ resolving: false, run: null, runStats: null, offer, offerStats: stats({ streamProgress: 0.02 }) });
+        expect(state.kind).toBe('none');
+        expect(canStartPreload(state)).toBe(true);
+    });
+
+    it('after preloading E01 of a pack, E02 (only the shared last piece of E01) has no offer and can be preloaded (review probe 1)', () => {
+        const share = 3 * 1024 * 1024;
+        const files = [
+            { index: 0, path: 'Show.S01/Show.S01E01.1080p.mkv', length: 2 * GB, downloaded: 2 * GB, selected: true, video: true, sharedPieceBytes: share },
+            { index: 1, path: 'Show.S01/Show.S01E02.1080p.mkv', length: 2 * GB, downloaded: 1500 * 1024, selected: false, video: true, sharedPieceBytes: share },
+            { index: 2, path: 'Show.S01/Show.S01E03.1080p.mkv', length: 2 * GB, downloaded: 0, selected: false, video: true, sharedPieceBytes: share },
+        ];
+        const meta = { metaId: SHOW, type: 'series', name: 'Show', videoId: `${SHOW}:1:1`, season: 1, episode: 1, fileIdx: 0 };
+        const three = [1, 2, 3].map((n) => ({ id: `${SHOW}:1:${n}`, season: 1, episode: n }));
+        const offers = episodeCacheOffers({ entries: [{ infoHash: PACK, pinned: true, state: 'live', meta }], filesByHash: { [PACK]: files }, metaId: SHOW, videos: three, evidence: {}, page });
+        expect(Object.keys(offers)).toEqual([`${SHOW}:1:1`]);
+        expect(offers[`${SHOW}:1:1`].best.selected).toBe(true);
+        const e2 = rowState({ resolving: false, run: null, runStats: null, offer: offers[`${SHOW}:1:2`]?.best ?? null, offerStats: null });
+        expect(e2.kind).toBe('none');
+    });
+
     it('a partial, unpinned leftover (a stream stopped half way) is not a preload: Preload finishes it', () => {
         const offer = { infoHash: PACK, fileIdx: 4, complete: false, pinned: false, downloaded: 1, total: 2 };
         const state = rowState({ resolving: false, run: null, runStats: null, offer, offerStats: null });
@@ -469,7 +608,7 @@ describe('the words', () => {
         const paused = { kind: 'running', status: { phase: 'paused', percent: 3 } };
         const keys = [{ kind: 'none' }, { kind: 'resolving' }, running, paused, { kind: 'cached' }, { kind: 'failed' }].map((state) => menuItem(state).key);
         for (const key of [...keys, 'PRELOAD_MEDIA_DETAILS', 'PRELOAD_CANNOT_TOAST', 'PRELOAD_NO_ADDONS', 'PRELOAD_NO_SOURCE', 'PRELOAD_PICK_NOT_TORRENT', 'PRELOAD_NO_SERVER', 'PRELOAD_ON_DEVICE',
-            'PRELOAD_SAME_SOURCE_NOT_TORRENT', 'PRELOAD_VIA_SAME_SOURCE', 'PRELOAD_VIA_WATCH_PICK']) {
+            'PRELOAD_SAME_SOURCE_NOT_TORRENT', 'PRELOAD_VIA_SAME_SOURCE', 'PRELOAD_VIA_WATCH_PICK', 'PRELOAD_NO_ANSWER']) {
             expect(typeof en[key]).toBe('string');
         }
     });

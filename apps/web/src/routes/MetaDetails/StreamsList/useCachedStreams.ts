@@ -76,7 +76,8 @@ const { pollSequential } = require('./pollSequential') as {
     pollSequential: (load: (isCurrent: () => boolean) => Promise<void>, intervalMs: number) => () => void,
 };
 
-const POLL_MS = 3000;
+// The cache listing's cadence, the episode list's too (useEpisodePreload).
+export const POLL_MS = 3000;
 
 type Args = {
     metaId: string | null,
