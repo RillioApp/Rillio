@@ -10,6 +10,7 @@ const {
     aiChoice,
     variantForChoice,
     languageColumn,
+    withSpokenLanguage,
     EMPTY_VARIANTS,
     TRANSLATION_TARGETS,
 } = require('../src/routes/Player/aiVariants');
@@ -121,5 +122,25 @@ describe('rule 5: the series remembers AI and the variant\'s audio language', ()
         expect(variantForChoice({ audioTracks: AUDIO, audioLanguage: 'fra', playing: 2, langEquals })).toBe(2);
         expect(variantForChoice({ audioTracks: AUDIO, audioLanguage: null, playing: 2, langEquals })).toBe(2);
         expect(variantForChoice({ audioTracks: [], audioLanguage: 'eng', playing: null, langEquals })).toBeNull();
+    });
+});
+
+describe('the spoken language a variant is labelled with', () => {
+    it('follows the shell\'s word on it, batch by batch', () => {
+        let labels = withSpokenLanguage(new Map(), 1, 'en');
+        labels = withSpokenLanguage(labels, 2, 'it');
+        expect([...labels]).toEqual([[1, 'en'], [2, 'it']]);
+    });
+
+    it('drops a label the shell no longer gives (a tag its regions overruled), until the vote locks', () => {
+        // Review 0.1.55 round 2 P3-3: track 1 was tagged eng, then its
+        // regions overruled the tag; the batches after carry no language
+        // until the vote locks Japanese. The variant must not stay "en".
+        const before = withSpokenLanguage(new Map([[2, 'it']]), 1, 'en');
+        const voting = withSpokenLanguage(before, 1, null);
+        expect(voting.has(1)).toBe(false);
+        expect(voting.get(2)).toBe('it');
+        expect(before.get(1)).toBe('en');
+        expect(withSpokenLanguage(voting, 1, 'ja').get(1)).toBe('ja');
     });
 });

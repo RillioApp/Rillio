@@ -119,7 +119,9 @@ pub struct Segment {
 enum Event {
     /// `state`: downloading | loading | running | done | idle | error.
     Status { url: String, audio_track: AudioTrack, state: String, detail: Option<String>, progress: Option<f64> },
-    /// `language`: the ISO code of the language spoken, once known.
+    /// `language`: the ISO code of the language spoken, once known; null
+    /// while it is not (before the vote locks, also after a tag was
+    /// overruled), and the web then drops the label it held.
     Segments { url: String, audio_track: AudioTrack, language: Option<String>, segments: Vec<Segment> },
 }
 

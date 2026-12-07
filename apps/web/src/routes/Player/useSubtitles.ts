@@ -44,7 +44,7 @@ const { modelMissingBytes, noGpuMessage } = require('./modelMissing');
 
 // AI subtitles' variants, one transcript per audio track, chosen apart from
 // the track heard (jest-covered in tests/aiVariants.spec.js).
-const { audioTrackAid, reduceVariants, variantRows, addableTracks, aiChoice, variantForChoice, EMPTY_VARIANTS } = require('./aiVariants');
+const { audioTrackAid, reduceVariants, variantRows, addableTracks, aiChoice, variantForChoice, withSpokenLanguage, EMPTY_VARIANTS } = require('./aiVariants');
 type AiVariants = { variants: number[], selected: number | null };
 
 // The offset applied against the player's controls (jest-covered in
@@ -690,9 +690,7 @@ const useSubtitles = ({
             for (const segment of payload.segments) {
                 segments.set(segment.startMs, segment);
             }
-            if (typeof payload.language === 'string') {
-                variantLang.current.set(payload.audioTrack, payload.language);
-            }
+            variantLang.current = withSpokenLanguage(variantLang.current, payload.audioTrack, payload.language);
             if (payload.audioTrack !== selected) return;
             pushGenerated();
             if (selectGeneratedWhenReady.current &&
