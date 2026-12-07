@@ -125,7 +125,9 @@ const PreloadRing = ({ progress, children }: Props) => {
                 data-preload-ready-badge={parts.badge ? 'shown' : 'hidden'}
                 style={{ transition: parts.badge ? `opacity ${FADE_MS}ms var(--ease-smooth) ${FILL_MS + FADE_MS / 2}ms` : 'none' }}
                 className={cn(
-                    'pointer-events-none absolute -right-0.5 -top-0.5 flex size-3.5 items-center justify-center rounded-full bg-primary text-primary-foreground',
+                    // Inside the button's own box: hanging 2px past it, the
+                    // badge's top was cut off in the released build.
+                    'pointer-events-none absolute right-0 top-0 flex size-3.5 items-center justify-center rounded-full bg-primary text-primary-foreground',
                     parts.badge ? 'opacity-100' : 'opacity-0',
                 )}
             >
