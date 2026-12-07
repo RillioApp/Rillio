@@ -12,6 +12,7 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import Image from 'rillio/components/Image';
 import { removeItem } from 'rillio/common/profileStorage';
+import { SUBTITLE_LAYOUT_KEYS } from 'rillio/common/subtitleLayoutPrefs';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, Button } from 'rillio/components/ui';
 
 // The active profile's buckets (crates/core/src/constants.rs) plus the web-side
@@ -25,8 +26,8 @@ const PROFILE_KEYS = [
     'search_history', 'streaming_server_urls', 'notifications', 'calendar',
     'dismissed_events', 'rillio.displayName', 'rillio.syncLog',
     'rillio.preloadPrompt.enabled', 'rillio.autoPick.preference',
-    // common/subtitleLayoutPrefs SUBTITLE_LAYOUT_KEYS
-    'rillio.subtitleLayout.readingSpeed', 'rillio.subtitleLayout.lineLength', 'rillio.subtitleLayout.lines',
+    // The AI subtitle layout's keys, from the module that writes them.
+    ...SUBTITLE_LAYOUT_KEYS,
 ];
 
 type Props = {
