@@ -23,7 +23,8 @@ type Props = {
     onAdd: (aid: number) => void,
 };
 
-const ROW = 'mb-2 flex h-16 w-full rounded-card px-6 hover:bg-surface-hover';
+// min-h, not h: a wrapped label makes the row taller.
+const ROW = 'mb-2 flex h-auto min-h-16 w-full rounded-card px-6 py-2 hover:bg-surface-hover';
 const PILL = 'mb-2 flex h-10 w-full flex-row items-center gap-3 rounded-full px-5 hover:bg-surface-hover';
 
 const AiVariants = ({ variants, addable, selected, onSelect, onAdd }: Props) => {
@@ -49,9 +50,10 @@ const AiVariants = ({ variants, addable, selected, onSelect, onAdd }: Props) => 
                     onClick={() => onSelect(row.aid)}
                     className={cn(ROW, selected === row.aid && 'bg-accent-soft')}
                 >
-                    <div className={'flex flex-1 flex-col gap-1'}>
-                        {/* Wraps rather than truncates: "From English audio" is cut to "From English au..." in the column's width. */}
-                        <div className={'flex-1 break-words text-[1.1rem] leading-6 text-fg'}>{label(row)}</div>
+                    <div className={'flex min-w-0 flex-1 flex-col items-start gap-1'}>
+                        {/* Wraps rather than truncates: "From English audio" was cut to "From English au..." in the column's width
+                            (the kit Button is whitespace-nowrap, so the label opts back into normal wrapping). */}
+                        <div className={'min-w-0 whitespace-normal break-words text-left text-[1.1rem] leading-6 text-fg'}>{label(row)}</div>
                         <div className={'truncate text-[0.9rem] text-fg-muted'}>{t('SUBTITLES_AI')}</div>
                     </div>
                     {selected === row.aid ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
