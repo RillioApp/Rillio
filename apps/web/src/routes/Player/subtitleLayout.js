@@ -1,0 +1,444 @@
+// Copyright (C) 2017-2026 Smart code 203358507
+
+// THE layout of AI subtitles: the one place recognized sentences become cues
+// (which words go on screen together, where a cue's lines break, how long it
+// stays up). The shell sends sentences with their timing evidence (the
+// speech span the recognizer heard them in, where speech resumed inside it,
+// transcribe.rs `Sentence`) and stores them raw; layout happens here, where
+// the language shown and the viewer's settings are known, so a settings
+// change re-lays-out a cached transcript with no re-recognition, and a
+// translated sentence (a later release) is laid out in ITS language.
+//
+// The rules and every number are the published standards', read for this
+// (docs/subtitles/standards-research.md, "Recommended Rillio defaults"):
+// - at most `lines` lines of `lineLength` characters (Netflix English 42;
+//   CJK 16 at 42, scaled with the viewer's choice), never over 7 s;
+// - a long sentence splits into cues at the best places: sentence ends,
+//   then clause punctuation, then before a conjunction or a preposition;
+//   never inside a pair the rules tables protect (subtitleLayoutRules.js);
+// - a cue's lines: one if it fits, else two, broken by the same grammar
+//   first and then by shape (bottom-heavy, never one or two words alone on
+//   top);
+// - a cue starts with its speech and ends at the earliest of its speech end
+//   + 500 ms, its reading time at the viewer's speed + 500 ms (at least 1 s),
+//   7 s, and the next cue's start minus two frames; at least 1 s when the
+//   next cue allows; a gap under 500 ms to the next cue is closed to two
+//   frames.
+//
+// TIMING INSIDE A SENTENCE IS AN ESTIMATE until word-level timing exists:
+// the recognizer gives none, so a part of a sentence is timed by its share
+// of the sentence's characters (the practice of subtitle tools without word
+// times, Subtitle Edit's SplitLongLinesHelper), moved to a place speech
+// resumes inside the sentence when that place is nearer its share than any
+// other part's. Speech rate varies and short pauses are invisible to it.
+// Because every part of a sentence gets the same characters per second, the
+// reading speed cannot change WHERE a sentence splits, only how long its
+// cues stay up.
+
+const { rulesFor } = require('./subtitleLayoutRules');
+
+/** Characters per second a viewer reads (Latin script), per setting. */
+const READING_SPEEDS = Object.freeze({ slow: 13, standard: 17, fast: 20 });
+/** The viewer's line length in Latin characters. */
+const LINE_LENGTH = Object.freeze({ min: 32, max: 50 });
+/** How many lines a cue may have. */
+const LINE_COUNTS = Object.freeze([1, 2]);
+const DEFAULT_LAYOUT = Object.freeze({ readingSpeed: 'standard', lineLength: 42, lines: 2 });
+
+/** Never longer on screen (Netflix, Prime Video, ESIST). */
+const MAX_CUE_MS = 7000;
+/** At least this long when the next cue allows (ESIST, Subtitle Edit). */
+const MIN_CUE_MS = 1000;
+/** The floor of the floor (Netflix's 20 frames at 24 fps): splitting avoids parts shorter than this. */
+const SHORTEST_PART_MS = 833;
+/** Out-time after the speech ends (Netflix: at least half a second). */
+const LEAD_OUT_MS = 500;
+/** Added to the reading time. */
+const READING_PAD_MS = 500;
+/** A gap to the next cue shorter than this is closed to the minimum gap (Netflix). */
+const CHAIN_UNDER_MS = 500;
+/** The minimum gap is two frames; 24 fps (83 ms) when the frame rate is unknown. */
+const GAP_FRAMES = 2;
+const DEFAULT_FRAME_RATE = 24;
+/** A part starts at a place speech resumes only when that is this near its share. */
+const ONSET_SNAP_MS = 2500;
+/** The CJK line at the default 42 Latin characters (Netflix Simplified Chinese; Japanese SDH). */
+const CJK_LINE_AT_42 = 16;
+
+// Per script: CJK counting and reading speed against Latin's. Japanese is
+// read at 7 characters per second where English is read at 20 (Netflix
+// Japanese SDH against English: "as spoken" subtitles are intralingual,
+// closer to SDH), Chinese at 11 (Simplified Chinese SDH). Korean: Netflix's
+// Korean page was not read; provisionally as Chinese.
+const SCRIPTS = Object.freeze({
+    latin: { cjk: false, readingScale: 1 },
+    japanese: { cjk: true, readingScale: 7 / 20 },
+    chinese: { cjk: true, readingScale: 11 / 20 },
+    korean: { cjk: true, readingScale: 11 / 20 },
+});
+
+// Break costs, lower is better. Grammar outweighs shape (BBC 3.10; viewers
+// prefer syntactic breaks, Gerber-Moron and Szarkowska 2018).
+const COST = Object.freeze({
+    sentence: 0,
+    clause: 1,
+    beforeConjunction: 4,
+    beforePreposition: 5,
+    cjk: 6,
+    plain: 8,
+    leans: 14,
+    binds: 40,
+});
+/**
+ * A break between two cues costs this many times the same break between two
+ * lines of one cue: the viewer loses the first half before reading the
+ * second, so where a sentence splits into cues matters most (BBC 3.9: each
+ * subtitle "an integrated linguistic unit").
+ */
+const CUE_BREAK_WEIGHT = 3;
+/** Each cue a sentence is split into (fewer cues when otherwise equal). */
+const CUE_COST = 2;
+/** A cue cut from a longer sentence with one or two words (CJK: under a third of a line). */
+const FRAGMENT_COST = 6;
+/** A part shorter than SHORTEST_PART_MS, and one shorter than MIN_CUE_MS. */
+const FLASH_COST = 25;
+const SHORT_COST = 8;
+/** One or two words alone on a top line (Netflix: avoid). */
+const LONELY_TOP_COST = 20;
+/** Shape: a top line longer than the bottom, and one much shorter, per line length of difference. */
+const TOP_HEAVY_COST = 6;
+const BOTTOM_HEAVY_COST = 2;
+
+const HAN = /\p{Script=Han}/u;
+const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const HANGUL = /\p{Script=Hangul}/u;
+const LETTER = /\p{L}/u;
+// A character a CJK line counts as 1 (Netflix Japanese: full-width 1,
+// half-width 0.5): the CJK scripts and the full-width forms and punctuation.
+const WIDE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}　-〿！-｠￠-￦]/u;
+// A character that is a word of its own: CJK writes no spaces between words.
+const SOLO = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+// Never at the start of a line: closing punctuation joins what it closes.
+// (The full Japanese line-start rules, kinsoku, were not read for this,
+// standards-research.md section 6: only punctuation is kept off a line's
+// start here; small kana are not.)
+const CLOSING = /[、。，．！？：；）」』】〕〉》…‥・ー,.!?:;)\]}”’%]/u;
+// Never at the end of a line: an opening bracket or quote joins what follows.
+const OPENING = /[（「『【〔〈《([{“‘]/u;
+const SENTENCE_END = /[.?!。！？…‥]["'”’」』)）\]]*$/u;
+const CLAUSE_END = /[,;:、，；：]["'”’」』)）\]]*$/u;
+const DASH = /^[-‐–—]+$/u;
+
+const isString = (value) => typeof value === 'string';
+const isTime = (value) => typeof value === 'number' && Number.isFinite(value);
+
+const checkSettings = (settings) => {
+    if (!settings || !Object.prototype.hasOwnProperty.call(READING_SPEEDS, settings.readingSpeed)) {
+        throw new Error(`subtitleLayout: unknown reading speed ${JSON.stringify(settings && settings.readingSpeed)}`);
+    }
+    const { lineLength, lines } = settings;
+    if (!Number.isInteger(lineLength) || lineLength < LINE_LENGTH.min || lineLength > LINE_LENGTH.max) {
+        throw new Error(`subtitleLayout: line length ${JSON.stringify(lineLength)} is outside ${LINE_LENGTH.min}-${LINE_LENGTH.max}`);
+    }
+    if (!LINE_COUNTS.includes(lines)) {
+        throw new Error(`subtitleLayout: ${JSON.stringify(lines)} lines is not one of ${LINE_COUNTS.join(', ')}`);
+    }
+};
+
+const checkSentence = (sentence) => {
+    const ok = sentence && isTime(sentence.startMs) && isTime(sentence.endMs) && isString(sentence.text) &&
+        Array.isArray(sentence.onsets) && sentence.onsets.every(isTime);
+    if (!ok) {
+        throw new Error(`subtitleLayout: not a sentence: ${JSON.stringify(sentence)}`);
+    }
+};
+
+/** Which script a text is mostly written in (SCRIPTS' keys). */
+const scriptOf = (text) => {
+    let letters = 0, han = 0, kana = 0, hangul = 0;
+    for (const ch of text) {
+        if (!LETTER.test(ch)) continue;
+        letters += 1;
+        if (HAN.test(ch)) han += 1;
+        else if (KANA.test(ch)) kana += 1;
+        else if (HANGUL.test(ch)) hangul += 1;
+    }
+    const half = letters / 2;
+    if (kana > 0 && han + kana >= half) return 'japanese';
+    if (hangul > 0 && hangul >= half) return 'korean';
+    if (han > 0 && han >= half) return 'chinese';
+    return 'latin';
+};
+
+/**
+ * A line's width in characters: every character 1 in Latin script; in CJK,
+ * full-width 1 and half-width 0.5 (Netflix Japanese). A line break is not
+ * counted.
+ * @param {string} text
+ * @param {boolean} cjk
+ */
+const widthOf = (text, cjk) => {
+    let width = 0;
+    for (const ch of text) {
+        if (ch === '\n') continue;
+        width += !cjk || WIDE.test(ch) ? 1 : 0.5;
+    }
+    return width;
+};
+
+/**
+ * The text as tokens, the units a line or a cue may break between: words in
+ * spaced scripts, single characters in CJK. `space`: a space stood before
+ * the token. Punctuation sticks to the token it closes or opens.
+ */
+const tokenize = (text) => {
+    const tokens = [];
+    let space = false;
+    let building = false;
+    let glue = false;
+    for (const ch of text) {
+        if (/\s/u.test(ch)) {
+            space = true;
+            building = false;
+            glue = false;
+            continue;
+        }
+        const last = tokens[tokens.length - 1];
+        if (last && !space && (glue || CLOSING.test(ch))) {
+            last.text += ch;
+            building = building || !SOLO.test(ch);
+        } else if (SOLO.test(ch)) {
+            tokens.push({ text: ch, space });
+            building = false;
+        } else if (last && building && !space) {
+            last.text += ch;
+        } else {
+            tokens.push({ text: ch, space });
+            building = true;
+        }
+        glue = OPENING.test(ch);
+        space = false;
+    }
+    return tokens;
+};
+
+const bare = (word) => word.toLowerCase().replace(/’/g, '\'').replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
+const capitalized = (word) => {
+    const letters = word.replace(/^[^\p{L}]+/u, '');
+    return letters.length > 1 && /^\p{Lu}/u.test(letters) && /\p{Ll}/u.test(letters);
+};
+
+/**
+ * What breaking between token `i` and the next costs (COST).
+ */
+const breakCost = (tokens, i, rules, cjk) => {
+    const a = tokens[i], b = tokens[i + 1];
+    const wordA = bare(a.text), wordB = bare(b.text);
+    if (rules.abbreviations.has(wordA) && /\.$/.test(a.text)) return COST.binds;
+    if (SENTENCE_END.test(a.text)) return COST.sentence;
+    if (CLAUSE_END.test(a.text) || DASH.test(a.text) || DASH.test(b.text)) return COST.clause;
+    if (!b.space) return COST.cjk;
+    if (rules.bindsNext.has(wordA) || rules.titles.has(wordA)) return COST.binds;
+    // Two capitalized words in a row are a name, unless the first is
+    // capitalized only because it starts the sentence.
+    const startsSentence = i === 0 || SENTENCE_END.test(tokens[i - 1].text);
+    if (rules.namesByCapitals && !startsSentence && capitalized(a.text) && capitalized(b.text)) return COST.binds;
+    if (rules.leansNext.has(wordA)) return COST.leans;
+    if (rules.conjunctions.has(wordB)) return COST.beforeConjunction;
+    if (rules.prepositions.has(wordB)) return COST.beforePreposition;
+    // A space in CJK text stands for punctuation (Netflix Japanese and
+    // Chinese replace 、。， with one).
+    return cjk ? COST.clause : COST.plain;
+};
+
+/**
+ * One sentence's tokens with their widths and break costs, for the
+ * splitting and line breaking below.
+ */
+const prepare = (text, rules, cjk) => {
+    const tokens = tokenize(text);
+    const space = cjk ? 0.5 : 1;
+    // offset[k]: width of tokens 0..k-1 with the spaces between them.
+    const offset = [0];
+    // chars[k]: width of tokens 0..k-1 without spaces (the timing share).
+    const chars = [0];
+    tokens.forEach((token, k) => {
+        const width = widthOf(token.text, cjk);
+        offset.push(offset[k] + width + (k > 0 && token.space ? space : 0));
+        chars.push(chars[k] + width);
+    });
+    const costs = tokens.slice(0, -1).map((_, k) => breakCost(tokens, k, rules, cjk));
+    return {
+        tokens,
+        costs,
+        chars,
+        width: (i, j) => offset[j] - offset[i] - (i > 0 && tokens[i].space ? space : 0),
+        join: (i, j) => tokens.slice(i, j).map((token, k) => (k > 0 && token.space ? ' ' : '') + token.text).join(''),
+    };
+};
+
+/**
+ * The lines of tokens i..j-1 as one cue: one line if it fits, else two
+ * (when allowed) at the break of least cost; null when they do not fit.
+ * A single token wider than a line is let through on its own line (a word
+ * is never cut).
+ */
+const breakLines = (sentence, i, j, limits) => {
+    const { width, join, costs, tokens } = sentence;
+    if (width(i, j) <= limits.chars || j - i === 1) {
+        return { lines: [join(i, j)], cost: 0 };
+    }
+    if (limits.lines < 2) return null;
+    let best = null;
+    for (let k = i + 1; k < j; k += 1) {
+        const top = width(i, k), bottom = width(k, j);
+        if (top > limits.chars || bottom > limits.chars) continue;
+        const difference = (top - bottom) / limits.chars;
+        let cost = costs[k - 1] + (difference > 0 ? difference * TOP_HEAVY_COST : -difference * BOTTOM_HEAVY_COST);
+        const topWords = tokens.slice(i, k).filter((token, n) => n === 0 || token.space).length;
+        if (!limits.cjk && topWords <= 2) cost += LONELY_TOP_COST;
+        if (best === null || cost < best.cost) best = { lines: [join(i, k), join(k, j)], cost };
+    }
+    return best;
+};
+
+/**
+ * Split one sentence into cue-sized parts (dynamic programming over the
+ * token boundaries, the least total cost): each part fits the lines, and its
+ * estimated speech (its share of the sentence's span) is at most 7 s unless
+ * it is a single token. Returns [{ from, to, lines }] over token indices.
+ */
+const splitSentence = (sentence, spanMs, limits) => {
+    const { tokens, costs, chars, width } = sentence;
+    const n = tokens.length;
+    const total = chars[n] || 1;
+    const timeAt = (k) => spanMs * chars[k] / total;
+    const best = new Array(n + 1).fill(null);
+    best[0] = { cost: 0, from: -1, lines: null };
+    for (let j = 1; j <= n; j += 1) {
+        for (let i = j - 1; i >= 0; i -= 1) {
+            if (best[i] === null) continue;
+            if (j - i > 1 && width(i, j) > limits.chars * limits.lines) break;
+            const span = timeAt(j) - timeAt(i);
+            if (j - i > 1 && span > MAX_CUE_MS) break;
+            const broken = breakLines(sentence, i, j, limits);
+            if (broken === null) continue;
+            let cost = best[i].cost + CUE_COST + broken.cost + (j < n ? CUE_BREAK_WEIGHT * costs[j - 1] : 0);
+            const whole = i === 0 && j === n;
+            if (!whole) {
+                if (span < SHORTEST_PART_MS) cost += FLASH_COST;
+                else if (span < MIN_CUE_MS) cost += SHORT_COST;
+                const fragment = limits.cjk
+                    ? width(i, j) < limits.chars / 3
+                    : tokens.slice(i, j).filter((token, k) => k === 0 || token.space).length <= 2;
+                if (fragment) cost += FRAGMENT_COST;
+            }
+            if (best[j] === null || cost < best[j].cost) best[j] = { cost, from: i, lines: broken.lines };
+        }
+    }
+    const parts = [];
+    for (let j = n; j > 0; j = best[j].from) {
+        parts.unshift({ from: best[j].from, to: j, lines: best[j].lines });
+    }
+    return parts;
+};
+
+/**
+ * One sentence's parts in video time: { startMs, speechEndMs, text, width,
+ * cps }. The first part starts with the sentence; each later one at its
+ * share of the characters, or at the place speech resumes (`onsets`) that
+ * is nearest its share, when that place is nearer its share than any other
+ * part's and within ONSET_SNAP_MS. Its speech ends where the next part's
+ * starts, the last part's where the sentence's does.
+ */
+const layoutSentence = (input, settings, rules) => {
+    const script = SCRIPTS[scriptOf(input.text)];
+    const limits = {
+        cjk: script.cjk,
+        chars: script.cjk ? Math.round(CJK_LINE_AT_42 * settings.lineLength / 42) : settings.lineLength,
+        lines: settings.lines,
+    };
+    const cps = READING_SPEEDS[settings.readingSpeed] * script.readingScale;
+    const sentence = prepare(input.text, rules, script.cjk);
+    if (sentence.tokens.length === 0) return [];
+    const startMs = input.startMs;
+    const endMs = Math.max(input.endMs, startMs);
+    const parts = splitSentence(sentence, endMs - startMs, limits);
+    const total = sentence.chars[sentence.tokens.length] || 1;
+    const shares = parts.map((part) => startMs + Math.round((endMs - startMs) * sentence.chars[part.from] / total));
+    const starts = shares.slice();
+    const snapped = new Array(parts.length).fill(null);
+    for (const onset of input.onsets) {
+        if (onset <= startMs || onset >= endMs) continue;
+        let nearest = 0;
+        shares.forEach((share, k) => {
+            if (Math.abs(onset - share) < Math.abs(onset - shares[nearest])) nearest = k;
+        });
+        const distance = Math.abs(onset - shares[nearest]);
+        if (nearest === 0 || distance > ONSET_SNAP_MS) continue;
+        if (snapped[nearest] === null || distance < Math.abs(snapped[nearest] - shares[nearest])) snapped[nearest] = onset;
+    }
+    snapped.forEach((onset, k) => {
+        if (onset !== null) starts[k] = onset;
+    });
+    // Strictly in order, even for a span far shorter than its text.
+    for (let k = 1; k < starts.length; k += 1) starts[k] = Math.max(starts[k], starts[k - 1] + 1);
+    return parts.map((part, k) => {
+        const text = part.lines.join('\n');
+        return {
+            startMs: starts[k],
+            speechEndMs: k + 1 < parts.length ? starts[k + 1] : Math.max(endMs, starts[k]),
+            text,
+            width: widthOf(text, script.cjk),
+            cps,
+        };
+    });
+};
+
+/**
+ * The cues of a whole AI track.
+ * @param {Iterable<{ startMs: number, endMs: number, text: string, onsets: number[] }>} sentences
+ *   what the shell recognized (transcribe.rs `Sentence`), in any order
+ * @param {{ readingSpeed: 'slow' | 'standard' | 'fast', lineLength: number, lines: number }} settings
+ * @param {{ language?: string | null, frameRate?: number | null }} [options]
+ *   the language shown (its break rules), the video's frame rate (the gap)
+ * @returns {{ startMs: number, endMs: number, text: string }[]} in order, never overlapping
+ */
+const layoutTrack = (sentences, settings, options = {}) => {
+    checkSettings(settings);
+    const rules = rulesFor(options.language);
+    const frameRate = isTime(options.frameRate) && options.frameRate > 0 ? options.frameRate : DEFAULT_FRAME_RATE;
+    const gapMs = Math.round(GAP_FRAMES * 1000 / frameRate);
+    const sorted = [...sentences];
+    sorted.forEach(checkSentence);
+    sorted.sort((a, b) => a.startMs - b.startMs);
+    const parts = sorted.flatMap((sentence) => layoutSentence(sentence, settings, rules));
+    return parts.map((part, k) => {
+        const start = part.startMs;
+        const readingMs = Math.round(part.width / part.cps * 1000);
+        let end = Math.min(part.speechEndMs + LEAD_OUT_MS, start + Math.max(readingMs + READING_PAD_MS, MIN_CUE_MS));
+        end = Math.min(Math.max(end, start + MIN_CUE_MS), start + MAX_CUE_MS);
+        const next = parts[k + 1];
+        if (next) {
+            const latest = next.startMs - gapMs;
+            // Closer than CHAIN_UNDER_MS (or overlapping): end the minimum
+            // gap before it.
+            if (latest - end < CHAIN_UNDER_MS) end = Math.min(latest, start + MAX_CUE_MS);
+            // The next one starts within the gap: touch it, never overlap.
+            if (end <= start) end = Math.max(next.startMs, start + 1);
+        }
+        return { startMs: start, endMs: end, text: part.text };
+    });
+};
+
+module.exports = {
+    layoutTrack,
+    widthOf,
+    tokenize,
+    READING_SPEEDS,
+    LINE_LENGTH,
+    LINE_COUNTS,
+    DEFAULT_LAYOUT,
+    MAX_CUE_MS,
+    MIN_CUE_MS,
+};

@@ -1,0 +1,290 @@
+// Copyright (C) 2017-2026 Smart code 203358507
+
+// The AI subtitle layout (routes/Player/subtitleLayout.js): recognized
+// sentences in, cues out, laid out to the published standards
+// (docs/subtitles/standards-research.md). Michael on 0.1.55: "the subtitles
+// stay for too long and still appear before speech ... some subs are too
+// long, i think we need a word limit", and on two screenshots, a 98-character
+// cue on one line across the whole screen ("thats way too long for a row, it
+// should be wrapped") and a 232-character single sentence ("Way too much
+// text").
+
+const {
+    layoutTrack,
+    widthOf,
+    DEFAULT_LAYOUT,
+    READING_SPEEDS,
+    MAX_CUE_MS,
+    MIN_CUE_MS,
+} = require('../src/routes/Player/subtitleLayout');
+const { rulesFor } = require('../src/routes/Player/subtitleLayoutRules');
+
+const GAP_MS = 83;
+
+const sentence = (startMs, endMs, text, onsets = []) => ({ startMs, endMs, text, onsets });
+const lay = (sentences, settings = {}, options = {}) =>
+    layoutTrack(sentences, { ...DEFAULT_LAYOUT, ...settings }, { language: 'en', ...options });
+const linesOf = (cues) => cues.flatMap((cue) => cue.text.split('\n'));
+const words = (text) => text.split(/\s+/).filter(Boolean);
+const english = rulesFor('en');
+const bare = (word) => word.toLowerCase().replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
+
+// Every cue within the limits: at most `lines` lines of at most `chars`
+// characters, at most 7 s on screen, in order, never overlapping.
+const expectWithinLimits = (cues, { chars = 42, lines = 2 } = {}) => {
+    for (const cue of cues) {
+        const rows = cue.text.split('\n');
+        expect(rows.length).toBeLessThanOrEqual(lines);
+        for (const row of rows) expect(row.length).toBeLessThanOrEqual(chars);
+        expect(cue.endMs - cue.startMs).toBeLessThanOrEqual(MAX_CUE_MS);
+        expect(cue.endMs).toBeGreaterThan(cue.startMs);
+    }
+    for (let i = 0; i + 1 < cues.length; i += 1) {
+        expect(cues[i + 1].startMs).toBeGreaterThan(cues[i].startMs);
+        expect(cues[i].endMs).toBeLessThanOrEqual(cues[i + 1].startMs - GAP_MS);
+    }
+};
+
+// No line and no cue ends on a word that belongs to the next one (an
+// article, a pronoun, an auxiliary, a common adjective, a title), unless the
+// sentence ends there ("should have.").
+const expectNoBrokenPairs = (cues) => {
+    for (const row of linesOf(cues)) {
+        const lastWord = words(row).pop();
+        const last = bare(lastWord);
+        const broken = !/[.?!]$/.test(lastWord) && (english.bindsNext.has(last) || english.titles.has(last));
+        expect(broken ? `"${row}" ends on "${last}"` : 'ok').toBe('ok');
+        expect(row.trim()).not.toMatch(/\.\.\.|…/);
+    }
+};
+
+// The words come out as they went in: nothing dropped, nothing added (no
+// ellipses), nothing reordered.
+const expectSameWords = (cues, text) => {
+    expect(words(cues.map((cue) => cue.text.replace(/\n/g, ' ')).join(' '))).toEqual(words(text));
+};
+
+const MICHAEL_ROW = 'Captain Waygoleon was a perfect example of the kind of person that every magic knight should have.';
+const MICHAEL_LONG = 'I know I don\'t need to remind you, but once the magic knights decide to enter the fray, they will never stop fighting in order to protect the clover kingdom and its people, even if it means they must put their own lives on the line.';
+
+describe('subtitle layout: Michael\'s two sentences', () => {
+    it('the 98-character row becomes cues of at most two 42-character lines', () => {
+        expect(MICHAEL_ROW.length).toBe(98);
+        const cues = lay([sentence(1000, 7500, MICHAEL_ROW)]);
+        expectWithinLimits(cues);
+        expectNoBrokenPairs(cues);
+        expectSameWords(cues, MICHAEL_ROW);
+        expect(cues.length).toBe(2);
+        // The name is never split.
+        expect(linesOf(cues).some((row) => row.includes('Captain Waygoleon'))).toBe(true);
+        // The first cue starts with the speech.
+        expect(cues[0].startMs).toBe(1000);
+    });
+
+    it('the 232-character sentence is split at its clauses, every cue within the limits', () => {
+        expect(MICHAEL_LONG.length).toBe(232);
+        const cues = lay([sentence(20000, 35000, MICHAEL_LONG)]);
+        expectWithinLimits(cues);
+        expectNoBrokenPairs(cues);
+        expectSameWords(cues, MICHAEL_LONG);
+        expect(cues.length).toBeGreaterThanOrEqual(3);
+        // Every cue ends where a reader would pause: on a comma, or before a
+        // conjunction or a preposition (the standards' order of preference).
+        for (const [index, cue] of cues.slice(0, -1).entries()) {
+            const next = bare(words(cues[index + 1].text)[0]);
+            const good = /[,.]$/.test(cue.text) || english.conjunctions.has(next) || english.prepositions.has(next);
+            expect(good ? 'ok' : `"${cue.text}" | "${cues[index + 1].text}"`).toBe('ok');
+        }
+        // The last cue leaves with the speech (+500 ms at most).
+        expect(cues[cues.length - 1].endMs).toBeLessThanOrEqual(35000 + 500);
+    });
+});
+
+describe('subtitle layout: where lines and cues break', () => {
+    it('one line when it fits', () => {
+        const cues = lay([sentence(0, 2000, 'We should leave after lunch.')]);
+        expect(cues.map((cue) => cue.text)).toEqual(['We should leave after lunch.']);
+    });
+
+    it('never splits an article or an adjective from its noun', () => {
+        const text = 'We walked all the way down to the old harbour in the pouring rain that night.';
+        for (const lineLength of [32, 36, 42]) {
+            const cues = lay([sentence(0, 5000, text)], { lineLength });
+            expectWithinLimits(cues, { chars: lineLength });
+            expectNoBrokenPairs(cues);
+            expectSameWords(cues, text);
+        }
+    });
+
+    it('never splits a first and last name, nor a title from the name', () => {
+        const text = 'Yesterday afternoon I finally met Harry Potter and Mr. Weasley at the station.';
+        for (const lineLength of [32, 36, 40, 42, 46, 50]) {
+            const rows = linesOf(lay([sentence(0, 5000, text)], { lineLength }));
+            expect(rows.some((row) => row.includes('Harry Potter'))).toBe(true);
+            expect(rows.some((row) => row.includes('Mr. Weasley'))).toBe(true);
+        }
+    });
+
+    it('keeps a pronoun, an auxiliary or a negation with its verb', () => {
+        const text = 'Whatever happens out there tonight, we will not give up on the people who need us.';
+        for (const lineLength of [32, 36, 42]) {
+            const rows = linesOf(lay([sentence(0, 5000, text)], { lineLength }));
+            for (const row of rows) {
+                expect(row).not.toMatch(/\b(we|will|not)$/);
+            }
+        }
+    });
+
+    it('prefers a bottom-heavy pair of lines and never leaves one or two words on top', () => {
+        const text = 'When the bell rings at noon we will meet again by the old gate.';
+        const cues = lay([sentence(0, 4000, text)]);
+        expect(cues.length).toBe(1);
+        const [top, bottom] = cues[0].text.split('\n');
+        expect(words(top).length).toBeGreaterThan(2);
+        expect(top.length).toBeLessThanOrEqual(bottom.length);
+    });
+
+    it('adds no ellipses and drops no words', () => {
+        const text = 'This goes on for a while, and then a little longer, and then it goes on even longer than anyone expected it to.';
+        const cues = lay([sentence(0, 9000, text)]);
+        expectSameWords(cues, text);
+        expect(cues.map((cue) => cue.text).join(' ')).not.toMatch(/\.\.\.|…/);
+    });
+});
+
+describe('subtitle layout: CJK', () => {
+    it('counts full-width as 1 and half-width as 0.5', () => {
+        expect(widthOf('こんにちは', true)).toBe(5);
+        expect(widthOf('abc', true)).toBe(1.5);
+        expect(widthOf('漢字ab', true)).toBe(3);
+        expect(widthOf('abc', false)).toBe(3);
+    });
+
+    it('breaks Japanese at 16 per line by default, by character, no line starting with punctuation', () => {
+        const text = 'あの時はどうしても言えなかったけど、本当はずっと君のことを待っていたんだ。';
+        expect(widthOf(text, true)).toBeGreaterThan(32);
+        const cues = lay([sentence(0, 8000, text)], {}, { language: 'ja' });
+        expect(cues.length).toBeGreaterThanOrEqual(2);
+        for (const row of linesOf(cues)) {
+            expect(widthOf(row, true)).toBeLessThanOrEqual(16);
+            expect(row).not.toMatch(/^[、。！？」』）ー]/);
+            expect(row).not.toMatch(/ /);
+        }
+        expect(cues.map((cue) => cue.text.replace(/\n/g, '')).join('')).toBe(text);
+        // The comma is where it splits.
+        expect(cues[0].text.replace(/\n/g, '')).toMatch(/、$/);
+    });
+
+    it('scales the CJK line from 16 at 42 with the viewer\'s line length', () => {
+        const text = 'あの時はどうしても言えなかったけど本当はずっと待っていた';
+        const narrow = linesOf(lay([sentence(0, 8000, text)], { lineLength: 32 }, { language: 'ja' }));
+        const wide = linesOf(lay([sentence(0, 8000, text)], { lineLength: 50 }, { language: 'ja' }));
+        for (const row of narrow) expect(widthOf(row, true)).toBeLessThanOrEqual(Math.round(16 * 32 / 42));
+        for (const row of wide) expect(widthOf(row, true)).toBeLessThanOrEqual(Math.round(16 * 50 / 42));
+        expect(Math.max(...wide.map((row) => widthOf(row, true)))).toBeGreaterThan(Math.round(16 * 32 / 42));
+    });
+});
+
+describe('subtitle layout: durations', () => {
+    it('a 5-character line in an 11 s music-filled region is up 1 s, not 11', () => {
+        const cues = lay([sentence(10000, 21400, 'Yeah.')]);
+        expect(cues).toEqual([{ startMs: 10000, endMs: 10000 + MIN_CUE_MS, text: 'Yeah.' }]);
+    });
+
+    it('holds a line for its reading time plus 500 ms, but not past its speech by more than 500 ms', () => {
+        const text = 'The last train back leaves at a quarter past nine.'; // 50 characters
+        // Said over 6 s: the reading time ends it, not the speech.
+        // Two lines: 49 characters read, the space that became the line
+        // break is not one.
+        const [standard] = lay([sentence(0, 6000, text)]);
+        expect(widthOf(standard.text, false)).toBe(49);
+        expect(standard.endMs).toBe(Math.round(49 / READING_SPEEDS.standard * 1000) + 500);
+        const [slow] = lay([sentence(0, 6000, text)], { readingSpeed: 'slow' });
+        expect(slow.endMs).toBe(Math.round(49 / READING_SPEEDS.slow * 1000) + 500);
+        // Fast speech: the lead-out caps it.
+        const [fast] = lay([sentence(0, 2000, text)]);
+        expect(fast.endMs).toBe(2500);
+    });
+
+    it('stops a line the minimum gap before the next one', () => {
+        const cues = lay([sentence(0, 2500, 'We should leave after lunch today.'), sentence(2700, 4000, 'Fine.')]);
+        expect(cues[0].endMs).toBe(2700 - GAP_MS);
+    });
+
+    it('closes a gap under 500 ms to the minimum gap, keeps a longer one', () => {
+        // The first line's own end: 12 characters at 17 per second, 706 ms,
+        // plus 500. The next starting 394 ms after that is chained.
+        const chained = lay([sentence(0, 1000, 'Wait for me.'), sentence(1600, 3000, 'Fine.')]);
+        expect(chained[0].endMs).toBe(1600 - GAP_MS);
+        const apart = lay([sentence(0, 1000, 'Wait for me.'), sentence(2600, 3500, 'Fine.')]);
+        expect(apart[0].endMs).toBe(1206);
+    });
+
+    it('uses two frames of the video as the gap when the frame rate is known', () => {
+        const cues = lay([sentence(0, 2500, 'We should leave after lunch today.'), sentence(2700, 4000, 'Fine.')], {}, { frameRate: 25 });
+        expect(cues[0].endMs).toBe(2700 - 80);
+    });
+
+    it('holds a short line 1 s when the next allows, and never into the next line', () => {
+        const cues = lay([sentence(0, 300, 'Eh.'), sentence(600, 900, 'Oh.'), sentence(5000, 5300, 'Ah.')]);
+        expect(cues[0].endMs).toBe(600 - GAP_MS);
+        expect(cues[1].endMs).toBe(600 + MIN_CUE_MS);
+        expect(cues[2].endMs).toBe(5000 + MIN_CUE_MS);
+    });
+
+    it('never keeps a cue up past 7 s, and splits a slowly spoken sentence so its parts fit', () => {
+        const text = 'Well... I suppose we could try the northern pass, if the snow has cleared by then.';
+        const cues = lay([sentence(0, 16000, text)]);
+        expectWithinLimits(cues);
+        expect(cues.length).toBeGreaterThanOrEqual(3);
+        for (const cue of cues) expect(cue.endMs - cue.startMs).toBeLessThanOrEqual(MAX_CUE_MS);
+    });
+
+    it('times the parts of a sentence by their share of its characters, snapped to a nearer speech onset', () => {
+        // Two parts of about 45 characters each: the second's share is near
+        // 5000. An onset at 5600 is nearer that than the first part's start,
+        // so the second part starts there.
+        const text = 'We crossed the river before the sun came up, and nobody saw us leave the village behind.';
+        const plain = lay([sentence(0, 10000, text)]);
+        expect(plain.length).toBe(2);
+        const share = plain[1].startMs;
+        expect(Math.abs(share - 5000)).toBeLessThan(600);
+        const snapped = lay([sentence(0, 10000, text, [share + 600])]);
+        expect(snapped[1].startMs).toBe(share + 600);
+        // An onset nearer the first part's start than the second's share is
+        // not the second part's.
+        const early = lay([sentence(0, 10000, text, [1000])]);
+        expect(early[1].startMs).toBe(share);
+    });
+});
+
+describe('subtitle layout: the viewer\'s settings', () => {
+    const text = 'Captain Waygoleon was a perfect example of the kind of person that every magic knight should have.';
+
+    it('one line per cue when the viewer asks for one', () => {
+        const cues = lay([sentence(0, 7000, text)], { lines: 1 });
+        expectWithinLimits(cues, { lines: 1 });
+        expectSameWords(cues, text);
+        expect(cues.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it('a longer line length makes fewer, wider lines', () => {
+        const narrow = lay([sentence(0, 7000, text)], { lineLength: 32 });
+        const wide = lay([sentence(0, 7000, text)], { lineLength: 50 });
+        expectWithinLimits(narrow, { chars: 32 });
+        expectWithinLimits(wide, { chars: 50 });
+        expect(linesOf(wide).length).toBeLessThan(linesOf(narrow).length);
+    });
+
+    it('a slower reading speed holds lines longer', () => {
+        const cues = (readingSpeed) => lay([sentence(0, 6000, 'The last train back leaves at a quarter past nine.')], { readingSpeed });
+        expect(cues('slow')[0].endMs).toBeGreaterThan(cues('standard')[0].endMs);
+        expect(cues('standard')[0].endMs).toBeGreaterThan(cues('fast')[0].endMs);
+    });
+
+    it('refuses settings it does not know, loudly', () => {
+        expect(() => lay([], { readingSpeed: 'warp' })).toThrow(/reading speed/);
+        expect(() => lay([], { lineLength: 80 })).toThrow(/line length/);
+        expect(() => lay([], { lines: 3 })).toThrow(/lines/);
+    });
+});
