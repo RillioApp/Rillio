@@ -917,6 +917,9 @@ const useSubtitles = ({
         const onExtraSubtitlesTrackLoaded = (track: SubtitleTrack, cues: [number, number][]) => {
             loadedCues.current = { trackId: track.id, cues: Array.isArray(cues) ? cues : [] };
             setCuesTrackId(track.id);
+            // The AI track reports its own progress on its menu row; "loaded"
+            // would be false before its first line.
+            if (track.generated) return;
             toast.show({
                 type: 'success',
                 title: t('PLAYER_SUBTITLES_LOADED'),

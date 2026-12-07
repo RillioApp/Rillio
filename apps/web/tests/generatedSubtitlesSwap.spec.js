@@ -56,11 +56,11 @@ describe('the shown AI subtitle track takes new text in place', () => {
     it('parses the new text when the AI track is already selected', async () => {
         const video = shownVideo();
         await flush();
-        expect(subtitlesParser.parse).toHaveBeenLastCalledWith(VTT_A);
+        expect(subtitlesParser.parse).toHaveBeenLastCalledWith(VTT_A, { allowEmpty: true });
 
         expect(() => video.dispatch({ type: 'command', commandName: 'setGeneratedSubtitles', commandArgs: { text: VTT_B } })).not.toThrow();
         await flush();
-        expect(subtitlesParser.parse).toHaveBeenLastCalledWith(VTT_B);
+        expect(subtitlesParser.parse).toHaveBeenLastCalledWith(VTT_B, { allowEmpty: true });
     });
 
     it('converts SRT text the same way as a first load does', async () => {

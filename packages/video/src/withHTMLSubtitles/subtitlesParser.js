@@ -3,7 +3,11 @@ var binarySearchUpperBound = require('./binarySearchUpperBound');
 
 var CRITICAL_ERROR_CODE = 0;
 
-function parse(text) {
+// `options.allowEmpty`: a track that may legitimately have no cues yet (the
+// live AI track before its first line) resolves empty; a subtitle FILE with no
+// cues is broken and still rejects.
+function parse(text, options) {
+    var allowEmpty = Boolean(options && options.allowEmpty);
     return new Promise(function(resolve, reject) {
         var parser = new VTTJS.WebVTT.Parser(window, VTTJS.WebVTT.StringDecoder());
         var errors = [];
@@ -71,7 +75,7 @@ function parse(text) {
             // if subtitle cues are available, we will not reject the promise
             if (cues.length === 0 && errors.length) {
                 reject(errors[0]);
-            } else if (cuesByTime.times.length === 0) {
+            } else if (cuesByTime.times.length === 0 && !allowEmpty) {
                 reject(new Error('Missing subtitle track cues'));
             } else {
                 resolve(cuesByTime);

@@ -10,11 +10,14 @@ var subtitlesConverter = require('./subtitlesConverter');
 
 // Subtitle text (SRT or WebVTT) to cues. The converter is synchronous and may
 // throw; starting from a resolved promise turns a throw into a rejection, so
-// every caller handles a bad file in its own catch.
-function textToCues(text) {
+// every caller handles a bad file in its own catch. A generated (AI) track may
+// be empty: it has no lines until the recognizer sends its first.
+function textToCues(text, track) {
     return Promise.resolve(text)
         .then(subtitlesConverter.convert)
-        .then(subtitlesParser.parse);
+        .then(function(vtt) {
+            return subtitlesParser.parse(vtt, { allowEmpty: Boolean(track && track.generated) });
+        });
 }
 
 function withHTMLSubtitles(Video) {
@@ -440,7 +443,9 @@ function withHTMLSubtitles(Video) {
 
                         function loadSubtitles(track, isFallback) {
                             getSubtitlesData(track, isFallback)
-                                .then(textToCues)
+                                .then(function(text) {
+                                    return textToCues(text, track);
+                                })
                                 .then(function(result) {
                                     if (selectedTrackId !== selectedTrack.id) {
                                         return;
@@ -658,7 +663,7 @@ function withHTMLSubtitles(Video) {
                             }
                         }
                         if (selectedTrackId === generated.id) {
-                            textToCues(commandArgs.text)
+                            textToCues(commandArgs.text, generated)
                                 .then(function(result) {
                                     if (selectedTrackId !== generated.id) {
                                         return;
