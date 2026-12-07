@@ -146,10 +146,11 @@ const COST = Object.freeze({
     // A line starting with the particle of the word before (君のこと / を):
     // dearer than a break anywhere else in CJK text.
     beforeParticle: 10,
-    // After a hyphen or a slash inside one word (tokenize): for a word wider
-    // than the line; a protected pair aside, the last place to break.
-    insideWord: 12,
     leans: 14,
+    // After a hyphen or a slash inside one word (tokenize): for a word wider
+    // than the line; dearer than every other break but a protected pair
+    // (binds), the last place to break.
+    insideWord: 20,
     binds: 40,
 });
 /**

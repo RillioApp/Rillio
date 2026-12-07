@@ -159,6 +159,15 @@ describe('subtitle layout: where lines and cues break', () => {
         for (const cue of cues) expect(cue.text).not.toBe('He said');
     });
 
+    it('breaks inside a hyphenated word only as the last resort, after any leaning word', () => {
+        // Review round 3: a break inside a word cost less than one after a
+        // word that leans on the next (a pronoun, a question word).
+        const text = 'you it that which who what state-of-the-art where when how why';
+        const rows = linesOf(lay([sentence(0, 5000, text)]));
+        expect(rows.length).toBe(2);
+        for (const row of rows) expect(row.endsWith('-') ? `"${row}" breaks inside a word` : 'ok').toBe('ok');
+    });
+
     it('adds no ellipses and drops no words', () => {
         const text = 'This goes on for a while, and then a little longer, and then it goes on even longer than anyone expected it to.';
         const cues = lay([sentence(0, 9000, text)]);
