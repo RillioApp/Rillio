@@ -5,7 +5,25 @@
 
 const fs = require('fs');
 const path = require('path');
-const { volumeMax, PLAIN_MAX_VOLUME } = require('../src/routes/Player/volumeMax');
+const { volumeMax, stepVolume, PLAIN_MAX_VOLUME } = require('../src/routes/Player/volumeMax');
+
+describe('stepVolume (the keys, the shortcut and the wheel)', () => {
+    it('steps by 5 up to the reported ceiling', () => {
+        expect(stepVolume(100, 1, 200)).toBe(105);
+        expect(stepVolume(198, 1, 200)).toBe(200);
+        expect(stepVolume(200, 1, 200)).toBe(200);
+        expect(stepVolume(98, 1, null)).toBe(100);
+    });
+
+    it('steps by 5 down to 0', () => {
+        expect(stepVolume(3, -1, 200)).toBe(0);
+        expect(stepVolume(150, -1, 200)).toBe(145);
+    });
+
+    it('never lowers the volume on a step up (a ceiling not reported yet reads 100)', () => {
+        expect(stepVolume(150, 1, null)).toBe(150);
+    });
+});
 
 describe('volumeMax', () => {
     it('is what the player reports', () => {
@@ -44,5 +62,11 @@ describe('the shell player reports mpv volume-max as maxVolume', () => {
             expect(source).not.toMatch(/\?\s*200\s*:/);
             expect(source).not.toMatch(/Math\.min\([^)]*,\s*200\)/);
         }
+    });
+
+    it('steps the volume in one place, so no input has a ceiling of its own', () => {
+        const source = fs.readFileSync(path.join(__dirname, '../src/routes/Player/Player.tsx'), 'utf8');
+        // Review 1, P3-4: the wheel stopped at a hardcoded 100.
+        expect(source).not.toMatch(/volume\s*[+-]\s*5/);
     });
 });

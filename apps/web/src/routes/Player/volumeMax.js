@@ -14,4 +14,15 @@ const PLAIN_MAX_VOLUME = 100;
 const volumeMax = (reported) =>
     typeof reported === 'number' && isFinite(reported) && reported > 0 ? reported : PLAIN_MAX_VOLUME;
 
-module.exports = { volumeMax, PLAIN_MAX_VOLUME };
+const VOLUME_STEP = 5;
+
+// One step of the volume keys, the volume shortcut and the mouse wheel
+// (`direction` 1 up, -1 down), all against the same ceiling as the slider.
+// A step up never LOWERS the volume: a level above a ceiling that is not
+// reported yet (it reads 100 for a moment) stays where it is.
+const stepVolume = (volume, direction, reported) => direction > 0 ?
+    Math.max(volume, Math.min(volume + VOLUME_STEP, volumeMax(reported)))
+    :
+    Math.max(volume - VOLUME_STEP, 0);
+
+module.exports = { volumeMax, stepVolume, PLAIN_MAX_VOLUME };
