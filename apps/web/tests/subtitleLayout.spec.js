@@ -129,7 +129,11 @@ describe('subtitle layout: where lines and cues break', () => {
     it('keeps a pronoun, an auxiliary or a negation with its verb', () => {
         const text = 'Whatever happens out there tonight, we will not give up on the people who need us.';
         for (const lineLength of [32, 36, 42]) {
-            const rows = linesOf(lay([sentence(0, 5000, text)], { lineLength }));
+            const cues = lay([sentence(0, 5000, text)], { lineLength });
+            // Not vacuous: every word is there, on more than one line.
+            expectSameWords(cues, text);
+            const rows = linesOf(cues);
+            expect(rows.length).toBeGreaterThan(1);
             for (const row of rows) {
                 expect(row).not.toMatch(/\b(we|will|not)$/);
             }
@@ -190,6 +194,10 @@ describe('subtitle layout: CJK', () => {
         const text = 'あの時はどうしても言えなかったけど本当はずっと待っていた';
         const narrow = linesOf(lay([sentence(0, 8000, text)], { lineLength: 32 }, { language: 'ja' }));
         const wide = linesOf(lay([sentence(0, 8000, text)], { lineLength: 50 }, { language: 'ja' }));
+        // Not vacuous: both hold the whole text, the narrow one on more lines.
+        expect(narrow.join('')).toBe(text);
+        expect(wide.join('')).toBe(text);
+        expect(narrow.length).toBeGreaterThan(wide.length);
         for (const row of narrow) expect(widthOf(row, true)).toBeLessThanOrEqual(Math.round(16 * 32 / 42));
         for (const row of wide) expect(widthOf(row, true)).toBeLessThanOrEqual(Math.round(16 * 50 / 42));
         expect(Math.max(...wide.map((row) => widthOf(row, true)))).toBeGreaterThan(Math.round(16 * 32 / 42));

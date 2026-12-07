@@ -48,7 +48,9 @@ const READING_SPEEDS = Object.freeze({ slow: 13, standard: 17, fast: 20 });
 const LINE_LENGTH = Object.freeze({ min: 32, max: 50 });
 /** How many lines a cue may have. */
 const LINE_COUNTS = Object.freeze([1, 2]);
-const DEFAULT_LAYOUT = Object.freeze({ readingSpeed: 'standard', lineLength: 42, lines: 2 });
+/** The standard Latin line (Netflix English), the default line length. */
+const STANDARD_LINE = 42;
+const DEFAULT_LAYOUT = Object.freeze({ readingSpeed: 'standard', lineLength: STANDARD_LINE, lines: 2 });
 
 /** Never longer on screen (Netflix, Prime Video, ESIST). */
 const MAX_CUE_MS = 7000;
@@ -78,8 +80,11 @@ const GAP_FRAMES = 2;
 const DEFAULT_FRAME_RATE = 24;
 /** A part starts at a place speech resumes only when that is this near its share. */
 const ONSET_SNAP_MS = 2500;
-/** The CJK line at the default 42 Latin characters (Netflix Simplified Chinese; Japanese SDH). */
-const CJK_LINE_AT_42 = 16;
+/**
+ * The CJK line at the standard Latin line (Netflix Simplified Chinese;
+ * Japanese SDH); the viewer's line length scales it by the same ratio.
+ */
+const CJK_LINE_AT_STANDARD = 16;
 
 // Per script: CJK counting and reading speed against Latin's. Japanese is
 // read at 7 characters per second where English is read at 20 (Netflix
@@ -448,7 +453,7 @@ const layoutSentence = (input, settings, language, fit) => {
     const rules = rulesFor(language, scriptName);
     const limits = {
         cjk: script.cjk,
-        chars: script.cjk ? Math.round(CJK_LINE_AT_42 * settings.lineLength / 42) : settings.lineLength,
+        chars: script.cjk ? Math.round(CJK_LINE_AT_STANDARD * settings.lineLength / STANDARD_LINE) : settings.lineLength,
         lines: settings.lines,
         // No line wider than the box on screen: the browser must not wrap one.
         fit,
