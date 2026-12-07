@@ -8,11 +8,14 @@ import useToast from 'rillio/common/Toast/useToast';
 import useProfile from 'rillio/common/useProfile';
 import { serverFetch } from 'rillio/common/serverFetch';
 import { getPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
+import { saveCacheMeta } from 'rillio/common/cacheMetadata';
 
 // The offer behind the toast (jest-covered in tests/preloadOffer.spec.js).
 const { offerPreload, isActive } = require('./preloadOffer');
 // What a running preload is doing (jest-covered in tests/preloadStatus.spec.js).
 const { describePreload, isSettled, nextStats, shortEpisodeLabel, PRELOAD_POLL_MS, PRELOAD_NOTICE_MS } = require('./preloadStatus');
+// The record a preload leaves on its torrent (jest-covered in tests/episodePreload.spec.js).
+const { episodeCacheMeta } = require('rillio/routes/MetaDetails/VideosList/episodePreload');
 
 // Offers to preload the NEXT episode's torrent into the local cache while the
 // current one plays, so the binge transition starts instantly. The prompt shows
@@ -58,7 +61,8 @@ type PendingPausedStart = {
 type UseNextEpisodePreloadArgs = {
     player: {
         selected: { streamRequest?: ResourceRequest | null; metaRequest?: ResourceRequest | null } | null;
-        nextVideo: { streams?: Stream[]; id?: string; episode?: number; title?: string } | null;
+        nextVideo: { streams?: Stream[]; id?: string; season?: number; episode?: number; title?: string } | null;
+        metaItem?: { type: string; content?: any } | null;
     };
     video: {
         state: any;
@@ -350,6 +354,17 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
         const isCurrent = () => mounted.current && liveVideoId.current === forVideoId;
         const label = labelOf(player.nextVideo);
         const nextVideoId = typeof player.nextVideo?.id === 'string' ? player.nextVideo.id : null;
+        // The title and episode it is for, as on start (the record below).
+        const recordFor = {
+            metaItem: player.metaItem?.type === 'Ready' ? player.metaItem.content : null,
+            metaId: seriesMetaId,
+            type: seriesType,
+            video: { id: nextVideoId, season: player.nextVideo?.season, episode: player.nextVideo?.episode },
+            metaTransportUrl: player.selected?.metaRequest?.base ?? null,
+            // The core picks the next stream from the addon of the one
+            // playing (next_stream_update).
+            streamTransportUrl: player.selected?.streamRequest?.base ?? null,
+        };
         // useCacheDownload POSTs { infoHash, fileIdx } to /cache/download and
         // pins the torrent; quiet, because the preload words its own
         // messages and shows its progress on the next-episode control.
@@ -375,6 +390,12 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
                     title: t('PRELOAD_STARTED_TOAST', { episode: label }),
                     timeout: PRELOAD_NOTICE_MS,
                 });
+                // Which title and episode this torrent is, as the episode
+                // list's Preload records it: the series page and the Cached
+                // page find the episode's file by it, whatever its file name.
+                if (serverUrl === null || recordFor.metaId === null || recordFor.type === null || recordFor.video.id === null) return;
+                saveCacheMeta(serverUrl, infoHash.toLowerCase(), episodeCacheMeta({ ...recordFor, fileIdx }))
+                    .catch((error) => console.error('useNextEpisodePreload: saving the cache metadata failed; other pages find the episode only by its file name', error));
             })
             .catch((error: Error) => {
                 if (!isCurrent()) return;

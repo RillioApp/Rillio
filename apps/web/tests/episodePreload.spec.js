@@ -20,6 +20,8 @@ const {
     watchRanker,
     preloadPlan,
     sharedRun,
+    episodeEvidence,
+    episodeCacheMeta,
     removeAction,
     removeMenuItem,
     withoutDownloads,
@@ -663,6 +665,62 @@ describe('the player\'s next-episode preload on the drawer\'s row', () => {
         expect(sharedRun({ videoId: `${SHOW}:1:6`, own, nextEpisode })).toBe(own);
         // No player run yet: the row's own.
         expect(sharedRun({ videoId: E5, own, nextEpisode: { ...nextEpisode, run: null } })).toBe(own);
+    });
+
+    it('once the player\'s preload finishes, the row is Preloaded (its torrent is tied to the episode like the list\'s own runs)', () => {
+        // Found live (round 3 drawer check): the ring said ready while the
+        // drawer's row went blank, as the player's torrent had no record of
+        // the title and only the list's own runs counted as evidence.
+        const playerRun = { start: 'ok', infoHash: SINGLE, fileIdx: 0 };
+        const nextEpisode = { videoId: E5, run: playerRun, stats: stats({ streamProgress: 1 }), canStart: false };
+        const evidence = episodeEvidence({ videos, runs: {}, nextEpisode });
+        expect(evidence[E5]).toEqual([{ infoHash: SINGLE, fileIdx: 0 }]);
+        const entries = [{ infoHash: SINGLE, pinned: true, state: 'live' }];
+        const filesByHash = { [SINGLE]: [{ index: 0, path: 'release.mkv', length: GB, downloaded: GB, selected: true, video: true }] };
+        const offers = episodeCacheOffers({ entries, filesByHash, metaId: SHOW, videos, evidence, page });
+        const state = rowState({ resolving: false, ...sharedRun({ videoId: E5, own: { run: null, runStats: null }, nextEpisode }), offer: offers[E5]?.best ?? null, offerStats: null });
+        expect(state.kind).toBe('preloaded');
+    });
+
+    it('the record a preload leaves (the list\'s or the player\'s) ties its torrent to the episode on every page', () => {
+        // Found live: after the player preloaded the next episode, the series
+        // page could not tell which episode the torrent was (no record, a
+        // file name that does not name the show).
+        const metaItem = { id: SHOW, name: 'Show', poster: 'p.jpg', background: null, logo: null, releaseInfo: '2011-' };
+        const meta = episodeCacheMeta({
+            metaItem, metaId: SHOW, type: 'series', video: { id: E5, season: 1, episode: 5 },
+            metaTransportUrl: cinemeta.transportUrl, streamTransportUrl: torrentio.transportUrl, fileIdx: 0,
+        });
+        expect(meta).toEqual({
+            metaId: SHOW, type: 'series', name: 'Show', poster: 'p.jpg', background: null, logo: null, year: '2011-',
+            videoId: E5, season: 1, episode: 5,
+            metaTransportUrl: cinemeta.transportUrl, streamTransportUrl: torrentio.transportUrl, fileIdx: 0,
+        });
+        const entries = [{ infoHash: SINGLE, pinned: true, state: 'live', meta }];
+        const filesByHash = { [SINGLE]: [{ index: 0, path: 'release.mkv', length: GB, downloaded: GB, selected: true, video: true }] };
+        // The series page: no run, no evidence, only the record.
+        const offers = episodeCacheOffers({ entries, filesByHash, metaId: SHOW, videos, evidence: {}, page });
+        expect(offers[E5].best).toMatchObject({ infoHash: SINGLE, fileIdx: 0, complete: true, pinned: true });
+        expect(Object.keys(offers)).toEqual([E5]);
+        // A movie-like id (the video is the title): no videoId, no episode.
+        const movie = episodeCacheMeta({ metaItem: null, metaId: SHOW, type: 'movie', video: { id: SHOW }, metaTransportUrl: null, streamTransportUrl: null, fileIdx: null });
+        expect(movie).toMatchObject({ name: '', poster: null, videoId: null, season: null, episode: null });
+    });
+
+    it('evidence: the episode\'s own torrent stream, the list\'s run and the player\'s run; never a failed run', () => {
+        const ownStream = { infoHash: OTHER, fileIdx: 2 };
+        const withOwn = videos.map((video) => (video.id === E5 ? { ...video, streams: [ownStream] } : video));
+        const runs = { [E5]: { start: 'ok', infoHash: PACK, fileIdx: 4 } };
+        const nextEpisode = { videoId: E5, run: { start: 'pending', infoHash: SINGLE, fileIdx: null }, stats: null, canStart: false };
+        expect(episodeEvidence({ videos: withOwn, runs, nextEpisode })[E5]).toEqual([
+            ownStream,
+            { infoHash: PACK, fileIdx: 4 },
+            { infoHash: SINGLE },
+        ]);
+        const failed = { videoId: E5, run: { start: 'failed', infoHash: SINGLE, fileIdx: null }, stats: null, canStart: true };
+        expect(episodeEvidence({ videos, runs: {}, nextEpisode: failed })[E5]).toBeUndefined();
+        // Outside the player there is no next-episode preload.
+        expect(episodeEvidence({ videos, runs: {}, nextEpisode: null })).toEqual({});
     });
 });
 

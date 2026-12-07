@@ -407,6 +407,62 @@ const sharedRun = ({ videoId, own, nextEpisode }) => (nextEpisode && nextEpisode
     own);
 
 /**
+ * The streams known for each episode, which tie a torrent to the title and
+ * name the episode's file (episodeCacheOffers' `evidence`): the episode's own
+ * torrent stream, this list's preload of it and, in the player's drawer, the
+ * player's next-episode preload of it (the row shows that run: sharedRun; its
+ * torrent need not carry a record of the title). A failed run is no evidence.
+ *
+ * videos: the rows ({ id, streams }); runs: this list's, by video id;
+ * nextEpisode: as in preloadPlan, null outside the player.
+ * Returns { [videoId]: [{ infoHash, fileIdx? }] }; a video with none is absent.
+ */
+const episodeEvidence = ({ videos, runs, nextEpisode }) => {
+    const ran = (run) => (run && run.start !== 'failed' && typeof run.infoHash === 'string' ?
+        [{ infoHash: run.infoHash, ...(typeof run.fileIdx === 'number' ? { fileIdx: run.fileIdx } : {}) }]
+        :
+        []);
+    const known = {};
+    for (const video of videos) {
+        const own = Array.isArray(video.streams) && video.streams.length === 1 && typeof video.streams[0].infoHash === 'string' ? [video.streams[0]] : [];
+        const player = nextEpisode && nextEpisode.videoId === video.id ? ran(nextEpisode.run) : [];
+        const streams = [...own, ...ran(runs[video.id]), ...player];
+        if (streams.length > 0) known[video.id] = streams;
+    }
+    return known;
+};
+
+/**
+ * The record a preload leaves on its torrent (common/cacheMetadata's
+ * CacheMeta, as the player's eager write makes for what plays): which title
+ * and episode it is, so every page finds the episode's file again (the
+ * Cached page names it, the series page and the drawer mark the row) whatever
+ * the torrent's file names say. Written by the list's Preload and by the
+ * player's next-episode preload alike.
+ *
+ * video: { id, season?, episode? }; streamTransportUrl: the addon that listed
+ * the stream; fileIdx: the file the engine took.
+ */
+const episodeCacheMeta = ({ metaItem, metaId, type, video, metaTransportUrl, streamTransportUrl, fileIdx }) => {
+    const field = (key) => (metaItem && metaItem[key] !== undefined ? metaItem[key] : null);
+    return {
+        metaId,
+        type,
+        name: metaItem && typeof metaItem.name === 'string' ? metaItem.name : '',
+        poster: field('poster'),
+        background: field('background'),
+        logo: field('logo'),
+        year: field('releaseInfo'),
+        videoId: video.id !== metaId ? video.id : null,
+        season: typeof video.season === 'number' ? video.season : null,
+        episode: typeof video.episode === 'number' ? video.episode : null,
+        metaTransportUrl,
+        streamTransportUrl,
+        fileIdx,
+    };
+};
+
+/**
  * Remove from device for a row, the Cached page's delete (useCacheRemove:
  * POST /cache/delete, the whole download) of every download holding the
  * episode, so the row is back to nothing after it.
@@ -506,6 +562,8 @@ module.exports = {
     canStartPreload,
     preloadPlan,
     sharedRun,
+    episodeEvidence,
+    episodeCacheMeta,
     removeAction,
     removeMenuItem,
     withoutDownloads,

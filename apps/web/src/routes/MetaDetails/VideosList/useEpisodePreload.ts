@@ -41,7 +41,7 @@ import { POLL_MS } from '../StreamsList/useCachedStreams';
 const {
     resolvePreloadSource, listedStream, watchingFor, episodeOnDevice, entriesToList, watchRanker,
     episodeCacheOffers, rowState, menuItem, canStartPreload, detailsFile,
-    preloadPlan, sharedRun, removeAction, removeMenuItem, withoutDownloads,
+    preloadPlan, sharedRun, episodeEvidence, episodeCacheMeta, removeAction, removeMenuItem, withoutDownloads,
 } = require('./episodePreload');
 const { tiedEntries } = require('../StreamsList/cachedEpisodeMatch');
 const { pollSequential } = require('../StreamsList/pollSequential') as {
@@ -175,22 +175,15 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
         return () => { generation.current += 1; };
     }, [metaId]);
 
-    // Streams known for each episode: a Preload's (it was downloaded for
-    // this episode) and the episode's own torrent stream. They tie a torrent
-    // to the title and name the episode's file (episodePreload.episodeCacheOffers).
-    const evidence = React.useMemo(() => {
-        const known: Record<string, { infoHash: string, fileIdx?: number }[]> = {};
-        for (const video of videos) {
-            const own = Array.isArray(video.streams) && video.streams.length === 1 && typeof video.streams[0].infoHash === 'string' ? [video.streams[0]] : [];
-            const run = runs[video.id];
-            const ran = run !== undefined && run.start !== 'failed' ?
-                [{ infoHash: run.infoHash, ...(typeof run.fileIdx === 'number' ? { fileIdx: run.fileIdx } : {}) }]
-                :
-                [];
-            if (own.length + ran.length > 0) known[video.id] = [...own, ...ran];
-        }
-        return known;
-    }, [videos, runs]);
+    // Streams known for each episode: the episode's own torrent stream, a
+    // Preload's and (the drawer's next episode) the player's preload. They tie
+    // a torrent to the title and name the episode's file (episodeCacheOffers).
+    const nextRun = nextEpisode?.run ?? null;
+    const nextVideoId = nextEpisode?.videoId ?? null;
+    const evidence: Record<string, { infoHash: string, fileIdx?: number }[]> = React.useMemo(
+        () => episodeEvidence({ videos, runs, nextEpisode: nextVideoId === null ? null : { videoId: nextVideoId, run: nextRun } }),
+        [videos, runs, nextVideoId, nextRun],
+    );
     const evidenceKey = React.useMemo(() => Object.entries(evidence)
         .map(([id, streams]) => `${id}=${streams.map((s) => `${s.infoHash}:${String(s.fileIdx)}`).join(',')}`)
         .sort()
@@ -406,23 +399,17 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
                 // player's eager write records it on play
                 // (useCacheMetadata): the Cached page names it, and
                 // this row finds it again after a reload.
-                const meta: CacheMeta = {
+                const meta: CacheMeta = episodeCacheMeta({
+                    metaItem,
                     metaId,
                     type,
-                    name: typeof metaItem?.name === 'string' ? metaItem.name : '',
-                    poster: metaItem?.poster ?? null,
-                    background: metaItem?.background ?? null,
-                    logo: metaItem?.logo ?? null,
-                    year: metaItem?.releaseInfo ?? null,
-                    videoId: video.id !== metaId ? video.id : null,
-                    season: typeof video.season === 'number' ? video.season : null,
-                    episode: typeof video.episode === 'number' ? video.episode : null,
+                    video,
                     metaTransportUrl,
                     // The addon that listed the stream; the episode's own
                     // stream came with the meta, from the meta addon.
                     streamTransportUrl: typeof stream.addonTransportUrl === 'string' ? stream.addonTransportUrl : metaTransportUrl,
                     fileIdx,
-                };
+                });
                 saveCacheMeta(serverUrl, infoHash, meta)
                     .catch((error) => console.error('useEpisodePreload: saving the cache metadata failed; the row finds the file by its stream this session only', error));
             })
