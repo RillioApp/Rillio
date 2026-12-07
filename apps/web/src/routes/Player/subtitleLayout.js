@@ -12,7 +12,9 @@
 // The rules and every number are the published standards', read for this
 // (docs/subtitles/standards-research.md, "Recommended Rillio defaults"):
 // - at most `lines` lines of `lineLength` characters (Netflix English 42;
-//   CJK 16 at 42, scaled with the viewer's choice), never over 7 s;
+//   CJK 16 at 42, scaled with the viewer's choice), each no wider than the
+//   box on screen in the font shown (so the browser never wraps a line into
+//   a third), never over 7 s;
 // - a long sentence splits into cues at the best places: sentence ends,
 //   then clause punctuation, then before a conjunction or a preposition;
 //   never inside a pair the rules tables protect (subtitleLayoutRules.js);
@@ -161,6 +163,16 @@ const checkSettings = (settings) => {
     if (!LINE_COUNTS.includes(lines)) {
         throw new Error(`subtitleLayout: ${JSON.stringify(lines)} lines is not one of ${LINE_COUNTS.join(', ')}`);
     }
+};
+
+// The box on screen: the width a line may take and the cue's font to
+// measure a text in, both px (withHTMLSubtitles' `extraSubtitlesFit`).
+const checkFit = (fit) => {
+    const ok = fit && isTime(fit.room) && fit.room >= 0 && typeof fit.measure === 'function';
+    if (!ok) {
+        throw new Error(`subtitleLayout: not a box to fit: ${JSON.stringify(fit)}`);
+    }
+    return fit;
 };
 
 const checkSentence = (sentence) => {
@@ -318,24 +330,35 @@ const breakCost = (tokens, i, rules, cjk) => {
  * One sentence's tokens with their widths and break costs, for the
  * splitting and line breaking below.
  */
-const prepare = (text, rules, cjk) => {
+const prepare = (text, rules, limits) => {
+    const { cjk, fit } = limits;
     const tokens = tokenize(text);
     const space = cjk ? 0.5 : 1;
+    const spacePx = fit === null ? 0 : fit.measure(' ');
     // offset[k]: width of tokens 0..k-1 with the spaces between them.
     const offset = [0];
+    // offsetPx[k]: the same on screen, in the cue's font (with a fit).
+    const offsetPx = [0];
     // chars[k]: width of tokens 0..k-1 without spaces (the timing share).
     const chars = [0];
     tokens.forEach((token, k) => {
         const width = widthOf(token.text, cjk);
-        offset.push(offset[k] + width + (k > 0 && token.space ? space : 0));
+        const gap = k > 0 && token.space;
+        offset.push(offset[k] + width + (gap ? space : 0));
+        offsetPx.push(fit === null ? 0 : offsetPx[k] + fit.measure(token.text) + (gap ? spacePx : 0));
         chars.push(chars[k] + width);
     });
     const costs = tokens.slice(0, -1).map((_, k) => breakCost(tokens, k, rules, cjk));
+    const width = (i, j) => offset[j] - offset[i] - (i > 0 && tokens[i].space ? space : 0);
+    const widthPx = (i, j) => offsetPx[j] - offsetPx[i] - (i > 0 && tokens[i].space ? spacePx : 0);
     return {
         tokens,
         costs,
         chars,
-        width: (i, j) => offset[j] - offset[i] - (i > 0 && tokens[i].space ? space : 0),
+        width,
+        // Tokens i..j-1 fit one line: the viewer's characters, and the box on
+        // screen. A single token always does (a word is never cut).
+        fitsLine: (i, j) => j - i === 1 || (width(i, j) <= limits.chars && (fit === null || widthPx(i, j) <= fit.room)),
         join: (i, j) => tokens.slice(i, j).map((token, k) => (k > 0 && token.space ? ' ' : '') + token.text).join(''),
     };
 };
@@ -348,16 +371,15 @@ const prepare = (text, rules, cjk) => {
  * it are not left as a fragment cue.
  */
 const breakLines = (sentence, i, j, limits) => {
-    const { width, join, costs, tokens } = sentence;
-    if (width(i, j) <= limits.chars || j - i === 1) {
+    const { width, join, costs, tokens, fitsLine } = sentence;
+    if (fitsLine(i, j)) {
         return { lines: [join(i, j)], cost: 0 };
     }
     if (limits.lines < 2) return null;
-    const fits = (from, to) => to - from === 1 || width(from, to) <= limits.chars;
     let best = null;
     for (let k = i + 1; k < j; k += 1) {
         const top = width(i, k), bottom = width(k, j);
-        if (!fits(i, k) || !fits(k, j)) continue;
+        if (!fitsLine(i, k) || !fitsLine(k, j)) continue;
         const difference = (top - bottom) / limits.chars;
         let cost = costs[k - 1] + (difference > 0 ? difference * TOP_HEAVY_COST : -difference * BOTTOM_HEAVY_COST);
         const topWords = tokens.slice(i, k).filter((token, n) => n === 0 || token.space).length;
@@ -420,7 +442,7 @@ const splitSentence = (sentence, spanMs, limits) => {
  * part's and within ONSET_SNAP_MS. Its speech ends where the next part's
  * starts, the last part's where the sentence's does.
  */
-const layoutSentence = (input, settings, language) => {
+const layoutSentence = (input, settings, language, fit) => {
     const scriptName = scriptOf(input.text, language);
     const script = SCRIPTS[scriptName];
     const rules = rulesFor(language, scriptName);
@@ -428,9 +450,11 @@ const layoutSentence = (input, settings, language) => {
         cjk: script.cjk,
         chars: script.cjk ? Math.round(CJK_LINE_AT_42 * settings.lineLength / 42) : settings.lineLength,
         lines: settings.lines,
+        // No line wider than the box on screen: the browser must not wrap one.
+        fit,
     };
     const cps = READING_SPEEDS[settings.readingSpeed] * script.readingScale;
-    const sentence = prepare(input.text, rules, script.cjk);
+    const sentence = prepare(input.text, rules, limits);
     if (sentence.tokens.length === 0) return [];
     const startMs = input.startMs;
     // Trimmed here, not in the shell: the span is the voice detector's
@@ -500,7 +524,7 @@ const mergeParts = (a, b) => {
     if (a.rules !== b.rules || a.limits.cjk !== b.limits.cjk) return null;
     if (b.speechEndMs - a.startMs > MAX_CUE_MS) return null;
     const plain = joinText(a.plain, b.plain);
-    const sentence = prepare(plain, a.rules, a.limits.cjk);
+    const sentence = prepare(plain, a.rules, a.limits);
     const broken = breakLines(sentence, 0, sentence.tokens.length, a.limits);
     if (broken === null) return null;
     const text = broken.lines.join('\n');
@@ -512,13 +536,17 @@ const mergeParts = (a, b) => {
  * @param {Iterable<{ startMs: number, endMs: number, text: string, onsets: number[] }>} sentences
  *   what the shell recognized (transcribe.rs `Sentence`), in any order
  * @param {{ readingSpeed: 'slow' | 'standard' | 'fast', lineLength: number, lines: number }} settings
- * @param {{ language?: string | null, frameRate?: number | null }} [options]
- *   the language shown (its break rules), the video's frame rate (the gap)
+ * @param {{ language?: string | null, frameRate?: number | null, fit?: { room: number, measure: (text: string) => number } | null }} [options]
+ *   the language shown (its break rules), the video's frame rate (the gap),
+ *   the box on screen: the width a line may take and a text's width in the
+ *   cue's font, px (a line of two or more words is never wider; null: the
+ *   viewer's line length alone)
  * @returns {{ startMs: number, endMs: number, text: string }[]} in order, never overlapping
  */
 const layoutTrack = (sentences, settings, options = {}) => {
     checkSettings(settings);
     const language = isString(options.language) ? options.language : null;
+    const fit = options.fit === undefined || options.fit === null ? null : checkFit(options.fit);
     const frameRate = isTime(options.frameRate) && options.frameRate > 0 ? options.frameRate : DEFAULT_FRAME_RATE;
     const gapMs = Math.round(GAP_FRAMES * 1000 / frameRate);
     const sorted = [...sentences];
@@ -532,7 +560,7 @@ const layoutTrack = (sentences, settings, options = {}) => {
         const endMs = Math.max(sentence.endMs, sentence.startMs);
         return { ...sentence, endMs: next ? Math.min(endMs, next.startMs) : endMs };
     });
-    const parts = spans.flatMap((sentence) => layoutSentence(sentence, settings, language));
+    const parts = spans.flatMap((sentence) => layoutSentence(sentence, settings, language, fit));
     // Strictly in order across sentences too: two sentences heard from the
     // same moment, or a sentence heard in no time, follow one another.
     for (let k = 1; k < parts.length; k += 1) {

@@ -483,3 +483,123 @@ describe('subtitle layout: the viewer\'s settings', () => {
         expect(() => lay([], { lines: 3 })).toThrow(/lines/);
     });
 });
+
+// The box on screen (packages/video/src/withHTMLSubtitles/subtitleBox.js):
+// a line of two or more words is never wider than the box in the font shown,
+// so the browser never wraps a cue into more lines than the setting. Review
+// on the first round: at size 150 on a 16:9 window the 42-character lines
+// wrapped into 3 or 4.
+const { subtitleBoxWidth, textRoom, CUE_PADDING_EM } = require('../../../packages/video/src/withHTMLSubtitles/subtitleBox');
+const NUNITO = require('./fixtures/nunitoSansWidths.json').em;
+
+describe('subtitle layout: the box on screen', () => {
+    // A face where every character is `px` wide.
+    const monospace = (px) => (text) => [...text].length * px;
+
+    it('no line is wider than the box, when that is less than the setting', () => {
+        const fit = { room: 300, measure: monospace(10) };
+        const cues = lay([sentence(1000, 7500, MICHAEL_ROW)], {}, { fit });
+        expectWithinLimits(cues, { chars: 30 });
+        expectSameWords(cues, MICHAEL_ROW);
+        const japanese = lay([sentence(0, 8000, 'あの時はどうしても言えなかったけど、本当はずっと君のことを待っていたんだ。')], {}, { language: 'ja', fit: { room: 200, measure: monospace(20) } });
+        expect(japanese.length).toBeGreaterThan(1);
+        for (const row of linesOf(japanese)) expect([...row].length).toBeLessThanOrEqual(10);
+    });
+
+    it('a box wider than the setting changes nothing', () => {
+        const texts = (fit) => lay([sentence(1000, 7500, MICHAEL_ROW)], {}, { fit }).map((cue) => cue.text);
+        expect(texts({ room: 2000, measure: monospace(10) })).toEqual(texts(null));
+    });
+
+    it('refuses a box it cannot measure, loudly', () => {
+        expect(() => lay([], {}, { fit: { room: -1, measure: monospace(10) } })).toThrow(/box to fit/);
+        expect(() => lay([], {}, { fit: { room: Number.NaN, measure: monospace(10) } })).toThrow(/box to fit/);
+        expect(() => lay([], {}, { fit: { room: 300 } })).toThrow(/box to fit/);
+    });
+
+    // Nunito Sans' advance widths (tests/fixtures/nunitoSansWidths.json),
+    // the font size the renderer sets (size / 25 vmin, whole vmin) and the
+    // box for the window and the picture.
+    const DIALOGUE = [
+        MICHAEL_ROW,
+        MICHAEL_LONG,
+        'Whatever happens out there tonight, we will not give up on the people who need us.',
+        'We walked all the way down to the old harbour in the pouring rain that night.',
+        'The last train back leaves at a quarter past nine, so we should hurry.',
+        'I suppose we could try the northern pass, if the weather holds until morning.',
+        'Mom, why would anyone want to go home now? We were winning, weren\'t we?',
+        'WHAT ARE YOU DOING HERE AT THIS HOUR, SAM? WE MUST LEAVE NOW.',
+        'It costs a million dollars and three and a half percent interest per year.',
+        'Yesterday afternoon I finally met Harry Potter and Mr. Weasley at the station.',
+        'Do you remember what Owen told me about the man who worked in the mill?',
+    ];
+    // CJK characters are not in Nunito Sans: the fallback face draws them
+    // full-width, an em.
+    const FULL_WIDTH_EM = 1;
+    const emOf = (text) => [...text].reduce((sum, ch) => {
+        if (NUNITO[ch] !== undefined) return sum + NUNITO[ch];
+        if (widthOf(ch, true) === 1) return sum + FULL_WIDTH_EM;
+        throw new Error(`no width for ${JSON.stringify(ch)}`);
+    }, 0);
+    const WINDOWS = [
+        { width: 1920, height: 1080, aspect: 16 / 9 },
+        { width: 1280, height: 720, aspect: 16 / 9 },
+        { width: 1920, height: 1080, aspect: 2.39 },
+        { width: 1440, height: 1080, aspect: 16 / 9 },
+        { width: 960, height: 720, aspect: 4 / 3 },
+        { width: 1000, height: 1000, aspect: 16 / 9 },
+    ];
+    const SIZES = [75, 100, 125, 150, 175, 200, 250];
+    const SUBTITLE_SIZE_PER_VMIN = 25;
+
+    it('a laid-out cue never needs more lines than the setting, at any box width and font size', () => {
+        const sentences = DIALOGUE.map((text, k) => sentence(k * 20000, k * 20000 + 6000, text));
+        let checked = 0;
+        for (const view of WINDOWS) {
+            for (const size of SIZES) {
+                const fontPx = Math.floor(size / SUBTITLE_SIZE_PER_VMIN) * Math.min(view.width, view.height) / 100;
+                const box = subtitleBoxWidth(view, view.aspect, 'contain');
+                // Where the browser wraps: the box less the cue's padding.
+                const room = box - 2 * CUE_PADDING_EM * fontPx;
+                const fit = { room: textRoom(box, fontPx), measure: (text) => emOf(text) * fontPx };
+                for (const lines of [1, 2]) {
+                    for (const lineLength of [32, 42, 50]) {
+                        const cues = lay(sentences, { lineLength, lines }, { fit });
+                        expectSameWords(cues, DIALOGUE.join(' '));
+                        for (const cue of cues) {
+                            const rows = cue.text.split('\n');
+                            expect(rows.length).toBeLessThanOrEqual(lines);
+                            for (const row of rows) {
+                                const over = emOf(row) * fontPx > room;
+                                expect(over ? `size ${size} in ${view.width}x${view.height}:"${row}" is ${Math.round(emOf(row) * fontPx)} px in ${Math.round(room)}` : 'fits').toBe('fits');
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        expect(checked).toBeGreaterThan(SIZES.length * WINDOWS.length * DIALOGUE.length);
+    });
+
+    it('so does a Japanese cue, with Latin words in it', () => {
+        const text = 'これはiPhone 15 Pro Maxの新しいカメラです。あの時はどうしても言えなかったけど、本当はずっと君のことを待っていたんだ。';
+        let checked = 0;
+        for (const view of WINDOWS) {
+            for (const size of SIZES) {
+                const fontPx = Math.floor(size / SUBTITLE_SIZE_PER_VMIN) * Math.min(view.width, view.height) / 100;
+                const box = subtitleBoxWidth(view, view.aspect, 'contain');
+                const room = box - 2 * CUE_PADDING_EM * fontPx;
+                const fit = { room: textRoom(box, fontPx), measure: (part) => emOf(part) * fontPx };
+                const cues = lay([sentence(0, 9000, text)], {}, { language: 'ja', fit });
+                // Every character, in order (a line break may stand for a space).
+                expect(cues.map((cue) => cue.text).join('').replace(/\s/g, '')).toBe(text.replace(/\s/g, ''));
+                for (const row of linesOf(cues)) {
+                    expect(emOf(row) * fontPx <= room ? 'fits' : `size ${size} in ${view.width}x${view.height}: "${row}"`).toBe('fits');
+                    checked += 1;
+                }
+            }
+        }
+        expect(checked).toBeGreaterThan(SIZES.length * WINDOWS.length);
+    });
+});

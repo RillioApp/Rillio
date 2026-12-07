@@ -7,7 +7,12 @@ var binarySearchUpperBound = require('./binarySearchUpperBound');
 var subtitlesParser = require('./subtitlesParser');
 var subtitlesRenderer = require('./subtitlesRenderer');
 var subtitlesConverter = require('./subtitlesConverter');
-var subtitleBoxWidth = require('./subtitleBox').subtitleBoxWidth;
+var subtitleBox = require('./subtitleBox');
+
+// The cue's font size: `size` / 25 vmin, in whole vmin (100 is 4 vmin), and
+// larger on a 720p screen.
+var SIZE_PER_VMIN = 25;
+var SCREEN_720P_FONT_SCALE = 1.538;
 
 // Subtitle text (SRT or WebVTT) to cues. The converter is synchronous and may
 // throw; starting from a resolved promise turns a throw into a rejection, so
@@ -109,10 +114,11 @@ function withHTMLSubtitles(Video) {
             removeNativeTrack();
             subtitlesElement.style.display = '';
         }
-        // The box a line wraps in follows the picture as shown (subtitleBox):
-        // its aspect comes from the player (the shell's `pictureAspect`) or,
-        // with an HTML video, from the element; a resize of the window or of
-        // the picture lays the shown cues out again.
+        // The AI track's lines wrap in a box that follows the picture as shown
+        // (subtitleBox): its aspect comes from the player (the shell's
+        // `pictureAspect`) or, with an HTML video, from the element; a resize
+        // of the window or of the picture lays the shown cues out again.
+        // Other tracks keep the full width (their lines are the author's).
         var pictureAspect = null;
         var videoScale = 'contain';
         function shownPictureAspect() {
@@ -124,10 +130,48 @@ function withHTMLSubtitles(Video) {
             }
             return null;
         }
+        function boxWidth() {
+            return subtitleBox.subtitleBoxWidth({ width: containerElement.clientWidth, height: containerElement.clientHeight }, shownPictureAspect(), videoScale);
+        }
+        function cueFontVmin() {
+            return Math.floor((size / SIZE_PER_VMIN) * (window.screen720p ? SCREEN_720P_FONT_SCALE : 1));
+        }
+        // What the AI track is laid out to (`extraSubtitlesFit`): the width a
+        // line may take in the box and the cue's font as a CSS font, so the
+        // layout measures its lines as they will be drawn (subtitleLayout.js
+        // `fit`) and the browser never wraps one. Null without a box.
+        var fit = null;
+        function updateFit() {
+            if (destroyed) {
+                return;
+            }
+            var box = boxWidth();
+            var fontPx = cueFontVmin() * Math.min(window.innerWidth, window.innerHeight) / 100;
+            var next = null;
+            if (box !== null && fontPx > 0) {
+                var style = window.getComputedStyle(subtitlesElement);
+                next = {
+                    room: subtitleBox.textRoom(box, fontPx),
+                    font: style.fontStyle + ' ' + style.fontWeight + ' ' + fontPx + 'px ' + style.fontFamily
+                };
+            }
+            var same = next === null ? fit === null : fit !== null && fit.room === next.room && fit.font === next.font;
+            if (!same) {
+                fit = next;
+                onPropChanged('extraSubtitlesFit');
+            }
+        }
         function onBoxResize() {
             forceRender = true;
+            updateFit();
         }
         window.addEventListener('resize', onBoxResize);
+        // The player area can change size with the window unchanged (the
+        // page's layout); where the browser can tell, that is a resize too.
+        var areaObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(onBoxResize) : null;
+        if (areaObserver !== null) {
+            areaObserver.observe(containerElement);
+        }
         if (videoElement) {
             videoElement.addEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
             videoElement.addEventListener('webkitendfullscreen', onWebkitEndFullscreen);
@@ -166,7 +210,8 @@ function withHTMLSubtitles(Video) {
             extraSubtitlesTextColor: false,
             extraSubtitlesBackgroundColor: false,
             extraSubtitlesOutlineColor: false,
-            extraSubtitlesOpacity: false
+            extraSubtitlesOpacity: false,
+            extraSubtitlesFit: false
         };
 
         function getCurrentTime() {
@@ -224,15 +269,17 @@ function withHTMLSubtitles(Video) {
 
             subtitlesElement.style.bottom = offset + '%';
             subtitlesElement.style.opacity = opacity;
-            var boxWidth = subtitleBoxWidth({ width: containerElement.clientWidth, height: containerElement.clientHeight }, shownPictureAspect(), videoScale);
+            var generated = tracks.some(function(track) { return track.id === selectedTrackId && track.generated; });
+            var box = generated ? boxWidth() : null;
             subtitlesRenderer.render(cuesByTime, timeIndex).forEach(function(cueNode) {
                 cueNode.style.display = 'inline-block';
-                cueNode.style.padding = '0.2em';
+                cueNode.style.padding = subtitleBox.CUE_PADDING_EM + 'em';
                 cueNode.style.whiteSpace = 'pre-wrap';
-                cueNode.style.boxSizing = 'border-box';
-                cueNode.style.maxWidth = boxWidth === null ? '' : boxWidth + 'px';
-                var fontSizeMultiplier = window.screen720p ? 1.538 : 1;
-                cueNode.style.fontSize = Math.floor((size / 25) * fontSizeMultiplier) + 'vmin';
+                if (box !== null) {
+                    cueNode.style.boxSizing = 'border-box';
+                    cueNode.style.maxWidth = box + 'px';
+                }
+                cueNode.style.fontSize = cueFontVmin() + 'vmin';
                 cueNode.style.color = textColor;
                 cueNode.style.backgroundColor = backgroundColor;
                 cueNode.style.textShadow = '-0.15rem -0.15rem 0.15rem ' + outlineColor + ', 0px -0.15rem 0.15rem ' + outlineColor + ', 0.15rem -0.15rem 0.15rem ' + outlineColor + ', -0.15rem 0px 0.15rem ' + outlineColor + ', 0.15rem 0px 0.15rem ' + outlineColor + ', -0.15rem 0.15rem 0.15rem ' + outlineColor + ', 0px 0.15rem 0.15rem ' + outlineColor + ', 0.15rem 0.15rem 0.15rem ' + outlineColor;
@@ -286,11 +333,13 @@ function withHTMLSubtitles(Video) {
                 case 'pictureAspect': {
                     pictureAspect = typeof propValue === 'number' && propValue > 0 ? propValue : null;
                     forceRender = true;
+                    updateFit();
                     break;
                 }
                 case 'videoScale': {
                     videoScale = typeof propValue === 'string' ? propValue : 'contain';
                     forceRender = true;
+                    updateFit();
                     break;
                 }
             }
@@ -383,6 +432,13 @@ function withHTMLSubtitles(Video) {
 
                     return opacity;
                 }
+                case 'extraSubtitlesFit': {
+                    if (destroyed) {
+                        return null;
+                    }
+
+                    return fit;
+                }
                 case 'subtitlesTracks': {
                     if (Array.isArray(videoPropValue) && videoElement && videoElement.textTracks) {
                         return videoPropValue.filter(function(track) {
@@ -419,6 +475,12 @@ function withHTMLSubtitles(Video) {
                 case 'extraSubtitlesOpacity': {
                     events.emit('propValue', propName, getProp(propName, null));
                     observedProps[propName] = true;
+                    return true;
+                }
+                case 'extraSubtitlesFit': {
+                    observedProps[propName] = true;
+                    updateFit();
+                    events.emit('propValue', propName, getProp(propName, null));
                     return true;
                 }
                 default: {
@@ -540,6 +602,7 @@ function withHTMLSubtitles(Video) {
                         forceRender = true;
                         renderSubtitles();
                         onPropChanged('extraSubtitlesSize');
+                        updateFit();
                     }
 
                     return true;
@@ -756,6 +819,9 @@ function withHTMLSubtitles(Video) {
                     command('unload');
                     destroyed = true;
                     window.removeEventListener('resize', onBoxResize);
+                    if (areaObserver !== null) {
+                        areaObserver.disconnect();
+                    }
                     if (videoElement) {
                         videoElement.removeEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
                         videoElement.removeEventListener('webkitendfullscreen', onWebkitEndFullscreen);
@@ -767,6 +833,7 @@ function withHTMLSubtitles(Video) {
                     onPropChanged('extraSubtitlesBackgroundColor');
                     onPropChanged('extraSubtitlesOutlineColor');
                     onPropChanged('extraSubtitlesOpacity');
+                    onPropChanged('extraSubtitlesFit');
                     video.dispatch({ type: 'command', commandName: 'destroy' });
                     events.removeAllListeners();
                     containerElement.removeChild(subtitlesElement);
@@ -830,7 +897,7 @@ function withHTMLSubtitles(Video) {
     VideoWithHTMLSubtitles.manifest = {
         name: Video.manifest.name + 'WithHTMLSubtitles',
         external: Video.manifest.external,
-        props: Video.manifest.props.concat(['extraSubtitlesTracks', 'selectedExtraSubtitlesTrackId', 'extraSubtitlesDelay', 'extraSubtitlesSize', 'extraSubtitlesOffset', 'extraSubtitlesTextColor', 'extraSubtitlesBackgroundColor', 'extraSubtitlesOutlineColor', 'extraSubtitlesOpacity'])
+        props: Video.manifest.props.concat(['extraSubtitlesTracks', 'selectedExtraSubtitlesTrackId', 'extraSubtitlesDelay', 'extraSubtitlesSize', 'extraSubtitlesOffset', 'extraSubtitlesTextColor', 'extraSubtitlesBackgroundColor', 'extraSubtitlesOutlineColor', 'extraSubtitlesOpacity', 'extraSubtitlesFit'])
             .filter(function(value, index, array) { return array.indexOf(value) === index; }),
         commands: Video.manifest.commands.concat(['load', 'unload', 'destroy', 'addExtraSubtitlesTracks', 'addLocalSubtitles', 'setGeneratedSubtitles'])
             .filter(function(value, index, array) { return array.indexOf(value) === index; }),

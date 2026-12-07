@@ -38,4 +38,32 @@ function subtitleBoxWidth(area, aspect, videoScale) {
     return share * picture.width;
 }
 
-module.exports = { subtitleBoxWidth: subtitleBoxWidth };
+// A cue's padding on each side, in em (the renderer's; the box is border-box,
+// so the text has the box less twice this).
+var CUE_PADDING_EM = 0.2;
+// The AI track's lines are laid out to the room less this: the layout adds
+// up its words' widths, which can round differently from the browser's
+// measure of the whole line, and a line a fraction of a pixel too wide wraps.
+var ROUNDING_PX = 1;
+
+/**
+ * The width a line of the AI track may take in the box: the box less the
+ * cue's padding, measured in the cue's font by the layout
+ * (subtitleLayout.js `fit`), so the browser never wraps a laid-out line.
+ * @param {number} boxWidth the box, px (subtitleBoxWidth)
+ * @param {number} fontPx the cue's font size, px
+ * @returns {number} px, at least 0
+ */
+function textRoom(boxWidth, fontPx) {
+    if (!(boxWidth > 0) || !(fontPx > 0)) {
+        throw new Error('textRoom: no box (' + boxWidth + ' px) or font (' + fontPx + ' px)');
+    }
+    return Math.max(0, boxWidth - 2 * CUE_PADDING_EM * fontPx - ROUNDING_PX);
+}
+
+module.exports = {
+    subtitleBoxWidth: subtitleBoxWidth,
+    textRoom: textRoom,
+    CUE_PADDING_EM: CUE_PADDING_EM,
+    ROUNDING_PX: ROUNDING_PX
+};

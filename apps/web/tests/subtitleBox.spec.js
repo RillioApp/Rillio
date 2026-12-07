@@ -4,7 +4,22 @@
 // 16:9 or wider picture and 90% of a 4:3, square or vertical one (BBC
 // subtitle guidelines; docs/subtitles/standards-research.md).
 
-const { subtitleBoxWidth } = require('../../../packages/video/src/withHTMLSubtitles/subtitleBox');
+const { subtitleBoxWidth, textRoom, CUE_PADDING_EM, ROUNDING_PX } = require('../../../packages/video/src/withHTMLSubtitles/subtitleBox');
+
+describe('textRoom', () => {
+    it('is the box less the cue\'s padding on both sides, and a pixel for rounding', () => {
+        expect(textRoom(1000, 40)).toBeCloseTo(1000 - 2 * CUE_PADDING_EM * 40 - ROUNDING_PX, 6);
+    });
+
+    it('is never negative', () => {
+        expect(textRoom(10, 40)).toBe(0);
+    });
+
+    it('fails loud without a box or a font size', () => {
+        expect(() => textRoom(0, 40)).toThrow(/no box/);
+        expect(() => textRoom(1000, 0)).toThrow(/no box/);
+    });
+});
 
 describe('subtitleBoxWidth', () => {
     it('is 68% of a 16:9 picture that fills a 16:9 window', () => {

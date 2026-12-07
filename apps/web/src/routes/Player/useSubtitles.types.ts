@@ -55,6 +55,9 @@ export type VideoSubtitleState = {
     extraSubtitlesOffset: number | null,
     extraSubtitlesDelay: number | null,
     extraSubtitlesSize: number | null,
+    // The box the AI track is laid out to: the width a line may take (px)
+    // and the cue's CSS font (withHTMLSubtitles); null without a box.
+    extraSubtitlesFit: { room: number, font: string } | null,
 };
 
 export type VideoEvents = {

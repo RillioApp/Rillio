@@ -58,8 +58,17 @@ const { toVtt } = require('./generatedVtt');
 // The one layout of AI subtitles: sentences to cues (jest-covered in
 // tests/subtitleLayout.spec.js), under the viewer's settings.
 const { layoutTrack } = require('./subtitleLayout');
+// The AI track's lines are measured in the font they are drawn in.
+const { measureIn, forget: forgetMeasures } = require('./textMeasure');
 
 const GENERATED_TRACK_ID = 'GENERATED';
+// The box on screen changes many times a second while a window is dragged:
+// the AI track is laid out again once it has held still this long.
+const RELAYOUT_AFTER_FIT_MS = 150;
+
+type BoxFit = { room: number, measure: (text: string) => number };
+const boxFit = (fit: { room: number, font: string } | null): BoxFit | null =>
+    fit === null ? null : { room: fit.room, measure: measureIn(fit.font) };
 
 const withFallbackLabels = (tracks?: SubtitleTrack[] | null): SubtitleTrack[] => {
     if (!Array.isArray(tracks)) {
@@ -147,6 +156,8 @@ const useSubtitles = ({
     // The viewer's AI subtitle layout (common/subtitleLayoutPrefs), kept
     // current by its change events below.
     const subtitleLayoutRef = useRef<SubtitleLayout>(getSubtitleLayout());
+    // The box on screen the AI track is laid out to (see its effect below).
+    const fitRef = useRef<BoxFit | null>(null);
     const updateVariants = useCallback((action: object): AiVariants => {
         const next: AiVariants = reduceVariants(aiVariantsRef.current, action);
         if (next !== aiVariantsRef.current) {
@@ -409,9 +420,38 @@ const useSubtitles = ({
         const aid = aiVariantsRef.current.selected;
         const segments = aid === null ? undefined : variantSegments.current.get(aid);
         const language = aid === null ? null : variantLang.current.get(aid) ?? null;
-        const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language });
+        const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit: fitRef.current });
         videoRef.current.setGeneratedSubtitles(toVtt(cues), language, t('SUBTITLES_GENERATED_LABEL'));
     }, [t]);
+
+    // The box on screen (the renderer's `extraSubtitlesFit`): its width and
+    // the cue's font. A new box (a resize, a new picture, a new size) or a
+    // font that finished loading lays the AI track out again, so no line is
+    // ever wider than the box and the browser never wraps one.
+    const fitValue = video.state.extraSubtitlesFit;
+    useEffect(() => {
+        const relayout = () => {
+            fitRef.current = boxFit(fitValue);
+            if (aiVariantsRef.current.selected !== null) pushGenerated();
+        };
+        // The first box is used at once; a change waits for the drag to stop.
+        if (fitRef.current === null) {
+            relayout();
+            return undefined;
+        }
+        const timer = setTimeout(relayout, RELAYOUT_AFTER_FIT_MS);
+        return () => clearTimeout(timer);
+    }, [fitValue, pushGenerated]);
+    useEffect(() => {
+        const fonts = document.fonts;
+        const onFontsLoaded = () => {
+            forgetMeasures();
+            fitRef.current = boxFit(videoRef.current.state.extraSubtitlesFit);
+            if (aiVariantsRef.current.selected !== null) pushGenerated();
+        };
+        fonts.addEventListener('loadingdone', onFontsLoaded);
+        return () => fonts.removeEventListener('loadingdone', onFontsLoaded);
+    }, [pushGenerated]);
 
     // A layout setting saved in Settings (a modal over this player) lays the
     // AI track out again at once, from the sentences already here: no

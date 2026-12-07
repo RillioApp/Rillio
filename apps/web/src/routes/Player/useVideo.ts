@@ -59,6 +59,8 @@ const useVideo = () => {
         extraSubtitlesTextColor: null,
         extraSubtitlesBackgroundColor: null,
         extraSubtitlesOutlineColor: null,
+        // The box the AI track is laid out to (withHTMLSubtitles).
+        extraSubtitlesFit: null,
         fullscreen: null,
     });
 
