@@ -1356,6 +1356,8 @@ const Player = () => {
                                 metaItem={player.metaItem?.content}
                                 seriesInfo={player.seriesInfo as SeriesInfo}
                                 selected={player.selected?.streamRequest?.path?.id as string}
+                                playing={player.selected}
+                                nextEpisode={nextEpisodePreload.shared}
                             />
                             :
                             null

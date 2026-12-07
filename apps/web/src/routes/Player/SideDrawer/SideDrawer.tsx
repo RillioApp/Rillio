@@ -21,6 +21,7 @@ import { CONSTANTS } from 'rillio/common';
 import { MetaPreview, Video } from 'rillio/components';
 import SeasonsBar from 'rillio/routes/MetaDetails/VideosList/SeasonsBar';
 import { Sheet, SheetContent, SheetTitle } from 'rillio/components/ui';
+import useEpisodePreload, { type SharedNextPreload } from 'rillio/routes/MetaDetails/VideosList/useEpisodePreload';
 import ShaderBlurRect from '../ShaderBlurRect';
 import SnapshotBackdrop from '../SnapshotBackdrop';
 
@@ -30,9 +31,14 @@ type Props = {
     seriesInfo: SeriesInfo;
     metaItem: MetaItem;
     selected: string;
+    // What plays now (the player's selected stream and its requests).
+    playing: Player['selected'];
+    // The player's next-episode preload, which the next episode's row shows
+    // and starts (useNextEpisodePreload.shared).
+    nextEpisode: SharedNextPreload | null;
 };
 
-const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ open, onClose, seriesInfo, selected, ...props }, ref) {
+const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ open, onClose, seriesInfo, selected, playing, nextEpisode, ...props }, ref) {
     const core = useCore();
     const [season, setSeason] = useState<number>(seriesInfo?.season);
     const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
@@ -70,6 +76,40 @@ const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ 
     const seasonWatched = useMemo(() => {
         return videos.every((video) => video.watched);
     }, [videos]);
+
+    // Preload, the Preloaded / On disk badges, Media details and Remove from
+    // device, as on the details page (one useEpisodePreload for this list).
+    // The player's rule's anchor is the stream playing; it cannot be removed,
+    // nor anything in its download; the next episode's row is the player's
+    // own next-episode preload.
+    const playingVideoId = playing?.streamRequest?.path?.id ?? null;
+    const playingInfoHash = typeof playing?.stream?.infoHash === 'string' ? playing.stream.infoHash : null;
+    const anchor = useMemo(() => {
+        if (playing === null || playingVideoId === null || typeof playing.streamRequest?.base !== 'string') return null;
+        // The web-only deep links are not the core's stream.
+        const { deepLinks: _deepLinks, ...stream } = playing.stream;
+        return { videoId: playingVideoId, stream, streamTransportUrl: playing.streamRequest.base };
+    }, [playing, playingVideoId]);
+    const playingNow = useMemo(() => (playingVideoId === null ? null : { videoId: playingVideoId, infoHash: playingInfoHash }), [playingVideoId, playingInfoHash]);
+    // The ranking's remembered stream (StreamsBucket.last_stream_item, which
+    // the details page reads per episode): from the episode playing on it is
+    // the stream playing, which the player has just recorded. Earlier
+    // episodes' records are not in the player's model; they rank without one.
+    const preloadVideos = useMemo(() => (Array.isArray(videos) ? videos : []).map((video) => {
+        const fromPlaying = seriesInfo && typeof video.season === 'number' && typeof video.episode === 'number' &&
+            (video.season > seriesInfo.season || (video.season === seriesInfo.season && video.episode >= seriesInfo.episode));
+        return { ...video, lastStreamInfoHash: fromPlaying ? playingInfoHash : null };
+    }), [videos, seriesInfo, playingInfoHash]);
+    const preloadOf = useEpisodePreload({
+        metaItem: props.metaItem,
+        metaTransportUrl: typeof playing?.metaRequest?.base === 'string' ? playing.metaRequest.base : null,
+        type: typeof playing?.metaRequest?.path?.type === 'string' ? playing.metaRequest.path.type : null,
+        videos: preloadVideos,
+        anchor,
+        playing: playingNow,
+        nextEpisode,
+        enabled: open,
+    });
 
     const onMarkVideoAsWatched = useCallback((video: Video, watched: boolean) => {
         core.transport.dispatch({
@@ -149,7 +189,7 @@ const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ 
                                 onSelect={seasonOnSelect}
                             />
                             <div ref={videosRef} className={'min-h-0 flex-1 overflow-y-auto'}>
-                                {videos.map((video, index) => (
+                                {preloadVideos.map((video, index) => (
                                     <Video
                                         key={index}
                                         id={video.id}
@@ -168,6 +208,7 @@ const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ 
                                         selected={video.id === selectedVideoId}
                                         onMarkVideoAsWatched={onMarkVideoAsWatched}
                                         onMarkSeasonAsWatched={onMarkSeasonAsWatched}
+                                        preload={preloadOf(video)}
                                     />
                                 ))}
                             </div>

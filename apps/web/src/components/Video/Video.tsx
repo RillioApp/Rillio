@@ -17,7 +17,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router';
-import { Film, Eye, Download, HardDrive } from 'lucide-react';
+import { Film, Eye, Download, HardDrive, Archive } from 'lucide-react';
 import { cn } from 'rillio/components/ui/cn';
 import { Button } from 'rillio/components/ui/button';
 import { Tooltip } from 'rillio/components/ui/tooltip';
@@ -71,9 +71,10 @@ type Props = {
     onSelect?: () => void;
     onMarkVideoAsWatched?: (video: { id?: string; released?: Date }, watched?: boolean) => void;
     onMarkSeasonAsWatched?: (season?: number, seasonWatched?: boolean) => void;
-    // The episode list's Preload (useEpisodePreload): the menu item, the
-    // cached / preloading badge and Media details. Absent elsewhere (the
-    // player's episode drawer), which then has none of them.
+    // The episode lists' Preload (useEpisodePreload; the details page and
+    // the player's episode drawer): the menu items, the Preloaded / On disk /
+    // preloading badge, Media details and Remove from device. Absent
+    // elsewhere, which then has none of them.
     preload?: EpisodePreloadRow;
 };
 
@@ -246,31 +247,41 @@ const Video: VideoType = ({
                                             null
                                     }
                                     {
-                                        // On this device: the whole file is in the
-                                        // cache (accent: it is ready to play).
-                                        preload?.kind === 'cached' ?
+                                        // Preloaded: the whole file is here and
+                                        // kept (accent: it is ready to play).
+                                        preload?.kind === 'preloaded' ?
                                             <Tooltip label={
                                                 <div className="flex flex-col gap-0.5">
-                                                    <div className="font-semibold">{t('PRELOAD_ON_DEVICE')}</div>
+                                                    <div className="font-semibold">{t('PRELOAD_MENU_DONE')}</div>
                                                     <div className="text-fg-muted">{t('PRELOAD_READY_EXPLAIN')}</div>
                                                 </div>
                                             }>
-                                                <span role="img" aria-label={t('PRELOAD_ON_DEVICE')} data-episode-cache="cached" className="flex size-6 flex-none items-center justify-center text-accent">
+                                                <span role="img" aria-label={t('PRELOAD_MENU_DONE')} data-episode-cache="preloaded" className="flex size-6 flex-none items-center justify-center text-accent">
                                                     <HardDrive className="size-3.5" />
                                                 </span>
                                             </Tooltip>
                                             :
-                                            // Downloading (or a preload that failed):
-                                            // the player's preload ring around a
-                                            // download glyph, its details on hover.
-                                            preload?.progress ?
-                                                <PreloadRing progress={preload.progress} placement={ROW_RING_PLACEMENT}>
-                                                    <span role="img" aria-label={preload.menuLabel} data-episode-cache={preload.kind} className="flex size-6 flex-none items-center justify-center text-fg-muted">
-                                                        <Download className="size-3.5" />
+                                            // On disk: its file is here but nobody
+                                            // kept it (an episode watched before),
+                                            // said quietly.
+                                            preload?.kind === 'onDisk' ?
+                                                <Tooltip label={t('PRELOAD_ON_DEVICE')}>
+                                                    <span role="img" aria-label={t('PRELOAD_ON_DEVICE')} data-episode-cache="onDisk" className="flex size-6 flex-none items-center justify-center text-fg-muted">
+                                                        <Archive className="size-3.5" />
                                                     </span>
-                                                </PreloadRing>
+                                                </Tooltip>
                                                 :
-                                                null
+                                                // Downloading (or a preload that failed):
+                                                // the player's preload ring around a
+                                                // download glyph, its details on hover.
+                                                preload?.progress ?
+                                                    <PreloadRing progress={preload.progress} placement={ROW_RING_PLACEMENT}>
+                                                        <span role="img" aria-label={preload.menuLabel} data-episode-cache={preload.kind} className="flex size-6 flex-none items-center justify-center text-fg-muted">
+                                                            <Download className="size-3.5" />
+                                                        </span>
+                                                    </PreloadRing>
+                                                    :
+                                                    null
                                     }
                                 </div>
                             </div>
@@ -309,6 +320,16 @@ const Video: VideoType = ({
                         preload?.details ?
                             <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={() => setDetailsOpen(true)}>
                                 {t('PRELOAD_MEDIA_DETAILS')}
+                            </ContextMenuItem>
+                            :
+                            null
+                    }
+                    {
+                        // The Cached page's delete, for an episode on this
+                        // device (it says what else goes with a pack).
+                        preload?.remove ?
+                            <ContextMenuItem className="px-6 py-4 font-medium text-fg" data-episode-remove="" onSelect={preload.remove.run}>
+                                {preload.remove.label}
                             </ContextMenuItem>
                             :
                             null

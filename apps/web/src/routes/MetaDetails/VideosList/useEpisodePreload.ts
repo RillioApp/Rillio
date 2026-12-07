@@ -25,6 +25,7 @@ import { useNavigate } from 'react-router';
 import { useCore } from 'rillio/core';
 import { useProfile, useToast } from 'rillio/common';
 import useCacheDownload from 'rillio/common/useCacheDownload';
+import useCacheRemove from 'rillio/common/useCacheRemove';
 import { serverFetch } from 'rillio/common/serverFetch';
 import { saveCacheMeta, type CacheMeta } from 'rillio/common/cacheMetadata';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
@@ -40,6 +41,7 @@ import { POLL_MS } from '../StreamsList/useCachedStreams';
 const {
     resolvePreloadSource, listedStream, watchingFor, episodeOnDevice, entriesToList, watchRanker,
     episodeCacheOffers, rowState, menuItem, canStartPreload, detailsFile,
+    preloadPlan, sharedRun, removeAction, removeMenuItem, withoutDownloads,
 } = require('./episodePreload');
 const { tiedEntries } = require('../StreamsList/cachedEpisodeMatch');
 const { pollSequential } = require('../StreamsList/pollSequential') as {
@@ -67,6 +69,7 @@ const listingKey = (listing: CacheListing): string => JSON.stringify([
         listing.filesByHash[infoHash].map((file) => [file.index, file.downloaded, file.selected]),
     ]),
 ]);
+
 type Run = {
     infoHash: string,
     fileIdx: number | null,
@@ -87,7 +90,7 @@ export type EpisodeVideo = {
 // What a row needs: its state for the badge and the menu item, the action,
 // and the file Media details reads.
 export type EpisodePreloadRow = {
-    kind: 'none' | 'resolving' | 'running' | 'cached' | 'failed',
+    kind: 'none' | 'resolving' | 'running' | 'preloaded' | 'onDisk' | 'failed',
     menuLabel: string,
     menuDisabled: boolean,
     // The ring's input while a download runs (or a preload failed).
@@ -99,6 +102,25 @@ export type EpisodePreloadRow = {
     // the window's Play (null: the row's Watch); null when there is no file
     // to read (or no prober here).
     details: { stream: any, play: (() => void) | null } | null,
+    // Remove from device (the Cached page's delete), null when there is
+    // nothing of the episode here.
+    remove: { label: string, run: () => void } | null,
+};
+
+// The stream last played in the title, the player's rule's anchor
+// (episodePreload.resolvePreloadSource): on the details page the core's
+// MetaItem.bingeAnchor, in the player the stream playing.
+export type BingeAnchor = { videoId: string, stream: any, streamTransportUrl: string };
+
+// The player's next-episode preload, for the drawer's row of that episode
+// (useNextEpisodePreload.shared): its run and stats (the ring's), and
+// whether it can start one now (start: the player's own start).
+export type SharedNextPreload = {
+    videoId: string,
+    run: { infoHash: string, fileIdx: number | null, start: 'pending' | 'ok' | 'failed', startError?: string, name: string } | null,
+    stats: any,
+    canStart: boolean,
+    start: () => void,
 };
 
 type Args = {
@@ -106,11 +128,18 @@ type Args = {
     metaTransportUrl: string | null,
     type: string | null,
     videos: EpisodeVideo[],
+    anchor: BingeAnchor | null,
+    // The episode playing now and its download (the player's drawer): it
+    // cannot be removed, nor anything in its download. Null elsewhere.
+    playing?: { videoId: string, infoHash: string | null } | null,
+    nextEpisode?: SharedNextPreload | null,
+    // Polls the cache only while true (the drawer: while it is open).
+    enabled?: boolean,
 };
 
 const statsKey = (infoHash: string, fileIdx: number) => `${infoHash.toLowerCase()}/${fileIdx}`;
 
-const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) => {
+const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, playing = null, nextEpisode = null, enabled = true }: Args) => {
     const { t } = useTranslation();
     const profile = useProfile();
     const toast = useToast();
@@ -175,6 +204,10 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
     const cacheRef = React.useRef(cache);
     cacheRef.current = cache;
     const cacheKey = React.useRef(listingKey(cache));
+    // Bumped by every change this list makes (patchCache): a poll asked
+    // before it can land after it, with a listing that predates it; that
+    // one is dropped (the Cached page's mutationSeq).
+    const changeSeq = React.useRef(0);
     // A poll that found what the last one did changes nothing downstream.
     const setCache = React.useCallback((listing: CacheListing) => {
         const key = listingKey(listing);
@@ -188,6 +221,8 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             setCache({ entries: [], filesByHash: {} });
             return Promise.resolve();
         }
+        const seq = changeSeq.current;
+        const fresh = () => isCurrent() && seq === changeSeq.current;
         const fetchJson = <T>(path: string): Promise<T> => serverFetch(new URL(path, serverUrl))
             .then((resp) => {
                 if (!resp.ok) throw new Error(`${path} responded ${resp.status}`);
@@ -205,7 +240,7 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
                     fetchJson<TorrentFile[]>(`cache/files/${entry.infoHash}`)
                         .then((files) => { filesByHash[entry.infoHash] = files; })
                         .catch((error) => console.error('useEpisodePreload: listing the files of', entry.infoHash, 'failed', error))));
-                if (!isCurrent()) return;
+                if (!fresh()) return;
                 loggedFailure.current = null;
                 setCache({ entries, filesByHash });
             })
@@ -215,11 +250,11 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
                     loggedFailure.current = message;
                     console.error('useEpisodePreload: reading the cache failed, no episode shows as cached', reason);
                 }
-                if (isCurrent()) setCache({ entries: [], filesByHash: {} });
+                if (fresh()) setCache({ entries: [], filesByHash: {} });
             });
         // evidenceKey stands in for the evidence (read through the ref).
     }, [serverUrl, metaId, evidenceKey]);
-    React.useEffect(() => pollSequential(load, POLL_MS), [load]);
+    React.useEffect(() => (enabled ? pollSequential(load, POLL_MS) : undefined), [load, enabled]);
 
     const page = React.useMemo(() => ({
         type,
@@ -241,6 +276,8 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
     const pollKeys = React.useMemo(() => {
         const keys = new Set<string>();
         for (const video of videos) {
+            // The player's next-episode preload is read by the player.
+            if (nextEpisode !== null && nextEpisode.run !== null && nextEpisode.videoId === video.id) continue;
             const run = runs[video.id];
             if (run !== undefined && run.start === 'ok' && typeof run.fileIdx === 'number') {
                 const key = statsKey(run.infoHash, run.fileIdx);
@@ -252,9 +289,9 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             if (offer !== undefined && offer.pinned && offer.selected && !offer.complete) keys.add(statsKey(offer.infoHash, offer.fileIdx));
         }
         return [...keys].sort().join(',');
-    }, [videos, runs, offers, stats]);
+    }, [videos, runs, offers, stats, nextEpisode?.videoId, nextEpisode?.run === null]);
     React.useEffect(() => {
-        if (serverUrl === null || pollKeys === '') return undefined;
+        if (!enabled || serverUrl === null || pollKeys === '') return undefined;
         let live = true;
         const poll = () => pollKeys.split(',').forEach((key) => {
             serverFetch(new URL(`${key}/stats.json`, serverUrl))
@@ -281,8 +318,19 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
         video.title,
     );
 
+    // A row's run: this list's own, or (the drawer's next episode) the
+    // player's next-episode preload, read exactly as the ring reads it.
+    type RowRun = { infoHash: string, fileIdx: number | null, start: Run['start'], startError?: string, name: string, label?: string };
     const stateOf = (video: EpisodeVideo) => {
-        const run = runs[video.id] ?? null;
+        const ownRun = runs[video.id] ?? null;
+        const { run, runStats }: { run: RowRun | null, runStats: any } = sharedRun({
+            videoId: video.id,
+            own: {
+                run: ownRun,
+                runStats: ownRun !== null && typeof ownRun.fileIdx === 'number' ? stats[statsKey(ownRun.infoHash, ownRun.fileIdx)] ?? null : null,
+            },
+            nextEpisode,
+        });
         const offer = offers[video.id]?.best ?? null;
         return {
             run,
@@ -290,11 +338,97 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             state: rowState({
                 resolving: resolving[video.id] === true,
                 run,
-                runStats: run !== null && typeof run.fileIdx === 'number' ? stats[statsKey(run.infoHash, run.fileIdx)] ?? null : null,
+                runStats,
                 offer,
                 offerStats: offer !== null ? stats[statsKey(offer.infoHash, offer.fileIdx)] ?? null : null,
             }),
         };
+    };
+
+    // Shows a change the engine just made at once, until the next poll says
+    // what is there (as the Cached page shows its own changes).
+    const patchCache = (patch: (listing: CacheListing) => CacheListing) => {
+        const next = patch(cacheRef.current);
+        changeSeq.current += 1;
+        cacheRef.current = next;
+        cacheKey.current = listingKey(next);
+        setCacheState(next);
+    };
+
+    // Downloads the chosen stream through the player's preload path (POST
+    // /cache/download pins it), says so, and records which episode it is.
+    // `via` says how it was chosen; `saveMeta` is false for a copy already
+    // here that the cache has a record of.
+    const download = ({ video, label, stream, via, saveMeta }: {
+        video: EpisodeVideo, label: string, stream: any, via: 'own' | 'binge' | 'ranking' | 'onDevice', saveMeta: boolean,
+    }) => {
+        if (serverUrl === null || metaId === null || type === null) throw new Error('useEpisodePreload: download without a server or a title');
+        const infoHash = String(stream.infoHash).toLowerCase();
+        const name = typeof stream.behaviorHints?.filename === 'string' ? stream.behaviorHints.filename : label;
+        const startedAt = Date.now();
+        setRun(video.id, { infoHash, fileIdx: null, start: 'pending', name, label, startedAt });
+        const started = downloadToCache(stream, { quiet: true });
+        if (started === null) {
+            // Unreachable: only a torrent stream gets here.
+            // useCacheDownload raised its own error toast.
+            setRun(video.id, { infoHash, fileIdx: null, start: 'failed', startError: t('PRELOAD_NOT_A_TORRENT'), name, label, startedAt });
+            return;
+        }
+        started
+            .then(({ fileIdx }) => {
+                // A file preloaded before (and removed since) starts
+                // over: its last numbers would say it is done.
+                if (typeof fileIdx === 'number') {
+                    setStats((current) => {
+                        const next = { ...current };
+                        delete next[statsKey(infoHash, fileIdx)];
+                        return next;
+                    });
+                }
+                setRun(video.id, { infoHash, fileIdx, start: 'ok', name, label, startedAt });
+                // The server pinned it: kept from now on.
+                patchCache((listing) => ({
+                    ...listing,
+                    entries: listing.entries.map((entry) => (entry.infoHash.toLowerCase() === infoHash ? { ...entry, pinned: true } : entry)),
+                }));
+                // Which way the stream was chosen, said plainly: the copy
+                // already here, the player's rule, or the pick Watch would make.
+                const how = { onDevice: 'PRELOAD_VIA_ON_DEVICE', binge: 'PRELOAD_VIA_SAME_SOURCE', ranking: 'PRELOAD_VIA_WATCH_PICK' }[via as string];
+                toast.show({
+                    type: 'info',
+                    icon: 'download',
+                    title: t('PRELOAD_STARTED_TOAST', { episode: label }),
+                    message: how !== undefined ? t(how) : undefined,
+                    timeout: PRELOAD_NOTICE_MS,
+                });
+                if (!saveMeta) return;
+                // Which title and episode this torrent is, as the
+                // player's eager write records it on play
+                // (useCacheMetadata): the Cached page names it, and
+                // this row finds it again after a reload.
+                const meta: CacheMeta = {
+                    metaId,
+                    type,
+                    name: typeof metaItem?.name === 'string' ? metaItem.name : '',
+                    poster: metaItem?.poster ?? null,
+                    background: metaItem?.background ?? null,
+                    logo: metaItem?.logo ?? null,
+                    year: metaItem?.releaseInfo ?? null,
+                    videoId: video.id !== metaId ? video.id : null,
+                    season: typeof video.season === 'number' ? video.season : null,
+                    episode: typeof video.episode === 'number' ? video.episode : null,
+                    metaTransportUrl,
+                    // The addon that listed the stream; the episode's own
+                    // stream came with the meta, from the meta addon.
+                    streamTransportUrl: typeof stream.addonTransportUrl === 'string' ? stream.addonTransportUrl : metaTransportUrl,
+                    fileIdx,
+                };
+                saveCacheMeta(serverUrl, infoHash, meta)
+                    .catch((error) => console.error('useEpisodePreload: saving the cache metadata failed; the row finds the file by its stream this session only', error));
+            })
+            .catch((error: Error) => {
+                setRun(video.id, { infoHash, fileIdx: null, start: 'failed', startError: error.message, name, label, startedAt });
+            });
     };
 
     const cannotPreload = (label: string, message: string, chooseSource: () => void) => toast.show({
@@ -306,10 +440,17 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
     });
 
     const start = (video: EpisodeVideo, chooseSource: () => void) => {
-        const { state } = stateOf(video);
+        const { state, offer } = stateOf(video);
         if (!canStartPreload(state) || inFlight.current.has(video.id)) {
             // The menu item is disabled in these states; reaching here is a bug.
             console.error(`useEpisodePreload: Preload of ${video.id} asked while it is ${state.kind}; nothing started`);
+            return;
+        }
+        const plan = preloadPlan({ state, offer, videoId: video.id, nextEpisode });
+        if (plan.delegate === true && nextEpisode !== null) {
+            // The player's own next-episode preload: one download, and the
+            // ring and this row read the same run.
+            nextEpisode.start();
             return;
         }
         const label = labelOf(video);
@@ -317,8 +458,20 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             cannotPreload(label, t('PRELOAD_NO_SERVER'), chooseSource);
             return;
         }
-        inFlight.current.add(video.id);
         chooseSources.current.set(video.id, chooseSource);
+        if (plan.pin !== undefined && offer !== null) {
+            // The copy already here: kept, nothing else downloaded.
+            const recorded = cacheRef.current.entries.some((entry) => entry.infoHash.toLowerCase() === offer.infoHash.toLowerCase() && entry.meta !== undefined && entry.meta !== null);
+            download({
+                video,
+                label,
+                stream: { infoHash: plan.pin.infoHash, fileIdx: plan.pin.fileIdx, behaviorHints: { filename: offer.name } },
+                via: 'onDevice',
+                saveMeta: !recorded,
+            });
+            return;
+        }
+        inFlight.current.add(video.id);
         setResolving((current) => ({ ...current, [video.id]: true }));
         const gen = generation.current;
         const current = () => generation.current === gen;
@@ -364,7 +517,6 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             // What the streams page offers as on this device for these streams.
             onDeviceOf: (streams: any[]) => episodeOnDevice({ entries: cacheRef.current.entries, filesByHash, metaId, video, streams, page }),
         });
-        const anchor = metaItem?.bingeAnchor ?? null;
         const bingeMatch = (anchorStream: any, candidates: object[]) => core.transport.bingeMatch(anchorStream, candidates);
         resolvePreloadSource({ video, type, addons, fetchStreams, rank, anchor, bingeMatch, metaTransportUrl })
             .then((result: { stream?: any, failure?: string, via?: 'own' | 'binge' | 'ranking' }) => {
@@ -380,67 +532,8 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
                     cannotPreload(label, t(reason), chooseSource);
                     return;
                 }
-                const stream = result.stream;
-                const infoHash = String(stream.infoHash).toLowerCase();
-                const name = typeof stream.behaviorHints?.filename === 'string' ? stream.behaviorHints.filename : label;
-                const startedAt = Date.now();
-                setRun(video.id, { infoHash, fileIdx: null, start: 'pending', name, label, startedAt });
-                const started = downloadToCache(stream, { quiet: true });
-                if (started === null) {
-                    // Unreachable: only a torrent stream gets here.
-                    // useCacheDownload raised its own error toast.
-                    setRun(video.id, { infoHash, fileIdx: null, start: 'failed', startError: t('PRELOAD_NOT_A_TORRENT'), name, label, startedAt });
-                    return;
-                }
-                started
-                    .then(({ fileIdx }) => {
-                        // A file preloaded before (and removed since) starts
-                        // over: its last numbers would say it is done.
-                        if (typeof fileIdx === 'number') {
-                            setStats((current) => {
-                                const next = { ...current };
-                                delete next[statsKey(infoHash, fileIdx)];
-                                return next;
-                            });
-                        }
-                        setRun(video.id, { infoHash, fileIdx, start: 'ok', name, label, startedAt });
-                        // Which way the stream was chosen, said plainly: the
-                        // player's rule, or the pick Watch would make.
-                        const how = { binge: 'PRELOAD_VIA_SAME_SOURCE', ranking: 'PRELOAD_VIA_WATCH_PICK' }[result.via as string];
-                        toast.show({
-                            type: 'info',
-                            icon: 'download',
-                            title: t('PRELOAD_STARTED_TOAST', { episode: label }),
-                            message: how !== undefined ? t(how) : undefined,
-                            timeout: PRELOAD_NOTICE_MS,
-                        });
-                        // Which title and episode this torrent is, as the
-                        // player's eager write records it on play
-                        // (useCacheMetadata): the Cached page names it, and
-                        // this row finds it again after a reload.
-                        const meta: CacheMeta = {
-                            metaId,
-                            type,
-                            name: typeof metaItem?.name === 'string' ? metaItem.name : '',
-                            poster: metaItem?.poster ?? null,
-                            background: metaItem?.background ?? null,
-                            logo: metaItem?.logo ?? null,
-                            year: metaItem?.releaseInfo ?? null,
-                            videoId: video.id !== metaId ? video.id : null,
-                            season: typeof video.season === 'number' ? video.season : null,
-                            episode: typeof video.episode === 'number' ? video.episode : null,
-                            metaTransportUrl,
-                            // The addon that listed the stream; the episode's own
-                            // stream came with the meta, from the meta addon.
-                            streamTransportUrl: typeof stream.addonTransportUrl === 'string' ? stream.addonTransportUrl : metaTransportUrl,
-                            fileIdx,
-                        };
-                        saveCacheMeta(serverUrl, infoHash, meta)
-                            .catch((error) => console.error('useEpisodePreload: saving the cache metadata failed; the row finds the file by its stream this session only', error));
-                    })
-                    .catch((error: Error) => {
-                        setRun(video.id, { infoHash, fileIdx: null, start: 'failed', startError: error.message, name, label, startedAt });
-                    });
+                if (result.via === undefined) throw new Error('useEpisodePreload: a chosen stream without how it was chosen');
+                download({ video, label, stream: result.stream, via: result.via, saveMeta: true });
             })
             .catch((error: unknown) => {
                 console.error(`useEpisodePreload: Preload of ${video.id} failed`, error);
@@ -467,7 +560,7 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             const { state } = stateOf(video);
             const said = announced.current.get(video.id);
             const runId = `${run.infoHash}:${run.startedAt}:${run.start}`;
-            if (state.kind === 'cached' && run.start === 'ok' && said !== `${runId}:ready`) {
+            if (state.kind === 'preloaded' && run.start === 'ok' && said !== `${runId}:ready`) {
                 announced.current.set(video.id, `${runId}:ready`);
                 toast.show({
                     type: 'success',
@@ -497,9 +590,41 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             .catch((error: unknown) => console.error('useEpisodePreload: building the player link failed for', offer.infoHash, error));
     };
 
+    // Remove from device: the Cached page's delete (useCacheRemove: no
+    // confirmation, a failure said in a toast), of every download holding
+    // the episode; the row clears at once and the next poll confirms (a
+    // refused delete comes back with it). Never the episode playing now, nor
+    // its download.
+    const removeFromCache = useCacheRemove();
+    const remove = (video: EpisodeVideo, action: { refuse: 'playing' | 'sameDownload' } | { infoHashes: string[], others: number }) => {
+        if ('refuse' in action) {
+            toast.show({
+                type: 'error',
+                title: t('REMOVE_REFUSED_TOAST', { episode: labelOf(video) }),
+                message: t(action.refuse === 'playing' ? 'REMOVE_REFUSED_PLAYING' : 'REMOVE_REFUSED_SAME_DOWNLOAD'),
+                timeout: PRELOAD_NOTICE_MS,
+            });
+            return;
+        }
+        const gone = new Set(action.infoHashes.map((infoHash) => infoHash.toLowerCase()));
+        patchCache((listing) => withoutDownloads(listing, action.infoHashes));
+        // This list's preloads of them are over (the row offers Preload again).
+        setRuns((current) => Object.fromEntries(Object.entries(current).filter(([, run]) => !gone.has(run.infoHash.toLowerCase()))));
+        // Resolves false after saying the failure; the next poll shows what is left.
+        action.infoHashes.forEach((infoHash) => { removeFromCache(infoHash); });
+    };
+
     return (video: EpisodeVideo): EpisodePreloadRow => {
         const { run, offer, state } = stateOf(video);
         const item = menuItem(state);
+        const removal = removeAction({
+            videoId: video.id,
+            state,
+            all: offers[video.id]?.all ?? [],
+            filesByHash: cache.filesByHash,
+            playing,
+        });
+        const removeItem = removeMenuItem(removal);
         const label = run?.label ?? labelOf(video);
         const progress: PreloadProgress | null = state.kind === 'running' || state.kind === 'failed' ?
             {
@@ -531,6 +656,10 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             progress,
             start: (chooseSource) => start(video, chooseSource),
             details,
+            remove: removal !== null && removeItem !== null ?
+                { label: String(t(removeItem.key, removeItem.params)), run: () => remove(video, removal) }
+                :
+                null,
         };
     };
 };

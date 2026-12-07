@@ -18,8 +18,14 @@ const {
     episodeOnDevice,
     entriesToList,
     watchRanker,
+    preloadPlan,
+    sharedRun,
+    removeAction,
+    removeMenuItem,
+    withoutDownloads,
     ADDON_REQUEST_TIMEOUT_MS,
 } = require('../src/routes/MetaDetails/VideosList/episodePreload');
+const { describePreload } = require('../src/routes/Player/preloadStatus');
 const { autoPickStream, presetForPreference } = {
     ...require('../src/routes/MetaDetails/StreamsList/streamQuality'),
     ...require('../src/routes/MetaDetails/StreamsList/autoPick'),
@@ -403,7 +409,7 @@ describe('resolvePreloadSource: the player\'s rule first (same addon, binge matc
             offer: offers[E5].best,
             offerStats: null,
         });
-        expect(state.kind).toBe('cached');
+        expect(state.kind).toBe('preloaded');
         expect(canStartPreload(state)).toBe(false);
     });
 });
@@ -543,16 +549,32 @@ describe('rowState and the menu item: no second download, the state said', () =>
         expect(menuItem(state)).toEqual({ key: 'PRELOAD_MENU_PAUSED', params: { percent: 42 }, disabled: true });
     });
 
-    it('a complete file is Preloaded, from the cache or from the run while the listing catches up', () => {
-        const offer = { infoHash: PACK, fileIdx: 3, complete: true, pinned: false, downloaded: 2, total: 2 };
-        const cached = rowState({ resolving: false, run: null, runStats: null, offer, offerStats: null });
-        expect(cached.kind).toBe('cached');
-        expect(canStartPreload(cached)).toBe(false);
-        expect(menuItem(cached)).toEqual({ key: 'PRELOAD_MENU_DONE', params: {}, disabled: true });
+    it('a complete, pinned file is Preloaded, from the cache or from the run while the listing catches up', () => {
+        const offer = { infoHash: PACK, fileIdx: 3, complete: true, pinned: true, selected: true, downloaded: 2, total: 2 };
+        const preloaded = rowState({ resolving: false, run: null, runStats: null, offer, offerStats: null });
+        expect(preloaded.kind).toBe('preloaded');
+        expect(canStartPreload(preloaded)).toBe(false);
+        expect(menuItem(preloaded)).toEqual({ key: 'PRELOAD_MENU_DONE', params: {}, disabled: true });
         // The stats said done before the next listing did.
-        const behind = { infoHash: PACK, fileIdx: 4, complete: false, pinned: true, downloaded: 1, total: 2 };
+        const behind = { infoHash: PACK, fileIdx: 4, complete: false, pinned: true, selected: true, downloaded: 1, total: 2 };
         const ran = rowState({ resolving: false, run: { start: 'ok', infoHash: PACK, fileIdx: 4 }, runStats: stats({ streamProgress: 1 }), offer: behind, offerStats: null });
-        expect(ran.kind).toBe('cached');
+        expect(ran.kind).toBe('preloaded');
+    });
+
+    // Round 3 (Michael: "only mark preloaded episodes, previous ones could be
+    // marked as on disk"): a file in the cache that nobody kept is On disk.
+    it('a complete file nobody pinned (an episode watched before) is On disk, and Preload stays offered', () => {
+        const offer = { infoHash: PACK, fileIdx: 3, complete: true, pinned: false, selected: true, downloaded: 2, total: 2 };
+        const state = rowState({ resolving: false, run: null, runStats: null, offer, offerStats: null });
+        expect(state.kind).toBe('onDisk');
+        expect(canStartPreload(state)).toBe(true);
+        expect(menuItem(state)).toEqual({ key: 'PRELOAD_MENU', params: {}, disabled: false });
+    });
+
+    it('a finished run whose file the listing shows unpinned (unkept on the Cached page) is On disk, not Preloaded', () => {
+        const offer = { infoHash: PACK, fileIdx: 4, complete: true, pinned: false, selected: true, downloaded: 2, total: 2 };
+        const state = rowState({ resolving: false, run: { start: 'ok', infoHash: PACK, fileIdx: 4 }, runStats: stats({ streamProgress: 1 }), offer, offerStats: null });
+        expect(state.kind).toBe('onDisk');
     });
 
     it('a finished preload whose file left the cache (removed on the Cached page) offers Preload again', () => {
@@ -573,7 +595,8 @@ describe('rowState and the menu item: no second download, the state said', () =>
         // Review P1a: the next episode of a preloaded pack sat at "Preloading 0%".
         const offer = { infoHash: PACK, fileIdx: 5, complete: false, pinned: true, selected: false, downloaded: 40 * MB, total: 2 * GB };
         const state = rowState({ resolving: false, run: null, runStats: null, offer, offerStats: stats({ streamProgress: 0.02 }) });
-        expect(state.kind).toBe('none');
+        // Its own bytes are on the device, kept, not fetched: On disk.
+        expect(state.kind).toBe('onDisk');
         expect(canStartPreload(state)).toBe(true);
     });
 
@@ -593,11 +616,108 @@ describe('rowState and the menu item: no second download, the state said', () =>
         expect(e2.kind).toBe('none');
     });
 
-    it('a partial, unpinned leftover (a stream stopped half way) is not a preload: Preload finishes it', () => {
-        const offer = { infoHash: PACK, fileIdx: 4, complete: false, pinned: false, downloaded: 1, total: 2 };
+    it('a partial, unpinned leftover (a stream stopped half way) is On disk: Preload keeps and finishes it', () => {
+        const offer = { infoHash: PACK, fileIdx: 4, complete: false, pinned: false, selected: true, downloaded: 1, total: 2 };
         const state = rowState({ resolving: false, run: null, runStats: null, offer, offerStats: null });
-        expect(state.kind).toBe('none');
+        expect(state.kind).toBe('onDisk');
         expect(canStartPreload(state)).toBe(true);
+    });
+});
+
+describe('preloadPlan: what Preload does for a row', () => {
+    const onDiskOffer = { infoHash: PACK, fileIdx: 3, complete: true, pinned: false, selected: true, downloaded: 2, total: 2 };
+
+    it('an On disk row pins the copy already here: no source to find, nothing else downloaded', () => {
+        expect(preloadPlan({ state: { kind: 'onDisk' }, offer: onDiskOffer, videoId: E5, nextEpisode: null }))
+            .toEqual({ pin: { infoHash: PACK, fileIdx: 3 } });
+    });
+
+    it('a row with nothing here finds its source', () => {
+        expect(preloadPlan({ state: { kind: 'none' }, offer: null, videoId: E5, nextEpisode: null })).toEqual({ resolve: true });
+        expect(preloadPlan({ state: { kind: 'failed' }, offer: null, videoId: E5, nextEpisode: null })).toEqual({ resolve: true });
+    });
+
+    it('in the player, the next episode is the player\'s own preload (one download, one state), whatever is on disk', () => {
+        const nextEpisode = { videoId: E5, run: null, stats: null, canStart: true };
+        expect(preloadPlan({ state: { kind: 'none' }, offer: null, videoId: E5, nextEpisode })).toEqual({ delegate: true });
+        expect(preloadPlan({ state: { kind: 'onDisk' }, offer: onDiskOffer, videoId: E5, nextEpisode })).toEqual({ delegate: true });
+        // Another episode, or a next episode the player cannot preload (no torrent): the list's own way.
+        expect(preloadPlan({ state: { kind: 'none' }, offer: null, videoId: `${SHOW}:1:6`, nextEpisode })).toEqual({ resolve: true });
+        expect(preloadPlan({ state: { kind: 'none' }, offer: null, videoId: E5, nextEpisode: { ...nextEpisode, canStart: false } })).toEqual({ resolve: true });
+    });
+});
+
+describe('the player\'s next-episode preload on the drawer\'s row', () => {
+    it('the row shows exactly what the next-episode ring shows, and starts nothing while it runs', () => {
+        const playerRun = { start: 'ok', infoHash: PACK, fileIdx: 4 };
+        const playerStats = stats({ streamProgress: 0.37 });
+        const nextEpisode = { videoId: E5, run: playerRun, stats: playerStats, canStart: false };
+        const own = { run: null, runStats: null };
+        const input = sharedRun({ videoId: E5, own, nextEpisode });
+        expect(input).toEqual({ run: playerRun, runStats: playerStats });
+        const state = rowState({ resolving: false, ...input, offer: null, offerStats: null });
+        expect(state.kind).toBe('running');
+        expect(state.status).toEqual(describePreload(playerRun, playerStats));
+        expect(canStartPreload(state)).toBe(false);
+        // Other rows keep their own.
+        expect(sharedRun({ videoId: `${SHOW}:1:6`, own, nextEpisode })).toBe(own);
+        // No player run yet: the row's own.
+        expect(sharedRun({ videoId: E5, own, nextEpisode: { ...nextEpisode, run: null } })).toBe(own);
+    });
+});
+
+describe('removeAction: Remove from device', () => {
+    const E4 = `${SHOW}:1:4`;
+    const single = { infoHash: SINGLE, fileIdx: 0, complete: true, pinned: false, selected: true, downloaded: GB, total: GB };
+    const singleFiles = { [SINGLE]: [{ index: 0, path: 'Show.S01E05.WEB.mkv', length: GB, downloaded: GB, selected: true, video: true }] };
+
+    it('is offered for an episode on the device in both states, and removes its download', () => {
+        for (const kind of ['onDisk', 'preloaded']) {
+            expect(removeAction({ videoId: E5, state: { kind }, all: [single], filesByHash: singleFiles, playing: null }))
+                .toEqual({ infoHashes: [SINGLE], others: 0 });
+        }
+    });
+
+    it('is not offered when nothing of it is on the device, or while it downloads', () => {
+        for (const kind of ['none', 'resolving', 'running', 'failed']) {
+            expect(removeAction({ videoId: E5, state: { kind }, all: [], filesByHash: {}, playing: null })).toBe(null);
+        }
+    });
+
+    it('says how many other videos the same download holds on the device (a pack goes as a whole)', () => {
+        const e4 = { infoHash: PACK, fileIdx: 3, complete: true, pinned: true, selected: true, downloaded: 2 * GB, total: 2 * GB };
+        // E04 complete, E05 half, E06 nothing: E04's removal takes E05's bytes too.
+        expect(removeAction({ videoId: E4, state: { kind: 'preloaded' }, all: [e4], filesByHash: { [PACK]: packFiles() }, playing: null }))
+            .toEqual({ infoHashes: [PACK], others: 1 });
+    });
+
+    it('is refused for the episode playing now, and for any episode in the download playing now', () => {
+        expect(removeAction({ videoId: E5, state: { kind: 'onDisk' }, all: [single], filesByHash: singleFiles, playing: { videoId: E5, infoHash: OTHER } }))
+            .toEqual({ refuse: 'playing' });
+        const e4 = { infoHash: PACK, fileIdx: 3, complete: true, pinned: true, selected: true, downloaded: 2 * GB, total: 2 * GB };
+        expect(removeAction({ videoId: E4, state: { kind: 'preloaded' }, all: [e4], filesByHash: { [PACK]: packFiles() }, playing: { videoId: E5, infoHash: PACK.toUpperCase() } }))
+            .toEqual({ refuse: 'sameDownload' });
+        // Something else playing: removable.
+        expect(removeAction({ videoId: E4, state: { kind: 'preloaded' }, all: [e4], filesByHash: { [PACK]: packFiles() }, playing: { videoId: E5, infoHash: SINGLE } }))
+            .toEqual({ infoHashes: [PACK], others: 1 });
+    });
+
+    it('names its menu item with what goes with it', () => {
+        expect(removeMenuItem({ infoHashes: [SINGLE], others: 0 })).toEqual({ key: 'REMOVE_FROM_DEVICE', params: {} });
+        expect(removeMenuItem({ infoHashes: [PACK], others: 3 })).toEqual({ key: 'REMOVE_FROM_DEVICE_WITH_OTHERS', params: { count: 3 } });
+        expect(removeMenuItem({ refuse: 'playing' })).toEqual({ key: 'REMOVE_FROM_DEVICE', params: {} });
+        expect(removeMenuItem(null)).toBe(null);
+    });
+
+    it('after removal the listing has no copy, and the row is back to nothing', () => {
+        const entries = [{ infoHash: SINGLE, pinned: false, state: 'live' }];
+        const evidence = { [E5]: [{ infoHash: SINGLE, fileIdx: 0 }] };
+        const before = episodeCacheOffers({ entries, filesByHash: singleFiles, metaId: SHOW, videos, evidence, page });
+        expect(rowState({ resolving: false, run: null, runStats: null, offer: before[E5].best, offerStats: null }).kind).toBe('onDisk');
+        const left = withoutDownloads({ entries, filesByHash: singleFiles }, [SINGLE]);
+        expect(left).toEqual({ entries: [], filesByHash: {} });
+        const after = episodeCacheOffers({ ...left, metaId: SHOW, videos, evidence, page });
+        expect(rowState({ resolving: false, run: null, runStats: null, offer: after[E5]?.best ?? null, offerStats: null }).kind).toBe('none');
     });
 });
 
@@ -606,9 +726,11 @@ describe('the words', () => {
         const en = require('../../../packages/translations/en-US.json');
         const running = { kind: 'running', status: { phase: 'downloading', percent: 3 } };
         const paused = { kind: 'running', status: { phase: 'paused', percent: 3 } };
-        const keys = [{ kind: 'none' }, { kind: 'resolving' }, running, paused, { kind: 'cached' }, { kind: 'failed' }].map((state) => menuItem(state).key);
-        for (const key of [...keys, 'PRELOAD_MEDIA_DETAILS', 'PRELOAD_CANNOT_TOAST', 'PRELOAD_NO_ADDONS', 'PRELOAD_NO_SOURCE', 'PRELOAD_PICK_NOT_TORRENT', 'PRELOAD_NO_SERVER', 'PRELOAD_ON_DEVICE',
-            'PRELOAD_SAME_SOURCE_NOT_TORRENT', 'PRELOAD_VIA_SAME_SOURCE', 'PRELOAD_VIA_WATCH_PICK', 'PRELOAD_NO_ANSWER']) {
+        const keys = [{ kind: 'none' }, { kind: 'resolving' }, running, paused, { kind: 'preloaded' }, { kind: 'onDisk' }, { kind: 'failed' }].map((state) => menuItem(state).key);
+        const removeKeys = [{ infoHashes: [PACK], others: 0 }, { infoHashes: [PACK], others: 2 }].map((action) => removeMenuItem(action).key);
+        for (const key of [...keys, ...removeKeys, 'PRELOAD_MEDIA_DETAILS', 'PRELOAD_CANNOT_TOAST', 'PRELOAD_NO_ADDONS', 'PRELOAD_NO_SOURCE', 'PRELOAD_PICK_NOT_TORRENT', 'PRELOAD_NO_SERVER', 'PRELOAD_ON_DEVICE',
+            'PRELOAD_SAME_SOURCE_NOT_TORRENT', 'PRELOAD_VIA_SAME_SOURCE', 'PRELOAD_VIA_WATCH_PICK', 'PRELOAD_NO_ANSWER', 'PRELOAD_VIA_ON_DEVICE',
+            'REMOVE_REFUSED_TOAST', 'REMOVE_REFUSED_PLAYING', 'REMOVE_REFUSED_SAME_DOWNLOAD']) {
             expect(typeof en[key]).toBe('string');
         }
     });
@@ -621,5 +743,8 @@ describe('detailsFile: what Media details reads', () => {
         expect(detailsFile({ kind: 'running' }, null, { infoHash: SINGLE, fileIdx: 0, start: 'ok', name: 'S01E05' })).toEqual({ infoHash: SINGLE, fileIdx: 0, name: 'S01E05' });
         expect(detailsFile({ kind: 'running' }, null, { infoHash: SINGLE, fileIdx: null, start: 'pending' })).toBe(null);
         expect(detailsFile({ kind: 'none' }, offer, null)).toBe(null);
+        // Both on-device states read their file.
+        expect(detailsFile({ kind: 'onDisk' }, offer, null)).toEqual({ infoHash: PACK, fileIdx: 4, name: 'Show.S01E05.1080p.mkv' });
+        expect(detailsFile({ kind: 'preloaded' }, offer, null)).toEqual({ infoHash: PACK, fileIdx: 4, name: 'Show.S01E05.1080p.mkv' });
     });
 });

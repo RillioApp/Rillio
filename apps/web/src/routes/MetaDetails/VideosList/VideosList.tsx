@@ -101,6 +101,8 @@ const VideosList = ({ className, metaItem, libraryItem, season, seasonOnSelect, 
         metaTransportUrl: typeof metaItem?.addon?.transportUrl === 'string' ? metaItem.addon.transportUrl : null,
         type: typeof meta?.type === 'string' ? meta.type : null,
         videos: videosForSeason,
+        // The stream last played in the title (core StreamsBucket).
+        anchor: meta?.bingeAnchor ?? null,
     });
 
     const videosContainerRef = React.useRef<HTMLDivElement>(null);

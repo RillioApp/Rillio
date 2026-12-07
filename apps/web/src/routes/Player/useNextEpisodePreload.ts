@@ -340,6 +340,50 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
     // toast closes). So Cancel only ever withdraws an offer nothing has acted
     // on yet: local, synchronous, no request, and "Preload cancelled" is always
     // true. A second accept while one waits or runs is ignored.
+    // Sends the download of the next episode's stream: from an accepted
+    // offer once its toast closes, or at once from the episode drawer's
+    // Preload (startNow). Keyed to the episode playing now: its answer
+    // counts only while that is still the episode on screen and the player
+    // is mounted.
+    const startDownload = (stream: Stream) => {
+        const forVideoId = currentVideoId;
+        const isCurrent = () => mounted.current && liveVideoId.current === forVideoId;
+        const label = labelOf(player.nextVideo);
+        const nextVideoId = typeof player.nextVideo?.id === 'string' ? player.nextVideo.id : null;
+        // useCacheDownload POSTs { infoHash, fileIdx } to /cache/download and
+        // pins the torrent; quiet, because the preload words its own
+        // messages and shows its progress on the next-episode control.
+        const infoHash = (stream as any).infoHash as string;
+        setRunLabel(label);
+        setRunStats(null);
+        setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'pending' });
+        const started = downloadToCache(stream, { quiet: true });
+        if (started === null) {
+            // Should be unreachable: the prompt only shows for a torrent
+            // stream. useCacheDownload raised its own error toast.
+            console.error('useNextEpisodePreload: accepted but the next stream is not downloadable', stream);
+            setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'failed', startError: t('PRELOAD_NOT_A_TORRENT') });
+            return;
+        }
+        started
+            .then(({ fileIdx }) => {
+                if (!isCurrent()) return;
+                setRun({ forVideoId, nextVideoId, infoHash, fileIdx, start: 'ok' });
+                toast.show({
+                    type: 'info',
+                    icon: 'download',
+                    title: t('PRELOAD_STARTED_TOAST', { episode: label }),
+                    timeout: PRELOAD_NOTICE_MS,
+                });
+            })
+            .catch((error: Error) => {
+                if (!isCurrent()) return;
+                setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'failed', startError: error.message });
+            });
+    };
+    const startDownloadRef = React.useRef(startDownload);
+    startDownloadRef.current = startDownload;
+
     const accept = React.useCallback(() => {
         if (isActive(offerRef.current)) {
             return;
@@ -350,43 +394,10 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
         // while that is still the episode on screen and the player is mounted.
         const forVideoId = currentVideoId;
         const isCurrent = () => mounted.current && liveVideoId.current === forVideoId;
-        const label = labelOf(player.nextVideo);
-        const nextVideoId = typeof player.nextVideo?.id === 'string' ? player.nextVideo.id : null;
         offerRef.current = offerPreload({
             stream: nextStream,
             isCurrent,
-            // useCacheDownload POSTs { infoHash, fileIdx } to /cache/download and
-            // pins the torrent; quiet, because the preload words its own
-            // messages and shows its progress on the next-episode control.
-            start: (stream: Stream) => {
-                const infoHash = (stream as any).infoHash as string;
-                setRunLabel(label);
-                setRunStats(null);
-                setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'pending' });
-                const started = downloadToCache(stream, { quiet: true });
-                if (started === null) {
-                    // Should be unreachable: the prompt only shows for a torrent
-                    // stream. useCacheDownload raised its own error toast.
-                    console.error('useNextEpisodePreload: accepted but the next stream is not downloadable', stream);
-                    setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'failed', startError: t('PRELOAD_NOT_A_TORRENT') });
-                    return;
-                }
-                started
-                    .then(({ fileIdx }) => {
-                        if (!isCurrent()) return;
-                        setRun({ forVideoId, nextVideoId, infoHash, fileIdx, start: 'ok' });
-                        toast.show({
-                            type: 'info',
-                            icon: 'download',
-                            title: t('PRELOAD_STARTED_TOAST', { episode: label }),
-                            timeout: PRELOAD_NOTICE_MS,
-                        });
-                    })
-                    .catch((error: Error) => {
-                        if (!isCurrent()) return;
-                        setRun({ forVideoId, nextVideoId, infoHash, fileIdx: null, start: 'failed', startError: error.message });
-                    });
-            },
+            start: (stream: Stream) => startDownloadRef.current(stream),
             showOffer: ({ onCancel, onClose }: { onCancel: () => void; onClose: () => void }) => toast.show({
                 type: 'success',
                 title: 'Preloading next episode',
@@ -438,7 +449,40 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
     // the episode it is for.
     const progress = React.useMemo(() => ({ status, episode: runLabel }), [status, runLabel]);
 
-    return { promptVisible, accepted, accept, dismiss, armPausedStart, progress };
+    // The episode drawer's Preload of the next episode IS this preload (one
+    // download, one state): it starts it at once (the menu click is the
+    // viewer's explicit ask, there is no offer to cancel), as an accepted
+    // offer that started, so the prompt is answered and an auto-next starts
+    // paused as after an accept. Not while one waits, runs or is done; again
+    // after a failure.
+    const nextVideoId = typeof player.nextVideo?.id === 'string' ? player.nextVideo.id : null;
+    const busy = (run !== null && status.phase !== 'failed') || (offerRef.current !== null && offerRef.current.state === 'waiting');
+    const canStartNow = nextStream !== null && seriesMetaId !== null && nextVideoId !== null && !busy;
+    const startNow = React.useCallback(() => {
+        if (!canStartNow || nextStream === null) {
+            console.error('useNextEpisodePreload: the drawer asked to preload the next episode while it cannot start');
+            return;
+        }
+        setAnswered(true);
+        setAccepted(true);
+        offerRef.current = { state: 'started', toastId: null, cancel: () => false, drop: () => undefined };
+        startDownloadRef.current(nextStream);
+    }, [canStartNow, nextStream]);
+
+    // For the drawer's row of the next episode: the run and the numbers the
+    // ring reads (useEpisodePreload shows exactly these), and its start.
+    const shared = React.useMemo(() => (nextVideoId === null ? null : {
+        videoId: nextVideoId,
+        run: run !== null && run.nextVideoId === nextVideoId ?
+            { infoHash: run.infoHash, fileIdx: run.fileIdx, start: run.start, startError: run.startError, name: runLabel }
+            :
+            null,
+        stats: runStats,
+        canStart: canStartNow,
+        start: startNow,
+    }), [nextVideoId, run, runStats, runLabel, canStartNow, startNow]);
+
+    return { promptVisible, accepted, accept, dismiss, armPausedStart, progress, shared };
 };
 
 export default useNextEpisodePreload;

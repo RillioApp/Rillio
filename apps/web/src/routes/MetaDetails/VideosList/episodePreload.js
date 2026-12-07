@@ -42,6 +42,7 @@ const { matchCachedEpisode, tiedEntries } = require('../StreamsList/cachedEpisod
 const { autoPickStream, onDeviceShare } = require('../StreamsList/streamQuality');
 const { describePreload } = require('../../Player/preloadStatus');
 const { colourKey } = require('../../../common/colourKind');
+const { onDisk } = require('../../../common/cachedFileBytes');
 
 // A stream addon that has not answered by then is treated as having answered
 // with nothing. Chosen, not measured: the core sets no deadline of its own
@@ -108,7 +109,7 @@ const verdict = (stream, via) => (typeof stream.infoHash === 'string' ? { stream
  * `description`; listedStream already copied it there).
  */
 const coreStream = (stream) => {
-    const { addonTransportUrl, title, ...rest } = stream;
+    const { addonTransportUrl: _addon, title: _title, ...rest } = stream;
     return rest;
 };
 
@@ -335,45 +336,132 @@ const episodeCacheOffers = ({ entries, filesByHash, metaId, videos, evidence, pa
 };
 
 /**
- * What a row is doing: 'none' (Preload can start), 'resolving' (its source
- * is being found), 'running' (downloading, with `status` from
- * describePreload), 'cached' (the whole file is on this device) or 'failed'
- * (this list's preload failed; Preload can start again).
+ * What a row is doing: 'none' (nothing of it here; Preload can start),
+ * 'resolving' (its source is being found), 'running' (downloading, with
+ * `status` from describePreload), 'preloaded' (the whole file is here and
+ * kept: pinned, the sweeper never removes it), 'onDisk' (its file is here
+ * but nobody kept it: an episode watched before, a stream stopped half way;
+ * Preload keeps it) or 'failed' (this list's preload failed; Preload can
+ * start again).
  *
- * run/runStats: a preload this list started and its file's engine stats;
- * offer/offerStats: the cached file of the row (episodeCacheOffers' best)
- * and its stats. A pinned, incomplete file the engine is fetching (selected)
- * is a download someone asked for (a Preload, the player's next-episode
- * preload, a Download to cache): it is running whoever started it. An
- * unselected file of a pinned pack is kept, not fetched, and an unpinned
- * partial file is what a stream left behind; Preload finishes either.
+ * run/runStats: a preload this list started (or, in the player's drawer,
+ * the player's next-episode preload: sharedRun) and its file's engine
+ * stats; offer/offerStats: the cached file of the row (episodeCacheOffers'
+ * best) and its stats. A pinned, incomplete file the engine is fetching
+ * (selected) is a download someone asked for (a Preload, the player's
+ * next-episode preload, a Download to cache): it is running whoever started
+ * it. An unselected file of a pinned pack is kept, not fetched: On disk.
  *
- * On this device is the cache listing's word: a finished run counts as
- * cached only while the listing still has its file (its stats can be a poll
- * ahead of the listing); once the file is gone (removed on the Cached page)
- * the row offers Preload again.
+ * On this device is the cache listing's word: a finished run counts only
+ * while the listing still has its file (its stats can be a poll ahead of
+ * the listing), Preloaded while the listing has it pinned; once the file is
+ * gone (removed) the row offers Preload again.
  */
 const rowState = ({ resolving, run, runStats, offer, offerStats }) => {
     if (resolving) return { kind: 'resolving' };
-    if (offer && offer.complete) return { kind: 'cached' };
+    if (offer && offer.complete && offer.pinned) return { kind: 'preloaded' };
     if (run) {
         const status = describePreload(run, runStats);
-        if (status.phase === 'ready') return offer ? { kind: 'cached' } : { kind: 'none' };
+        if (status.phase === 'ready') {
+            if (!offer) return { kind: 'none' };
+            return offer.pinned ? { kind: 'preloaded' } : { kind: 'onDisk' };
+        }
         return { kind: status.phase === 'failed' ? 'failed' : 'running', status };
     }
     // Downloading only while the engine fetches that file (selected): a
     // pinned pack's other files are kept, not fetched.
-    if (offer && offer.pinned && offer.selected) return { kind: 'running', status: describePreload({ start: 'ok' }, offerStats) };
+    if (offer && offer.pinned && offer.selected && !offer.complete) return { kind: 'running', status: describePreload({ start: 'ok' }, offerStats) };
+    if (offer) return { kind: 'onDisk' };
     return { kind: 'none' };
 };
 
-const canStartPreload = (state) => state.kind === 'none' || state.kind === 'failed';
+const canStartPreload = (state) => state.kind === 'none' || state.kind === 'failed' || state.kind === 'onDisk';
+
+/**
+ * What Preload does for a row (state: rowState's; offer: its best cached
+ * file): `{ pin }` keeps the copy already here (POST /cache/download of
+ * that file pins it: nothing else is downloaded, a complete one is ready at
+ * once, a partial one is finished), `{ delegate }` hands it to the player's
+ * own next-episode preload (in the player's drawer, for the episode after
+ * the one playing, when the player can preload it: one download, one
+ * state), `{ resolve }` finds the source Watch would play.
+ *
+ * nextEpisode: in the player's drawer, { videoId, run, stats, canStart }
+ * of the player's next-episode preload; null elsewhere.
+ */
+const preloadPlan = ({ state, offer, videoId, nextEpisode }) => {
+    if (nextEpisode && nextEpisode.videoId === videoId && nextEpisode.canStart) return { delegate: true };
+    if (state.kind === 'onDisk' && offer) return { pin: { infoHash: offer.infoHash, fileIdx: offer.fileIdx } };
+    return { resolve: true };
+};
+
+/**
+ * The run a row shows: in the player's drawer, the episode after the one
+ * playing shows the player's own next-episode preload while it has one (the
+ * same run and stats the next-episode ring reads, so both say the same);
+ * every other row its own (`own`: { run, runStats }).
+ */
+const sharedRun = ({ videoId, own, nextEpisode }) => (nextEpisode && nextEpisode.videoId === videoId && nextEpisode.run ?
+    { run: nextEpisode.run, runStats: nextEpisode.stats }
+    :
+    own);
+
+/**
+ * Remove from device for a row, the Cached page's delete (useCacheRemove:
+ * POST /cache/delete, the whole download) of every download holding the
+ * episode, so the row is back to nothing after it.
+ *
+ * all: the row's cached files (episodeCacheOffers' `all`); filesByHash: the
+ * listed files of those downloads; playing: the episode playing now and its
+ * download ({ videoId, infoHash }; the player's drawer), null elsewhere.
+ * Returns null (no item: nothing of it on the device, or still
+ * downloading), { refuse: 'playing' | 'sameDownload' } (it, or its
+ * download, is playing now), or { infoHashes, others }: `others` counts the
+ * other videos those downloads hold on the device, which go with it (a
+ * season pack is one download).
+ */
+const removeAction = ({ videoId, state, all, filesByHash, playing }) => {
+    if (state.kind !== 'preloaded' && state.kind !== 'onDisk') return null;
+    const infoHashes = [...new Set(all.map((offer) => offer.infoHash))];
+    if (infoHashes.length === 0) return null;
+    if (playing && playing.videoId === videoId) return { refuse: 'playing' };
+    if (playing && typeof playing.infoHash === 'string' &&
+        infoHashes.some((infoHash) => infoHash.toLowerCase() === playing.infoHash.toLowerCase())) {
+        return { refuse: 'sameDownload' };
+    }
+    const mine = new Set(all.map((offer) => `${offer.infoHash}/${offer.fileIdx}`));
+    const others = infoHashes.reduce((count, infoHash) => count + (filesByHash[infoHash] ?? [])
+        .filter((file) => file.video === true && onDisk(file) && !mine.has(`${infoHash}/${file.index}`))
+        .length, 0);
+    return { infoHashes, others };
+};
+
+/** The Remove from device menu item's words for removeAction's answer, or null for none. */
+const removeMenuItem = (action) => {
+    if (action === null) return null;
+    if (typeof action.others === 'number' && action.others > 0) return { key: 'REMOVE_FROM_DEVICE_WITH_OTHERS', params: { count: action.others } };
+    return { key: 'REMOVE_FROM_DEVICE', params: {} };
+};
+
+/**
+ * The cache listing without the removed downloads: shown at once (as the
+ * Cached page hides a deleted row), until the next poll says what is there.
+ */
+const withoutDownloads = (listing, infoHashes) => {
+    const gone = new Set(infoHashes.map((infoHash) => infoHash.toLowerCase()));
+    const filesByHash = {};
+    for (const [infoHash, files] of Object.entries(listing.filesByHash)) {
+        if (!gone.has(infoHash.toLowerCase())) filesByHash[infoHash] = files;
+    }
+    return { entries: listing.entries.filter((entry) => !gone.has(entry.infoHash.toLowerCase())), filesByHash };
+};
 
 /** The menu item for a row's state: a translation key, its params, and whether it acts. */
 const menuItem = (state) => {
     switch (state.kind) {
         case 'none':
         case 'failed':
+        case 'onDisk':
             return { key: 'PRELOAD_MENU', params: {}, disabled: false };
         case 'resolving':
             return { key: 'PRELOAD_MENU_FINDING', params: {}, disabled: true };
@@ -384,7 +472,7 @@ const menuItem = (state) => {
                 :
                 { key: 'PRELOAD_MENU_PROGRESS', params: { percent }, disabled: true };
         }
-        case 'cached':
+        case 'preloaded':
             return { key: 'PRELOAD_MENU_DONE', params: {}, disabled: true };
         default:
             throw new Error(`episodePreload: unknown row state ${JSON.stringify(state.kind)}`);
@@ -392,12 +480,12 @@ const menuItem = (state) => {
 };
 
 /**
- * The file Media details reads for a cached or preloading row: the cached
- * file, else the running preload's once the engine said which file; null
- * otherwise (nothing to read yet).
+ * The file Media details reads for a row with a file here or coming: the
+ * cached file, else the running preload's once the engine said which file;
+ * null otherwise (nothing to read yet).
  */
 const detailsFile = (state, offer, run) => {
-    if (state.kind !== 'running' && state.kind !== 'cached') return null;
+    if (state.kind !== 'running' && state.kind !== 'preloaded' && state.kind !== 'onDisk') return null;
     if (offer) return { infoHash: offer.infoHash, fileIdx: offer.fileIdx, name: offer.name };
     if (run && run.start === 'ok' && typeof run.fileIdx === 'number') return { infoHash: run.infoHash, fileIdx: run.fileIdx, name: run.name };
     return null;
@@ -416,6 +504,11 @@ module.exports = {
     episodeCacheOffers,
     rowState,
     canStartPreload,
+    preloadPlan,
+    sharedRun,
+    removeAction,
+    removeMenuItem,
+    withoutDownloads,
     menuItem,
     detailsFile,
 };
