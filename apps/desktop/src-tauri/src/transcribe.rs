@@ -79,7 +79,11 @@ const DETECT_REGIONS: usize = 5;
 /// or lines invalidates what an older build saved. 2: the track's language
 /// tag is the prior on each region's language (a transcript made under the
 /// first regions' vote can hold a whole track in the wrong language, 0.1.54).
-const SEGMENTATION: u32 = 2;
+/// 3: a line keeps only its own onset and cues never overlap, and a tag is
+/// overruled only by regions against it over `TAG_OVERRULE_SPAN_MS` (a
+/// build of 0.1.55 before these could save overlapping cues, or a whole
+/// track in an opening song's language).
+const SEGMENTATION: u32 = 3;
 /// A chunk whose decode failed (torrent region not downloaded yet) is retried
 /// after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -2012,6 +2016,16 @@ mod tests {
         assert_eq!(k.track, english);
         let back: Cache = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
         assert_eq!(back.mismatch(english, &Manifest::embedded().id()), None);
+    }
+
+    /// Review 0.1.55 round 2 P3-2: a transcript an earlier build of this
+    /// release saved (segmentation 2: overlapping cues, a line on the next
+    /// line's onset, a tag dropped by an opening song) is not resumed.
+    #[test]
+    fn a_transcript_with_the_older_line_timing_is_not_resumed() {
+        let english = AudioTrack::new(1).unwrap();
+        let older = Cache { segmentation: 2, ..saved(CACHE_FORMAT, Some(1)) };
+        assert_eq!(older.mismatch(english, "m"), Some("different chunking, model or segmentation"));
     }
 
     /// Switching the audio track restarts generation for the new track: the
