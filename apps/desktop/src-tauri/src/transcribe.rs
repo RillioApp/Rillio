@@ -834,7 +834,7 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
     let t0 = Instant::now();
     let mut lines = Vec::new();
     let mut voiced_s = 0.0;
-    for &(first_bin, end_bin) in &regions {
+    for region in &regions {
         if job.superseded() {
             return Ok(false);
         }
@@ -842,8 +842,8 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
             let inner = arc.lock().map_err(|_| "transcribe: poisoned")?;
             (inner.language.clone(), inner.prior.clone())
         };
-        let region = &span[ms_to_samples(bin_ms(first_bin))..ms_to_samples(bin_ms(end_bin)).min(span.len())];
-        let audio: Vec<f32> = region.iter().map(|&s| s as f32 / 32768.0).collect();
+        let heard_audio = &span[ms_to_samples(bin_ms(region.audio.0))..ms_to_samples(bin_ms(region.audio.1)).min(span.len())];
+        let audio: Vec<f32> = heard_audio.iter().map(|&s| s as f32 / 32768.0).collect();
         voiced_s += audio.len() as f64 / SAMPLE_RATE as f64;
         let heard = match &prior {
             Some(prior) => hear_with_prior(engine, &audio, prior)?,
@@ -857,7 +857,7 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
                 heard
             }
         };
-        lines.extend(lines_of(&heard.text, start_ms + bin_ms(first_bin), start_ms + bin_ms(end_bin)));
+        lines.extend(region_lines(&heard.text, region, start_ms));
     }
     let segments = readable(lines);
     let took = t0.elapsed().as_secs_f64();
@@ -1147,13 +1147,34 @@ fn edge_ms(samples: &[i16], from_ms: i64, mark_ms: i64) -> Result<Option<i64>, S
     Ok(Some(window_ms + bin_ms(quietest(&speech, &bin_energy(window), lead, speech.len()))))
 }
 
-/// Speech regions over 10 ms speech flags, as bin ranges (end exclusive):
-/// runs of speech joined across pauses shorter than `REGION_GAP_MS`, those
-/// shorter than `MIN_REGION_MS` dropped, each padded by `PAD_MS` within the
-/// span.
-fn regions(speech: &[bool]) -> Vec<(usize, usize)> {
+/// One speech region, in 10 ms bins (ends exclusive).
+#[derive(Debug, PartialEq, Eq)]
+struct Region {
+    /// What the model hears: the speech padded by `PAD_MS` either side.
+    audio: (usize, usize),
+    /// The speech itself, first to last voiced bin: where its lines are
+    /// timed. The padding is context for the model, not speech: timing lines
+    /// from it put every cue `PAD_MS` before the voice (measured, STATUS.md).
+    speech: (usize, usize),
+    /// Where speech resumes inside the region after a pause of at least
+    /// `ONSET_PAUSE_MS`: where a line after the first can start.
+    onsets: Vec<usize>,
+}
+
+/// A pause inside a region at least this long makes the speech after it a
+/// place a line can start (shorter ones are the detector's flicker).
+const ONSET_PAUSE_MS: i64 = 100;
+/// A line after a region's first starts at the onset nearest to its share of
+/// the characters, when one is this close; else at the share.
+const ONSET_SNAP_MS: i64 = 2_500;
+
+/// Speech regions over 10 ms speech flags: runs of speech joined across
+/// pauses shorter than `REGION_GAP_MS`, those shorter than `MIN_REGION_MS`
+/// dropped, each padded by `PAD_MS` within the span.
+fn regions(speech: &[bool]) -> Vec<Region> {
     let (gap, min, pad) = ((REGION_GAP_MS / BIN_MS) as usize, (MIN_REGION_MS / BIN_MS) as usize, (PAD_MS / BIN_MS) as usize);
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let onset_pause = (ONSET_PAUSE_MS / BIN_MS) as usize;
+    let mut runs: Vec<Region> = Vec::new();
     let mut i = 0;
     while i < speech.len() {
         if !speech[i] {
@@ -1165,13 +1186,18 @@ fn regions(speech: &[bool]) -> Vec<(usize, usize)> {
             i += 1;
         }
         match runs.last_mut() {
-            Some(last) if start - last.1 < gap => last.1 = i,
-            _ => runs.push((start, i)),
+            Some(last) if start - last.speech.1 < gap => {
+                if start - last.speech.1 >= onset_pause {
+                    last.onsets.push(start);
+                }
+                last.speech.1 = i;
+            }
+            _ => runs.push(Region { audio: (0, 0), speech: (start, i), onsets: Vec::new() }),
         }
     }
     runs.into_iter()
-        .filter(|(start, end)| end - start >= min)
-        .map(|(start, end)| (start.saturating_sub(pad), (end + pad).min(speech.len())))
+        .filter(|r| r.speech.1 - r.speech.0 >= min)
+        .map(|r| Region { audio: (r.speech.0.saturating_sub(pad), (r.speech.1 + pad).min(speech.len())), ..r })
         .collect()
 }
 
@@ -1185,10 +1211,48 @@ fn join_text(into: &mut String, next: &str) {
     into.push_str(next);
 }
 
-/// A region's text as lines at sentence ends, timed across the region by
-/// their share of its characters. Pieces too short to stand alone stay with
-/// a neighbour; non-speech pieces are dropped.
-fn lines_of(text: &str, start_ms: i64, end_ms: i64) -> Vec<Segment> {
+/// The lines of what one region was heard to say, in video time
+/// (`span_ms`: where the region's bins count from).
+fn region_lines(text: &str, region: &Region, span_ms: i64) -> Vec<Segment> {
+    let onsets: Vec<i64> = region.onsets.iter().map(|&b| span_ms + bin_ms(b)).collect();
+    lines_of(text, span_ms + bin_ms(region.speech.0), span_ms + bin_ms(region.speech.1), &onsets)
+}
+
+/// A region's text as lines at sentence ends, timed across its speech
+/// (`start_ms`..`end_ms`) by their share of its characters, each line after
+/// the first moved to the nearest place speech resumes (`onsets_ms`, in
+/// order) within `ONSET_SNAP_MS`. Pieces too short to stand alone stay with a
+/// neighbour; non-speech pieces are dropped.
+fn lines_of(text: &str, start_ms: i64, end_ms: i64, onsets_ms: &[i64]) -> Vec<Segment> {
+    let mut lines = lines_by_share(text, start_ms, end_ms);
+    let mut used = 0;
+    for i in 1..lines.len() {
+        let share = lines[i].start_ms;
+        // Onsets after the previous line's start, not taken by an earlier line.
+        let floor = lines[i - 1].start_ms;
+        let nearest = onsets_ms[used..]
+            .iter()
+            .enumerate()
+            .filter(|(_, &o)| o > floor && o < end_ms && (o - share).abs() <= ONSET_SNAP_MS)
+            .min_by_key(|(_, &o)| (o - share).abs());
+        let start = match nearest {
+            Some((k, &onset)) => {
+                used += k + 1;
+                onset
+            }
+            // Never before the line ahead of it (which may have moved later).
+            None => share.max(floor + 1),
+        };
+        lines[i].start_ms = start;
+        lines[i - 1].end_ms = start;
+        lines[i].end_ms = lines[i].end_ms.max(start);
+    }
+    lines
+}
+
+/// [`lines_of`] before the onsets: lines at sentence ends, timed by their
+/// share of the characters.
+fn lines_by_share(text: &str, start_ms: i64, end_ms: i64) -> Vec<Segment> {
     let chars: Vec<char> = text.chars().collect();
     let mut pieces = Vec::new();
     let mut current = String::new();
@@ -1517,13 +1581,53 @@ mod tests {
     /// A region's text splits at sentence ends, timed by character share.
     #[test]
     fn a_region_becomes_lines_timed_by_their_share() {
-        let lines = lines_of("Hello there. How are you today? Ok.", 1_000, 4_500);
+        let lines = lines_of("Hello there. How are you today? Ok.", 1_000, 4_500, &[]);
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["Hello there.", "How are you today? Ok."]);
         assert_eq!(lines[0].start_ms, 1_000);
         assert_eq!(lines[1].start_ms, lines[0].end_ms);
         assert_eq!(lines[1].end_ms, 4_500);
-        assert!(lines_of("[Music]", 0, 1000).is_empty());
+        assert!(lines_of("[Music]", 0, 1000, &[]).is_empty());
+    }
+
+    /// "Sometimes the subtitles are showing too soon, sooner than speech"
+    /// (2026-12-07). Measured on 24 Common Voice clips with known onsets
+    /// (STATUS.md): a region's first cue came a median 202 ms early, the
+    /// `PAD_MS` of context the model hears, and a later line in a region
+    /// (timed by its share of the characters) up to 2.2 s early. A region's
+    /// cues start where its speech starts, and a later line where speech
+    /// resumes nearest its share.
+    #[test]
+    fn cues_start_with_the_speech_not_the_padding() {
+        let mut speech = vec![false; 600];
+        speech[100..250].fill(true); // "Short one." 1.00-2.50 s
+        speech[255..260].fill(true); // after a 50 ms pause: flicker, no onset
+        speech[280..285].fill(true); // after a 200 ms pause: an onset
+        speech[295..550].fill(true); // the long sentence, after a 100 ms pause
+        let regions = regions(&speech);
+        // Pauses: 250->255 (50 ms), 260->280 (200 ms, an onset), 285->295 (100 ms, an onset).
+        assert_eq!(regions, vec![Region { audio: (80, 570), speech: (100, 550), onsets: vec![280, 295] }]);
+        let lines = region_lines("Short one. And then a much longer sentence follows it here.", &regions[0], 10_000);
+        assert_eq!(lines[0].start_ms, 11_000, "the speech's start, not the padding's");
+        // By share the second line would start at 11000 + 4500 * 10/59, about
+        // 11763; the nearest place speech resumes is 12800.
+        assert_eq!(lines[1].start_ms, 12_800);
+        assert_eq!(lines[0].end_ms, 12_800);
+        assert_eq!(lines[1].end_ms, 15_500);
+    }
+
+    /// An onset is used once and lines stay in order; one too far from a
+    /// line's share leaves it there.
+    #[test]
+    fn line_onsets_keep_the_lines_in_order() {
+        // Shares: 2800 and 5600. 2900 goes to the second line; 3000 is
+        // 2600 from the third's share, past ONSET_SNAP_MS.
+        let lines = lines_of("One two three. Four five six. Seven eight nine.", 0, 9_000, &[2_900, 3_000]);
+        let starts: Vec<i64> = lines.iter().map(|l| l.start_ms).collect();
+        assert_eq!(starts, [0, 2_900, 5_600]);
+        let far = lines_of("One two three. Four five six.", 0, 20_000, &[19_000]);
+        assert_eq!(far[1].start_ms, 10_000);
+        assert!(lines.windows(2).all(|w| w[0].end_ms == w[1].start_ms));
     }
 
     fn key(url: &str, aid: u32) -> StreamKey {
@@ -1662,10 +1766,10 @@ mod tests {
         speech[50..150].fill(true);
         speech[170..230].fill(true); // after a 200 ms pause: the same region
         speech[330..340].fill(true); // a 100 ms burst: noise
-        assert_eq!(regions(&speech), vec![(30, 250)]);
+        assert_eq!(regions(&speech), vec![Region { audio: (30, 250), speech: (50, 230), onsets: vec![170] }]);
         let mut edge = vec![false; 100];
         edge[0..40].fill(true);
-        assert_eq!(regions(&edge), vec![(0, 60)]);
+        assert_eq!(regions(&edge), vec![Region { audio: (0, 60), speech: (0, 40), onsets: vec![] }]);
         assert!(regions(&[false; 50]).is_empty());
     }
 
@@ -1732,7 +1836,8 @@ mod tests {
             let span = &slice[ms_to_samples(start_ms - window.from_ms).min(slice.len())..ms_to_samples(end_ms - window.from_ms).min(slice.len())];
             let t = Instant::now();
             let mut lines = Vec::new();
-            for (a, b) in regions(&crate::autosync::speech_bins(span).unwrap()) {
+            for r in regions(&crate::autosync::speech_bins(span).unwrap()) {
+                let (a, b) = r.audio;
                 let region: Vec<f32> = span[ms_to_samples(bin_ms(a))..ms_to_samples(bin_ms(b)).min(span.len())].iter().map(|&s| s as f32 / 32768.0).collect();
                 voiced += region.len() as f64 / SAMPLE_RATE as f64;
                 let heard = match inner.prior.clone() {
@@ -1746,7 +1851,7 @@ mod tests {
                     }
                 };
                 eprintln!("region {:.2}-{:.2}s {:?}: {}", (start_ms + bin_ms(a)) as f64 / 1000.0, (start_ms + bin_ms(b)) as f64 / 1000.0, heard.language, heard.text);
-                lines.extend(lines_of(&heard.text, start_ms + bin_ms(a), start_ms + bin_ms(b)));
+                lines.extend(region_lines(&heard.text, &r, start_ms));
             }
             let took = t.elapsed().as_secs_f64();
             busy += took;
