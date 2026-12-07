@@ -283,6 +283,37 @@ pub fn encode_stream(stream: JsValue) -> JsValue {
     }
 }
 
+/// The index of the first of `candidates` that continues `anchor` the way the
+/// player picks the next episode's stream (models/player.rs
+/// `next_stream_update`: the first stream for which
+/// [`Stream::is_binge_match`] holds), or null when none does. The episode
+/// list's Preload calls this so the rule has one implementation, the core's.
+///
+/// `anchor` is a stream as the core serializes it; `candidates` are streams
+/// as an addon lists them. A candidate that is not a valid stream is no
+/// match; an anchor that is not a valid stream is an error.
+#[wasm_bindgen]
+pub fn binge_match(anchor: JsValue, candidates: JsValue) -> Result<JsValue, JsValue> {
+    let anchor: Stream = JsValueSerdeExt::into_serde(&anchor).map_err(|error| {
+        JsValue::from_str(&format!("binge_match: the anchor is not a stream: {error}"))
+    })?;
+    let candidates: Vec<serde_json::Value> =
+        JsValueSerdeExt::into_serde(&candidates).map_err(|error| {
+            JsValue::from_str(&format!(
+                "binge_match: the candidates are not a list: {error}"
+            ))
+        })?;
+    Ok(candidates
+        .into_iter()
+        .position(|candidate| {
+            serde_json::from_value::<Stream>(candidate)
+                .map(|candidate| candidate.is_binge_match(&anchor))
+                .unwrap_or(false)
+        })
+        .map(|index| JsValue::from_f64(index as f64))
+        .unwrap_or(JsValue::NULL))
+}
+
 pub fn stringify(js_value: &JsValue) -> Option<String> {
     if js_value.is_undefined() {
         None

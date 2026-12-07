@@ -54,6 +54,22 @@ impl StreamsBucket {
         }
     }
 
+    /// The stream the viewer played last anywhere in a title: its newest
+    /// item by `mtime` (loading a stream refreshes it, update_streams
+    /// `StreamLoaded`). The anchor of the episode list's Preload, which picks
+    /// the next stream as the player does for the next episode
+    /// (`next_stream_update`: the same addon, [`Stream::is_binge_match`]).
+    /// Unlike [`Self::last_stream_item`] it does not look for the nearest
+    /// earlier episode: the player continues from what is playing now.
+    ///
+    /// [`Stream::is_binge_match`]: crate::types::resource::Stream::is_binge_match
+    pub fn last_played_item(&self, meta_id: &str) -> Option<&StreamsItem> {
+        self.items
+            .values()
+            .filter(|item| item.meta_id == meta_id)
+            .max_by_key(|item| item.mtime)
+    }
+
     /// The viewer's newest explicit subtitle and audio choices anywhere in a
     /// series, each from the most recently modified item that carries one.
     ///
@@ -231,6 +247,28 @@ mod tests {
         // Untouched: the audio choice is still the newest one, and the rest.
         assert_eq!(state.audio_language, Some("jpn".to_owned()));
         assert_eq!(state.playback_speed, Some(1.25));
+    }
+
+    #[test]
+    fn the_last_played_item_is_the_newest_of_the_title_whatever_the_episode() {
+        let mut other = item("tt2:1:1", 30, None);
+        other.0.meta_id = "tt2".to_owned();
+        other.1.meta_id = "tt2".to_owned();
+        let bucket = StreamsBucket {
+            uid: None,
+            items: [
+                item("tt1:1:3", 2, None),
+                item("tt1:1:1", 7, None),
+                item("tt1:1:2", 4, None),
+                // Newer, but another title.
+                other,
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let last = bucket.last_played_item("tt1").expect("an item of tt1");
+        assert_eq!(last.video_id, "tt1:1:1");
+        assert!(bucket.last_played_item("tt3").is_none());
     }
 
     #[test]

@@ -40,12 +40,13 @@ self.init = async ({ awaitStreamingServerUrl } = {}) => {
     self.local_storage_get_item = async (key) => bridge.call(['rillioStorage', 'getItem'], [key]);
     self.local_storage_set_item = async (key, value) => bridge.call(['rillioStorage', 'setItem'], [key, value]);
     self.local_storage_remove_item = async (key) => bridge.call(['rillioStorage', 'removeItem'], [key]);
-    const { default: initialize_api, initialize_runtime, get_state, get_debug_state, dispatch, decode_stream, encode_stream } = require('./rillio_core_web.js');
+    const { default: initialize_api, initialize_runtime, get_state, get_debug_state, dispatch, decode_stream, encode_stream, binge_match } = require('./rillio_core_web.js');
     self.getState = get_state;
     self.getDebugState = get_debug_state;
     self.dispatch = dispatch;
     self.decodeStream = decode_stream;
     self.encodeStream = encode_stream;
+    self.bingeMatch = binge_match;
     await initialize_api(require('./rillio_core_web_bg.wasm'));
     await initialize_runtime((event) => bridge.call(['onCoreEvent'], [event]));
 };

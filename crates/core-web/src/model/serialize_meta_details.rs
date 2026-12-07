@@ -72,6 +72,16 @@ mod model {
         /// stream is not a torrent.
         pub last_stream_info_hash: Option<String>,
     }
+    /// The stream this title was played with last, and where it came from.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BingeAnchor<'a> {
+        pub video_id: &'a String,
+        pub stream: &'a rillio_core::types::resource::Stream,
+        /// The addon that listed it (the player asks the same one for the
+        /// next episode's streams).
+        pub stream_transport_url: &'a Url,
+    }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct MetaItem<'a> {
@@ -82,6 +92,12 @@ mod model {
         pub in_library: bool,
         pub watched: bool,
         pub deep_links: MetaItemDeepLinks,
+        /// The newest stream played in this title (StreamsBucket
+        /// `last_played_item`): the episode list's Preload picks another
+        /// episode's stream from it the way the player picks the next
+        /// episode's (the same addon, the binge match). `None` when nothing
+        /// of this title was played yet.
+        pub binge_anchor: Option<BingeAnchor<'a>>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -244,6 +260,13 @@ pub fn serialize_meta_details<E: Env + 'static>(
                             .unwrap_or_default(),
                         deep_links: MetaItemDeepLinks::from((meta_item, request))
                             .into_web_deep_links(),
+                        binge_anchor: ctx.streams.last_played_item(&meta_item.preview.id).map(
+                            |item| model::BingeAnchor {
+                                video_id: &item.video_id,
+                                stream: &item.stream,
+                                stream_transport_url: &item.stream_transport_url,
+                            },
+                        ),
                     }),
                     ResourceLoadable {
                         content: Some(Loadable::Loading),

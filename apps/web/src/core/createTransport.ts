@@ -90,12 +90,20 @@ const createTransport = (): CoreTransport => {
         return bridge.call(['decodeStream'], [stream]);
     };
 
+    // The player's next-episode rule (core Stream::is_binge_match, see
+    // crates/core-web binge_match): the index of the first candidate that
+    // continues `anchor`, or null.
+    const bingeMatch = (anchor: Stream, candidates: object[]): Promise<number | null> => {
+        return bridge.call(['bingeMatch'], [anchor, candidates]);
+    };
+
     return {
         init,
         getState,
         dispatch,
         encodeStream,
         decodeStream,
+        bingeMatch,
     };
 };
 

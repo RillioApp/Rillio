@@ -327,13 +327,15 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
             screen,
             onDevice,
         });
-        resolvePreloadSource({ video, type, addons, fetchStreams, rank })
-            .then((result: { stream?: any, failure?: string }) => {
+        const anchor = metaItem?.bingeAnchor ?? null;
+        const bingeMatch = (anchorStream: any, candidates: object[]) => core.transport.bingeMatch(anchorStream, candidates);
+        resolvePreloadSource({ video, type, addons, fetchStreams, rank, anchor, bingeMatch })
+            .then((result: { stream?: any, failure?: string, via?: 'own' | 'binge' | 'ranking' }) => {
                 if (result.failure !== undefined) {
                     const reason = {
                         noAddons: 'PRELOAD_NO_ADDONS',
                         noSource: 'PRELOAD_NO_SOURCE',
-                        notTorrent: 'PRELOAD_PICK_NOT_TORRENT',
+                        notTorrent: result.via === 'binge' ? 'PRELOAD_SAME_SOURCE_NOT_TORRENT' : 'PRELOAD_PICK_NOT_TORRENT',
                     }[result.failure];
                     if (reason === undefined) throw new Error(`useEpisodePreload: unknown failure ${result.failure}`);
                     cannotPreload(label, t(reason), chooseSource);
@@ -363,7 +365,16 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos }: Args) =
                             });
                         }
                         setRun(video.id, { infoHash, fileIdx, start: 'ok', name, label, startedAt });
-                        toast.show({ type: 'info', icon: 'download', title: t('PRELOAD_STARTED_TOAST', { episode: label }), timeout: PRELOAD_NOTICE_MS });
+                        // Which way the stream was chosen, said plainly: the
+                        // player's rule, or the pick Watch would make.
+                        const how = { binge: 'PRELOAD_VIA_SAME_SOURCE', ranking: 'PRELOAD_VIA_WATCH_PICK' }[result.via as string];
+                        toast.show({
+                            type: 'info',
+                            icon: 'download',
+                            title: t('PRELOAD_STARTED_TOAST', { episode: label }),
+                            message: how !== undefined ? t(how) : undefined,
+                            timeout: PRELOAD_NOTICE_MS,
+                        });
                         // Which title and episode this torrent is, as the
                         // player's eager write records it on play
                         // (useCacheMetadata): the Cached page names it, and

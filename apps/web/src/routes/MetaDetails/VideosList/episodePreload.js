@@ -8,11 +8,13 @@
 // preload path (useCacheDownload: POST /cache/download pins the torrent;
 // preloadStatus: what a running preload is doing).
 //
-// WHICH STREAM: the one Watch would play for that episode, resolved the same
-// way without navigating:
+// WHICH STREAM, resolved without navigating:
 //   1. the episode's own single stream when it has one (Watch then follows
 //      deepLinks.player, the core's Video::stream(): exactly one stream);
-//   2. otherwise the streams page's auto-pick (streamQuality.autoPickStream,
+//   2. the player's rule for the next episode (resolvePreloadSource):
+//      the same addon as the stream last played in this title, and the
+//      first of its streams in the same binge group, judged by the core;
+//   3. otherwise the streams page's auto-pick (streamQuality.autoPickStream,
 //      settled by autoPick.step exactly as CuratedStreams' useAutoPick
 //      settles it), over the episode's addon streams. Those are asked for
 //      over the addon protocol directly, as the core would ask (the same
@@ -93,8 +95,21 @@ const watchingFor = (video) => (typeof video.lastStreamInfoHash === 'string' && 
     :
     null);
 
-// The stream to preload, or why there is none.
-const verdict = (stream) => (typeof stream.infoHash === 'string' ? { stream } : { failure: 'notTorrent' });
+// The stream to preload, or why there is none, and which way it was chosen:
+// 'own' (the episode's single stream), 'binge' (the player's rule, the same
+// source as last time) or 'ranking' (the streams page's auto-pick).
+const verdict = (stream, via) => (typeof stream.infoHash === 'string' ? { stream, via } : { failure: 'notTorrent', via });
+
+/**
+ * A listed stream in the core's own shape, for the core to judge
+ * (core.transport.bingeMatch): without the web-only addon tag, and without
+ * `title` next to `description` (the core reads an addon's `title` AS its
+ * `description`; listedStream already copied it there).
+ */
+const coreStream = (stream) => {
+    const { addonTransportUrl, title, ...rest } = stream;
+    return rest;
+};
 
 // What the settle tracks: one key per stream (Watch keys on the stream's
 // player route; a stream here has no deep links, its file or url is it).
@@ -118,19 +133,59 @@ const answerOf = (fetchStreams, addon) => new Promise((resolve) => {
 });
 
 /**
- * The stream Watch would play for `video`, or why none can be preloaded.
+ * The stream to preload for `video`, or why none can be.
+ *
+ *   1. The episode's own single stream (Watch plays deepLinks.player).
+ *   2. The player's rule for the next episode (models/player.rs
+ *      next_stream_update): `anchor` is the stream last played in this title
+ *      ({ videoId, stream, streamTransportUrl }, core
+ *      StreamsBucket.last_played_item; in the player, the stream playing).
+ *      Its own episode gets that stream; another episode gets the first
+ *      stream of the SAME addon (if still installed) that is its binge match,
+ *      judged by the core (bingeMatch(anchorStream, candidates) resolves the
+ *      index or null: core.transport.bingeMatch, Stream::is_binge_match).
+ *   3. With no anchor, or no binge match: the streams page's auto-pick.
  *
  * addons: the profile's installed addons. fetchStreams(addon) resolves to
  * that addon's streams (listedStream'd, colours looked up). rank(streams) is
  * autoPickStream over them with the page's inputs (its recommendation or
- * null). Resolves { stream } (a torrent stream, tagged with its addon) or
- * { failure: 'noAddons' | 'noSource' | 'notTorrent' }.
+ * null). Resolves { stream, via } (a torrent stream, tagged with its addon;
+ * via 'own' | 'binge' | 'ranking') or { failure: 'notTorrent', via } or
+ * { failure: 'noAddons' | 'noSource' }.
  */
-const resolvePreloadSource = ({ video, type, addons, fetchStreams, rank }) => {
+const resolvePreloadSource = ({ video, type, addons, fetchStreams, rank, anchor = null, bingeMatch = null }) => {
     const own = Array.isArray(video.streams) && video.streams.length === 1 ? video.streams[0] : null;
-    if (own !== null) return Promise.resolve(verdict(own));
+    if (own !== null) return Promise.resolve(verdict(own, 'own'));
+    if (anchor !== null && anchor.videoId === video.id) {
+        return Promise.resolve(verdict(listedStream(anchor.stream, anchor.streamTransportUrl), 'binge'));
+    }
     const asked = streamAddons(addons, type, video.id);
     if (asked.length === 0) return Promise.resolve({ failure: 'noAddons' });
+    // Each addon is asked once: the anchor's answer, when it holds no binge
+    // match, is one of the ranking's.
+    const answers = new Map();
+    const answer = (addon) => {
+        if (!answers.has(addon)) answers.set(addon, answerOf(fetchStreams, addon));
+        return answers.get(addon);
+    };
+    const anchorAddon = anchor !== null && bingeMatch !== null ?
+        asked.find((addon) => addon.transportUrl === anchor.streamTransportUrl)
+        :
+        undefined;
+    if (anchorAddon === undefined) return rankingPick({ video, asked, answer, rank });
+    return answer(anchorAddon)
+        .then((streams) => Promise.resolve(bingeMatch(anchor.stream, streams.map(coreStream)))
+            .then((index) => (typeof index === 'number' && streams[index] !== undefined ? verdict(streams[index], 'binge') : null))
+            .catch((error) => {
+                console.error('episodePreload: the core could not judge the binge match; ranking instead', error);
+                return null;
+            }))
+        .then((picked) => picked ?? rankingPick({ video, asked, answer, rank }));
+};
+
+// The streams page's auto-pick over every asked addon's answers, settled by
+// autoPick.step exactly as CuratedStreams' useAutoPick settles it.
+const rankingPick = ({ video, asked, answer, rank }) => {
     return new Promise((resolve) => {
         const streams = [];
         let loading = asked.length;
@@ -152,7 +207,7 @@ const resolvePreloadSource = ({ video, type, addons, fetchStreams, rank }) => {
             }
             if (result.action === 'pick') {
                 done = true;
-                resolve(verdict(rec.entry.stream));
+                resolve(verdict(rec.entry.stream, 'ranking'));
             } else if (result.action === 'fallback') {
                 done = true;
                 resolve({ failure: 'noSource' });
@@ -161,8 +216,8 @@ const resolvePreloadSource = ({ video, type, addons, fetchStreams, rank }) => {
             }
         };
         asked.forEach((addon) => {
-            answerOf(fetchStreams, addon).then((answer) => {
-                streams.push(...answer);
+            answer(addon).then((listed) => {
+                streams.push(...listed);
                 loading -= 1;
                 step();
             });

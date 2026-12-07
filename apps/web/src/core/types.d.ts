@@ -13,6 +13,7 @@ type CoreTransport = {
     dispatch: (action: DispatchAction, model?: string) => Promise<void>,
     encodeStream: (stream: Stream) => Promise<string>,
     decodeStream: (stream: string) => Promise<Stream>,
+    bingeMatch: (anchor: Stream, candidates: object[]) => Promise<number | null>,
 };
 
 type CoreStateListener = (models: string[]) => void;

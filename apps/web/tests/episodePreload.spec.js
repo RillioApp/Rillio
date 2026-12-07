@@ -121,6 +121,7 @@ describe('resolvePreloadSource: the stream Watch would play', () => {
         const own = { infoHash: OTHER, fileIdx: 1, name: 'Own' };
         const { result, fetchStreams } = await resolveWith(episode({ streams: [own] }), {}, [torrentio]);
         expect(result.stream).toBe(own);
+        expect(result.via).toBe('own');
         expect(fetchStreams).not.toHaveBeenCalled();
     });
 
@@ -169,12 +170,12 @@ describe('resolvePreloadSource: the stream Watch would play', () => {
         const { result } = await resolveWith(episode(), {
             [debrid.transportUrl]: { delay: 10, streams: [directLink] },
         }, [debrid], 'speed');
-        expect(result).toEqual({ failure: 'notTorrent' });
+        expect(result).toEqual({ failure: 'notTorrent', via: 'ranking' });
     });
 
     it('fails with notTorrent when the episode\'s own single stream is not a torrent', async () => {
         const { result } = await resolveWith(episode({ streams: [{ url: 'https://cdn.example/e5.mp4' }] }), {}, [torrentio]);
-        expect(result).toEqual({ failure: 'notTorrent' });
+        expect(result).toEqual({ failure: 'notTorrent', via: 'own' });
     });
 
     it('fails with noSource when every addon answered with nothing playable (or failed)', async () => {
@@ -196,6 +197,150 @@ describe('resolvePreloadSource: the stream Watch would play', () => {
     it('fails with noAddons when no installed addon offers streams for the episode', async () => {
         const { result } = await resolveWith(episode(), {}, [cinemeta, kitsuOnly]);
         expect(result).toEqual({ failure: 'noAddons' });
+    });
+});
+
+// The player's next-episode rule (core models/player.rs next_stream_update):
+// the next episode's streams from the SAME addon as the playing stream, and
+// the first whose behaviorHints.bingeGroup equals the playing one's. The
+// real rule runs in the core (core.transport.bingeMatch, Stream::is_binge_match);
+// this stand-in is that rule, for jest.
+const coreBingeMatch = jest.fn((anchor, candidates) => {
+    const group = anchor.behaviorHints && anchor.behaviorHints.bingeGroup;
+    const index = candidates.findIndex((candidate) => typeof group === 'string' &&
+        candidate.behaviorHints !== undefined && candidate.behaviorHints.bingeGroup === group);
+    return Promise.resolve(index === -1 ? null : index);
+});
+
+const GROUP = 'torrentio|1080p|BluRay';
+const E4 = `${SHOW}:1:4`;
+// Episode 4 was played from the pack, through torrentio.
+const anchorOf = (over = {}) => ({
+    videoId: E4,
+    stream: { infoHash: PACK, fileIdx: 3, name: 'Torrentio\n1080p', description: 'Show.S01.1080p.BluRay', behaviorHints: { bingeGroup: GROUP } },
+    streamTransportUrl: torrentio.transportUrl,
+    ...over,
+});
+// The pack's episode 5 as torrentio lists it, in the anchor's binge group;
+// the single-episode torrent ranks higher on its own (more peers, bigger).
+const packE5 = { ...packStream, title: packStream.description, description: undefined, behaviorHints: { ...packStream.behaviorHints, bingeGroup: GROUP } };
+
+const resolveFrom = async (video, anchor, answers, addons) => {
+    coreBingeMatch.mockClear();
+    const fetchStreams = jest.fn((addon) => {
+        const answer = answers[addon.transportUrl];
+        return answer === undefined ? new Promise(() => {}) : Promise.resolve(answer.map((s) => listedStream(s, addon.transportUrl)));
+    });
+    const result = resolvePreloadSource({ video, type: 'series', addons, fetchStreams, rank: ranker(video), anchor, bingeMatch: coreBingeMatch });
+    await jest.runAllTimersAsync();
+    return { result: await result, fetchStreams };
+};
+
+describe('resolvePreloadSource: the player\'s rule first (same addon, binge match)', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('asks the anchor\'s addon only, and the binge match wins over a higher-ranked stream', async () => {
+        const video = episode();
+        const answers = { [torrentio.transportUrl]: [singleStream, packE5], [debrid.transportUrl]: [directLink] };
+        // Without the anchor the ranking takes the single-episode torrent.
+        expect(ranker(video)([singleStream, packE5].map((s) => listedStream(s, torrentio.transportUrl))).entry.stream.infoHash).toBe(SINGLE);
+        const { result, fetchStreams } = await resolveFrom(video, anchorOf(), answers, [torrentio, debrid]);
+        expect(result.via).toBe('binge');
+        expect(result.stream.infoHash).toBe(PACK);
+        expect(result.stream.fileIdx).toBe(4);
+        expect(result.stream.addonTransportUrl).toBe(torrentio.transportUrl);
+        expect(fetchStreams.mock.calls.map(([addon]) => addon.transportUrl)).toEqual([torrentio.transportUrl]);
+    });
+
+    it('hands the core streams in its own shape (no title next to description, no web-only tag)', async () => {
+        await resolveFrom(episode(), anchorOf(), { [torrentio.transportUrl]: [singleStream, packE5] }, [torrentio]);
+        const [anchor, candidates] = coreBingeMatch.mock.calls[0];
+        expect(anchor).toEqual(anchorOf().stream);
+        for (const candidate of candidates) {
+            expect(candidate).not.toHaveProperty('addonTransportUrl');
+            expect(candidate).not.toHaveProperty('title');
+        }
+        expect(candidates[1].description).toBe(packStream.description);
+    });
+
+    it('uses the anchor stream itself when the anchor is the target episode', async () => {
+        const anchor = anchorOf({ videoId: E5, stream: { ...anchorOf().stream, fileIdx: 4 } });
+        const { result, fetchStreams } = await resolveFrom(episode(), anchor, {}, [torrentio]);
+        expect(result.via).toBe('binge');
+        expect(result.stream.infoHash).toBe(PACK);
+        expect(result.stream.fileIdx).toBe(4);
+        expect(result.stream.addonTransportUrl).toBe(torrentio.transportUrl);
+        expect(fetchStreams).not.toHaveBeenCalled();
+    });
+
+    it('with no anchor (the title was never played), ranks as Watch does', async () => {
+        const { result } = await resolveFrom(episode(), null, { [torrentio.transportUrl]: [singleStream, packE5] }, [torrentio]);
+        expect(result.via).toBe('ranking');
+        expect(result.stream.infoHash).toBe(SINGLE);
+        expect(coreBingeMatch).not.toHaveBeenCalled();
+    });
+
+    it('with an anchor but no binge match, ranks every addon\'s streams, asking the anchor\'s addon once', async () => {
+        const answers = { [torrentio.transportUrl]: [singleStream, packStream], [debrid.transportUrl]: [] };
+        const { result, fetchStreams } = await resolveFrom(episode(), anchorOf(), answers, [torrentio, debrid]);
+        expect(result.via).toBe('ranking');
+        expect(result.stream.infoHash).toBe(SINGLE);
+        expect(fetchStreams.mock.calls.map(([addon]) => addon.transportUrl).sort()).toEqual([debrid.transportUrl, torrentio.transportUrl].sort());
+    });
+
+    it('with an anchor whose addon is no longer installed, ranks', async () => {
+        const anchor = anchorOf({ streamTransportUrl: 'https://gone.example/manifest.json' });
+        const { result } = await resolveFrom(episode(), anchor, { [torrentio.transportUrl]: [singleStream, packE5] }, [torrentio]);
+        expect(result.via).toBe('ranking');
+        expect(coreBingeMatch).not.toHaveBeenCalled();
+    });
+
+    it('a binge match that is a direct link fails with notTorrent, said as the same source', async () => {
+        const anchor = anchorOf({ stream: { url: 'https://debrid.example/e4.mkv', behaviorHints: { bingeGroup: 'debrid|4k' } }, streamTransportUrl: debrid.transportUrl });
+        const answers = { [debrid.transportUrl]: [{ ...directLink, behaviorHints: { bingeGroup: 'debrid|4k' } }], [torrentio.transportUrl]: [singleStream] };
+        const { result } = await resolveFrom(episode(), anchor, answers, [torrentio, debrid]);
+        expect(result).toEqual({ failure: 'notTorrent', via: 'binge' });
+    });
+
+    it('when the core cannot judge the anchor, says so and ranks', async () => {
+        const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+        const failing = jest.fn(() => Promise.reject(new Error('binge_match: the anchor is not a stream')));
+        const video = episode();
+        const pending = resolvePreloadSource({
+            video, type: 'series', addons: [torrentio], rank: ranker(video), anchor: anchorOf(), bingeMatch: failing,
+            fetchStreams: (addon) => Promise.resolve([singleStream, packE5].map((s) => listedStream(s, addon.transportUrl))),
+        });
+        await jest.runAllTimersAsync();
+        const result = await pending;
+        expect(result.via).toBe('ranking');
+        expect(error).toHaveBeenCalled();
+        error.mockRestore();
+    });
+
+    it('a season pack: the binge match is the pack being watched, and its file already in the cache shows as cached at once', async () => {
+        const { result } = await resolveFrom(episode(), anchorOf(), { [torrentio.transportUrl]: [singleStream, packE5] }, [torrentio]);
+        expect(result.stream.infoHash).toBe(PACK);
+        // The pack is on this device with E05 complete; the row's evidence is
+        // the stream Preload just chose (the run), still starting.
+        const files = packFiles().map((file) => (file.index === 4 ? { ...file, downloaded: file.length } : file));
+        const offers = episodeCacheOffers({
+            entries: [{ infoHash: PACK, pinned: true, meta: showMeta }],
+            filesByHash: { [PACK]: files },
+            metaId: SHOW,
+            videos,
+            evidence: { [E5]: [{ infoHash: result.stream.infoHash, fileIdx: result.stream.fileIdx }] },
+            page,
+        });
+        const state = rowState({
+            resolving: false,
+            run: { start: 'pending', infoHash: PACK, fileIdx: null },
+            runStats: null,
+            offer: offers[E5].best,
+            offerStats: null,
+        });
+        expect(state.kind).toBe('cached');
+        expect(canStartPreload(state)).toBe(false);
     });
 });
 
@@ -323,7 +468,8 @@ describe('the words', () => {
         const running = { kind: 'running', status: { phase: 'downloading', percent: 3 } };
         const paused = { kind: 'running', status: { phase: 'paused', percent: 3 } };
         const keys = [{ kind: 'none' }, { kind: 'resolving' }, running, paused, { kind: 'cached' }, { kind: 'failed' }].map((state) => menuItem(state).key);
-        for (const key of [...keys, 'PRELOAD_MEDIA_DETAILS', 'PRELOAD_CANNOT_TOAST', 'PRELOAD_NO_ADDONS', 'PRELOAD_NO_SOURCE', 'PRELOAD_PICK_NOT_TORRENT', 'PRELOAD_NO_SERVER', 'PRELOAD_ON_DEVICE']) {
+        for (const key of [...keys, 'PRELOAD_MEDIA_DETAILS', 'PRELOAD_CANNOT_TOAST', 'PRELOAD_NO_ADDONS', 'PRELOAD_NO_SOURCE', 'PRELOAD_PICK_NOT_TORRENT', 'PRELOAD_NO_SERVER', 'PRELOAD_ON_DEVICE',
+            'PRELOAD_SAME_SOURCE_NOT_TORRENT', 'PRELOAD_VIA_SAME_SOURCE', 'PRELOAD_VIA_WATCH_PICK']) {
             expect(typeof en[key]).toBe('string');
         }
     });
