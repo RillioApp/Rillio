@@ -90,6 +90,8 @@ const EVENT: &str = "subtitles-generate";
 const MIN_CUE_MS: i64 = 1_200;
 const MS_PER_CHAR: i64 = 55;
 const CUE_GAP_MS: i64 = 80;
+/// The least a line is shown, when the next one starts right after it.
+const SHORTEST_CUE_MS: i64 = 300;
 
 /// How often the transcript is written to disk while a run is in flight (it
 /// is also written when the file finishes).
@@ -1221,28 +1223,31 @@ fn region_lines(text: &str, region: &Region, span_ms: i64) -> Vec<Segment> {
 /// A region's text as lines at sentence ends, timed across its speech
 /// (`start_ms`..`end_ms`) by their share of its characters, each line after
 /// the first moved to the nearest place speech resumes (`onsets_ms`, in
-/// order) within `ONSET_SNAP_MS`. Pieces too short to stand alone stay with a
-/// neighbour; non-speech pieces are dropped.
+/// order) within `ONSET_SNAP_MS`. An onset is a line's only when it lies
+/// after the line before's start and no nearer the NEXT line's share than
+/// its own: past that midpoint it is where the next line starts, and taking
+/// it put a short line ("Okay.") at the next line's onset, 1.5 s late, and
+/// left the next line none (review 0.1.55 P2-1). So each onset serves at
+/// most one line and lines keep their order. Pieces too short to stand
+/// alone stay with a neighbour; non-speech pieces are dropped.
 fn lines_of(text: &str, start_ms: i64, end_ms: i64, onsets_ms: &[i64]) -> Vec<Segment> {
     let mut lines = lines_by_share(text, start_ms, end_ms);
-    let mut used = 0;
+    let shares: Vec<i64> = lines.iter().map(|l| l.start_ms).collect();
     for i in 1..lines.len() {
-        let share = lines[i].start_ms;
-        // Onsets after the previous line's start, not taken by an earlier line.
+        let share = shares[i];
         let floor = lines[i - 1].start_ms;
-        let nearest = onsets_ms[used..]
+        // Up to the midpoint to the next line's share; the last line reaches
+        // the region's end.
+        let reach = shares.get(i + 1).map_or(end_ms - 1, |&next| (share + next) / 2);
+        let nearest = onsets_ms
             .iter()
-            .enumerate()
-            .filter(|(_, &o)| o > floor && o < end_ms && (o - share).abs() <= ONSET_SNAP_MS)
-            .min_by_key(|(_, &o)| (o - share).abs());
-        let start = match nearest {
-            Some((k, &onset)) => {
-                used += k + 1;
-                onset
-            }
-            // Never before the line ahead of it (which may have moved later).
-            None => share.max(floor + 1),
-        };
+            .copied()
+            .filter(|&o| o > floor && o <= reach && (o - share).abs() <= ONSET_SNAP_MS)
+            .min_by_key(|&o| (o - share).abs());
+        // The line before took an onset short of the midpoint below this
+        // share, so the share is past it; `floor + 1` only matters for shares
+        // equal to the millisecond (a region far shorter than its text).
+        let start = nearest.unwrap_or(share).max(floor + 1);
         lines[i].start_ms = start;
         lines[i - 1].end_ms = start;
         lines[i].end_ms = lines[i].end_ms.max(start);
@@ -1299,16 +1304,20 @@ fn lines_by_share(text: &str, start_ms: i64, end_ms: i64) -> Vec<Segment> {
 
 /// Timing a person can read (constants above): hold each line for its
 /// reading time, never overlap the next. Lines are never merged: a merge
-/// shows the later line's words before they are said.
+/// shows the later line's words before they are said. A line right before
+/// the next is still shown `SHORTEST_CUE_MS` (over the gap), but never past
+/// the next line's start: two lines on screen at once read as one.
 fn readable(mut out: Vec<Segment>) -> Vec<Segment> {
     for i in 0..out.len() {
+        let start = out[i].start_ms;
         let chars = out[i].text.chars().count() as i64;
-        let held = out[i].start_ms + MIN_CUE_MS.max(chars * MS_PER_CHAR);
+        let held = start + MIN_CUE_MS.max(chars * MS_PER_CHAR);
         let mut end = out[i].end_ms.max(held);
-        if let Some(next_start) = out.get(i + 1).map(|n| n.start_ms) {
-            end = end.min(next_start - CUE_GAP_MS);
+        match out.get(i + 1).map(|n| n.start_ms) {
+            Some(next_start) => end = end.min(next_start - CUE_GAP_MS).max(start + SHORTEST_CUE_MS).min(next_start),
+            None => end = end.max(start + SHORTEST_CUE_MS),
         }
-        out[i].end_ms = end.max(out[i].start_ms + 300);
+        out[i].end_ms = end;
     }
     out
 }
@@ -1574,7 +1583,9 @@ mod tests {
         assert!(out[1].end_ms > 2600 && out[1].end_ms < out[2].start_ms);
         assert_eq!(out[2].end_ms, reading(&out[2]));
         assert_eq!(out[3].end_ms, 20000 + MIN_CUE_MS);
-        let out = readable(vec![seg(0, 100, "One."), seg(120, 2000, "Two.")]);
+        // A line right before the next is still shown 300 ms: the floor wins
+        // over the gap (never over the next start, see below).
+        let out = readable(vec![seg(0, 100, "One."), seg(330, 2000, "Two.")]);
         assert_eq!(out[0].end_ms, 300);
     }
 
@@ -1628,6 +1639,32 @@ mod tests {
         let far = lines_of("One two three. Four five six.", 0, 20_000, &[19_000]);
         assert_eq!(far[1].start_ms, 10_000);
         assert!(lines.windows(2).all(|w| w[0].end_ms == w[1].start_ms));
+    }
+
+    /// Review 0.1.55 P2-1: a short line must not take the next line's onset.
+    /// Speech 0..10 s, one onset at 6 s where the third sentence starts.
+    /// Shares: 0, 4166, 4761. The onset is 1834 ms from "Okay."'s share but
+    /// 1239 ms from the third line's, so it is the third line's: "Okay." keeps
+    /// its share, and no cue runs into the next one.
+    #[test]
+    fn a_line_never_takes_a_later_lines_onset() {
+        let text = "First sentence is long enough here. Okay. Then the final long sentence goes on and on.";
+        let lines = lines_of(text, 0, 10_000, &[6_000]);
+        let starts: Vec<i64> = lines.iter().map(|l| l.start_ms).collect();
+        assert_eq!(starts, [0, 4_166, 6_000], "{lines:?}");
+        let cues = readable(lines);
+        assert!(cues.windows(2).all(|w| w[0].end_ms <= w[1].start_ms), "a cue overlaps the next: {cues:?}");
+        assert!(cues.iter().all(|c| c.end_ms > c.start_ms), "{cues:?}");
+        assert_eq!(cues[1].end_ms, 6_000 - CUE_GAP_MS, "\"Okay.\" shows until the next line, {cues:?}");
+    }
+
+    /// Lines that start closer than the 300 ms floor still never overlap:
+    /// the floor yields to the next line's start.
+    #[test]
+    fn the_shortest_cue_never_overlaps_the_next() {
+        let cues = readable(vec![seg(0, 100, "One."), seg(120, 2000, "Two."), seg(150, 2100, "Three.")]);
+        assert!(cues.windows(2).all(|w| w[0].end_ms <= w[1].start_ms), "{cues:?}");
+        assert!(cues.iter().all(|c| c.end_ms > c.start_ms), "{cues:?}");
     }
 
     fn key(url: &str, aid: u32) -> StreamKey {
