@@ -889,11 +889,13 @@ const useSubtitles = ({
         };
 
         const onExtraSubtitlesTrackLoaded = (track: SubtitleTrack, cues: [number, number][]) => {
+            // The AI track is timed from the speech itself, so auto-sync has
+            // nothing to correct; its cues also change with every batch, so a
+            // snapshot here would go stale (empty at its first load). It reports
+            // its own progress on its menu row, so no "loaded" toast either.
+            if (track.generated) return;
             loadedCues.current = { trackId: track.id, cues: Array.isArray(cues) ? cues : [] };
             setCuesTrackId(track.id);
-            // The AI track reports its own progress on its menu row; "loaded"
-            // would be false before its first line.
-            if (track.generated) return;
             toast.show({
                 type: 'success',
                 title: t('PLAYER_SUBTITLES_LOADED'),

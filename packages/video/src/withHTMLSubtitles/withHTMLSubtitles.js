@@ -48,6 +48,10 @@ function withHTMLSubtitles(Video) {
         subtitlesElement.style.left = '0';
         subtitlesElement.style.zIndex = '1';
         subtitlesElement.style.textAlign = 'center';
+        // Text only: re-rendered cue nodes under a resting pointer fire
+        // mouseover, which the player reads as activity, so the controls never
+        // faded while the pointer sat on a line.
+        subtitlesElement.style.pointerEvents = 'none';
         containerElement.style.position = 'relative';
         containerElement.style.zIndex = '0';
         containerElement.appendChild(subtitlesElement);
@@ -657,8 +661,11 @@ function withHTMLSubtitles(Video) {
                             onPropChanged('extraSubtitlesTracks');
                         } else {
                             generated.buffer = buffer;
-                            if (typeof commandArgs.lang === 'string' && generated.lang !== commandArgs.lang) {
-                                generated.lang = commandArgs.lang;
+                            // No language (the recognizer has not settled one)
+                            // is 'auto', as at creation, never the last one.
+                            var lang = typeof commandArgs.lang === 'string' ? commandArgs.lang : 'auto';
+                            if (generated.lang !== lang) {
+                                generated.lang = lang;
                                 onPropChanged('extraSubtitlesTracks');
                             }
                         }

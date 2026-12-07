@@ -68,6 +68,27 @@ describe('the parser', () => {
     });
 });
 
+describe('the subtitle layer', () => {
+    it('never takes the pointer (a resting pointer must not keep the controls up)', () => {
+        const Video = withHTMLSubtitles(StubVideo);
+        const container = Object.assign(Object.create(global.HTMLElement.prototype), fakeElement());
+        new Video({ containerElement: container });
+        expect(container.children[0].style.pointerEvents).toBe('none');
+    });
+
+    it('drops the AI track language back to auto when none is sent', () => {
+        const { video } = newVideo();
+        const langs = [];
+        video.on('propChanged', (name, tracks) => {
+            if (name === 'extraSubtitlesTracks') langs.push(tracks.find((track) => track.id === 'GENERATED').lang);
+        });
+        video.dispatch({ type: 'observeProp', propName: 'extraSubtitlesTracks' });
+        video.dispatch({ type: 'command', commandName: 'setGeneratedSubtitles', commandArgs: { text: EMPTY_VTT, lang: 'en' } });
+        video.dispatch({ type: 'command', commandName: 'setGeneratedSubtitles', commandArgs: { text: EMPTY_VTT } });
+        expect(langs).toEqual(['en', 'auto']);
+    });
+});
+
 describe('an AI track with no lines yet', () => {
     it('selects without an error', async () => {
         const { video, errors } = newVideo();
