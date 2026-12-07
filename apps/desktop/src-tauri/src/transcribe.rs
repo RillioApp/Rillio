@@ -123,6 +123,12 @@ pub struct Sentence {
     /// [`Cache::mismatch`], which needs the file to parse to say why).
     #[serde(default)]
     onsets: Vec<i64>,
+    /// Fillers alone in the language the sentence was heard in ("Hmm.",
+    /// "嗯。", see fillers.rs): kept and sent, and the web shows it only
+    /// while the viewer's "Show sounds like hmm and uh" setting is on.
+    /// Absent before segmentation 6, like `onsets` before 4.
+    #[serde(default)]
+    filler: bool,
 }
 
 /// What the web layer receives on `subtitles-generate`. Every event names
@@ -1061,7 +1067,7 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
                 return Ok(false);
             }
         }
-        lines.extend(region_sentences(&heard.shown.text, region, start_ms));
+        lines.extend(region_sentences(&heard.shown.text, region, start_ms, heard.shown.language.as_deref()));
     }
     let segments = lines;
     let took = t0.elapsed().as_secs_f64();
@@ -1416,10 +1422,16 @@ fn join_text(into: &mut String, next: &str) {
 }
 
 /// The sentences of what one region was heard to say, in video time
-/// (`span_ms`: where the region's bins count from).
-fn region_sentences(text: &str, region: &Region, span_ms: i64) -> Vec<Sentence> {
+/// (`span_ms`: where the region's bins count from), each marked when it is
+/// fillers alone in `language`, the one it was heard in (none named: every
+/// token counts as a word, see [`crate::fillers::words`]).
+fn region_sentences(text: &str, region: &Region, span_ms: i64, language: Option<&str>) -> Vec<Sentence> {
     let onsets: Vec<i64> = region.onsets.iter().map(|&b| span_ms + bin_ms(b)).collect();
-    sentences_of(text, span_ms + bin_ms(region.speech.0), span_ms + bin_ms(region.speech.1), &onsets)
+    let mut lines = sentences_of(text, span_ms + bin_ms(region.speech.0), span_ms + bin_ms(region.speech.1), &onsets);
+    for line in &mut lines {
+        line.filler = crate::fillers::words(&line.text, language.as_slice()) == 0;
+    }
+    lines
 }
 
 /// A region's text as sentences, timed across its speech
@@ -1509,7 +1521,7 @@ fn sentences_by_share(text: &str, start_ms: i64, end_ms: i64) -> Vec<Sentence> {
         .map(|text| {
             chars_before += text.chars().count() as i64;
             let end = start_ms + (end_ms - start_ms) * chars_before / total;
-            let line = Sentence { start_ms: at, end_ms: end, text, onsets: Vec::new() };
+            let line = Sentence { start_ms: at, end_ms: end, text, onsets: Vec::new(), filler: false };
             at = end;
             line
         })
@@ -1535,7 +1547,7 @@ mod tests {
     use super::*;
 
     fn seg(start_ms: i64, end_ms: i64, text: &str) -> Sentence {
-        Sentence { start_ms, end_ms, text: text.into(), onsets: Vec::new() }
+        Sentence { start_ms, end_ms, text: text.into(), onsets: Vec::new(), filler: false }
     }
 
     /// Start spawns one worker; a second start while it lives spawns none;
@@ -2182,7 +2194,7 @@ mod tests {
     fn a_long_sentence_leaves_whole_with_its_evidence() {
         let text = "I know I don't need to remind you, but once the magic knights decide to enter the fray, they will never stop fighting in order to protect the clover kingdom and its people, even if it means they must put their own lives on the line.";
         let sentences = sentences_of(text, 20_000, 35_000, &[19_000, 24_100, 31_250, 35_000]);
-        assert_eq!(sentences, vec![Sentence { start_ms: 20_000, end_ms: 35_000, text: text.into(), onsets: vec![24_100, 31_250] }]);
+        assert_eq!(sentences, vec![Sentence { start_ms: 20_000, end_ms: 35_000, text: text.into(), onsets: vec![24_100, 31_250], filler: false }]);
         // A five-character line in an 11 s region is that region's span:
         // how long it shows is the layout's (one second there).
         assert_eq!(sentences_of("Yeah.", 10_000, 21_400, &[]), vec![seg(10_000, 21_400, "Yeah.")]);
@@ -2205,7 +2217,7 @@ mod tests {
         let regions = regions(&speech);
         // Pauses: 250->255 (50 ms), 260->280 (200 ms, an onset), 285->295 (100 ms, an onset).
         assert_eq!(regions, vec![Region { audio: (80, 570), speech: (100, 550), onsets: vec![280, 295] }]);
-        let lines = region_sentences("Short one. And then a much longer sentence follows it here.", &regions[0], 10_000);
+        let lines = region_sentences("Short one. And then a much longer sentence follows it here.", &regions[0], 10_000, Some("English"));
         assert_eq!(lines[0].start_ms, 11_000, "the speech's start, not the padding's");
         // By share the second line would start at 11000 + 4500 * 10/59, about
         // 11763; the nearest place speech resumes is 12800.
@@ -2245,6 +2257,28 @@ mod tests {
         assert_eq!(starts, [0, 4_166, 6_000], "{lines:?}");
         assert!(lines.windows(2).all(|w| w[0].end_ms == w[1].start_ms), "{lines:?}");
         assert!(lines.iter().all(|l| l.onsets.is_empty()), "the onset starts a sentence, it is inside none: {lines:?}");
+    }
+
+    /// Michael 2026-12-08: a viewer setting shows or hides sounds like "hmm"
+    /// and "uh". The shell keeps every line and marks each sentence that is
+    /// fillers alone in the language it was heard in (fillers.rs); the web
+    /// only reads the mark, it keeps no list of its own.
+    #[test]
+    fn a_sentence_of_fillers_alone_is_marked_and_sent_marked() {
+        let region = Region { audio: (0, 400), speech: (0, 400), onsets: Vec::new() };
+        let marks = |text: &str, language: &str| -> Vec<(String, bool)> {
+            region_sentences(text, &region, 0, Some(language)).into_iter().map(|l| (l.text, l.filler)).collect()
+        };
+        assert_eq!(marks("Hmm. Where are you going?", "English"), [("Hmm.".into(), true), ("Where are you going?".into(), false)]);
+        assert_eq!(marks("うーん。行こう。", "Japanese"), [("うーん。".into(), true), ("行こう。".into(), false)]);
+        assert_eq!(marks("嗯。", "Chinese"), [("嗯。".into(), true)]);
+        // Answers are words, and a filler joined to a word is a line with words.
+        assert_eq!(marks("Mm-hmm.", "English"), [("Mm-hmm.".into(), false)]);
+        assert_eq!(marks("Oh. Okay.", "English"), [("Oh. Okay.".into(), false)]);
+        // What the web receives carries the mark.
+        let sent = serde_json::to_value(&region_sentences("Umm. Right here.", &region, 0, Some("English"))).unwrap();
+        assert_eq!(sent[0]["filler"], true, "{sent}");
+        assert_eq!(sent[1]["filler"], false, "{sent}");
     }
 
     fn key(url: &str, aid: u32) -> StreamKey {
@@ -2485,7 +2519,7 @@ mod tests {
                 }
                 let heard = heard.shown;
                 eprintln!("region {:.2}-{:.2}s {:?}: {}", (start_ms + bin_ms(a)) as f64 / 1000.0, (start_ms + bin_ms(b)) as f64 / 1000.0, heard.language, heard.text);
-                lines.extend(region_sentences(&heard.text, &r, start_ms));
+                lines.extend(region_sentences(&heard.text, &r, start_ms, heard.language.as_deref()));
             }
             let took = t.elapsed().as_secs_f64();
             busy += took;
