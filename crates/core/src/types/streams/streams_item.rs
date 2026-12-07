@@ -101,6 +101,16 @@ pub enum SubtitleChoice {
         #[serde(default)]
         title_words: Vec<String>,
     },
+    /// AI subtitles (recognized on the device from the audio), from the
+    /// audio track in `audio_language`: the next episode generates from its
+    /// track in that language.
+    #[serde(rename_all = "camelCase")]
+    Ai {
+        /// The language of the audio track the transcript was made from, as
+        /// the player reported it; `None` for a track that carries none.
+        #[serde(default)]
+        audio_language: Option<String>,
+    },
 }
 
 /// Deserializes an optional value, reading anything that does not parse as
@@ -268,6 +278,21 @@ mod tests {
             })
         );
         assert_eq!(serde_json::to_value(&state).unwrap(), json);
+    }
+
+    /// "AI from the English audio" is a series choice like any other: it
+    /// round-trips and follows the series to another source.
+    #[test]
+    fn an_ai_choice_round_trips_and_follows_the_series() {
+        let json = serde_json::json!({ "subtitleChoice": { "kind": "ai", "audioLanguage": "eng" } });
+        let state: StreamItemState = serde_json::from_value(json.clone()).unwrap();
+        let ai = SubtitleChoice::Ai { audio_language: Some("eng".to_owned()) };
+        assert_eq!(state.subtitle_choice, Some(ai.clone()));
+        assert_eq!(serde_json::to_value(&state).unwrap(), json);
+        let adjusted = item_with(state)
+            .adjusted_state(&url_stream("https://other.example/s01e02.mkv"))
+            .unwrap();
+        assert_eq!(adjusted.subtitle_choice, Some(ai));
     }
 
     #[test]

@@ -307,6 +307,10 @@ const BLUR_POSITION_LIMIT: f64 = 32.0;
 const BLUR_SIZE_LIMIT: f64 = 2.0 * BLUR_POSITION_LIMIT;
 /// The declared maximum of the shader's lengths in OUTPUT px (`radius`, `r<i>c`).
 const BLUR_LENGTH_LIMIT: f64 = 512.0;
+/// The shader's per-edge bar fades, in the order left, right, top, bottom:
+/// how strongly the blur fades to black toward that edge of the video, 0 (no
+/// bar there) to 1 (a bar at least one blur radius wide). See [`bar_fade`].
+const BAR_FADE_PARAMS: [&str; 4] = ["bar_l", "bar_r", "bar_t", "bar_b"];
 
 /// Gaussian radius for the panel blur, in CSS px (scaled to output pixels along
 /// with everything else). Matches the `blur-[24px]` the web fallback uses, so
@@ -360,6 +364,10 @@ struct VideoRect {
     y: f64,
     width: f64,
     height: f64,
+    /// The black bars mpv draws around the video, in the same px: left, right,
+    /// top, bottom (mpv's ml/mr/mt/mb, never negative). They decide the blur's
+    /// fade at each edge, see [`bar_fade`].
+    bars: [f64; 4],
 }
 
 #[derive(Default)]
@@ -436,6 +444,14 @@ const MPV_SETPROP_ALLOWLIST: &[&str] = &[
 /// exactly as the picture it previews.
 pub(crate) const TONE_MAPPING_OPTIONS: [(&str, &str); 2] =
     [("hdr-compute-peak", "yes"), ("tone-mapping", "bt.2446a")];
+
+/// The loudest the player goes, in mpv's percent (100 = unchanged). mpv's own
+/// default `volume-max` is 130 while the web slider offered 200, so a slide to
+/// the top was refused by mpv and the echoed volume snapped the thumb back.
+/// This is the ONE owner of the bound: set on mpv at init, and the web reads
+/// it back from mpv (`volume-max`, observed by ShellChannel) rather than
+/// holding a number of its own.
+pub(crate) const VOLUME_MAX: u32 = 200;
 
 /// What [`shell_init`] returns to the web client's `useShell`.
 #[derive(Serialize)]
@@ -613,6 +629,11 @@ impl Controller {
             if let Err(e) = mpv.set_option(name, value) {
                 tracing::warn!("mpv: option {name}={value} not applied: {e}");
             }
+        }
+        // The volume ceiling (see VOLUME_MAX). If mpv refused it, the web still
+        // reads mpv's own volume-max, so the slider and mpv cannot disagree.
+        if let Err(e) = mpv.set_option("volume-max", &VOLUME_MAX.to_string()) {
+            tracing::warn!("mpv: option volume-max={VOLUME_MAX} not applied: {e}");
         }
         // Windows-only: HDR passthrough into the DWM-composited window,
         // diagnosed 2026-07-12 on a Windows-HDR desktop.
@@ -960,7 +981,7 @@ fn spawn_event_loop(ctrl: Arc<Controller>, app: AppHandle) {
                         serde_json::json!({ "reason": reason_str, "error": err, "loadId": load_id }),
                     );
                 }
-                MpvEvent::Other | MpvEvent::Empty => {}
+                MpvEvent::FileLoaded | MpvEvent::Other | MpvEvent::Empty => {}
             }
             }
         })
@@ -1510,7 +1531,7 @@ fn video_rect_from_osd_dimensions(dims: &Value) -> Result<VideoRect, String> {
             "player_blur_rect: degenerate osd-dimensions ({video_w}x{video_h} video in a {win_w}x{win_h} window)"
         ));
     }
-    Ok(VideoRect { x: ml, y: mt, width: video_w, height: video_h })
+    Ok(VideoRect { x: ml, y: mt, width: video_w, height: video_h, bars: [ml, mr, mt, mb] })
 }
 
 /// Render `req` as an mpv `glsl-shader-opts` string, mapping the web's panel
@@ -1602,7 +1623,7 @@ fn shader_rect(video: VideoRect, panel: &BlurRect, scale: f64) -> Option<ShaderR
 /// video blurred under no panel.
 fn blur_opts_string(video: Result<VideoRect, String>, req: &BlurRequest) -> Result<String, String> {
     if req.rects.is_empty() {
-        return Ok(render_blur_opts(&[], 0.0));
+        return Ok(render_blur_opts(&[], 0.0, [0.0; 4]));
     }
     let video = video?;
     let scale = req.scale;
@@ -1611,18 +1632,43 @@ fn blur_opts_string(video: Result<VideoRect, String>, req: &BlurRequest) -> Resu
     }
     let rects: Vec<ShaderRect> =
         req.rects.iter().filter_map(|panel| shader_rect(video, panel, scale)).collect();
-    Ok(render_blur_opts(&rects, (BLUR_RADIUS_CSS_PX * scale).clamp(0.0, BLUR_LENGTH_LIMIT)))
+    let radius = (BLUR_RADIUS_CSS_PX * scale).clamp(0.0, BLUR_LENGTH_LIMIT);
+    let fades = video.bars.map(|bar| bar_fade(bar, radius));
+    Ok(render_blur_opts(&rects, radius, fades))
+}
+
+/// How strongly the blur fades to black toward one edge of the video: the bar
+/// mpv draws there, over the blur radius, capped at 1.
+///
+/// WHY THE BAR AND NOT THE PANEL. The shader's OUTPUT is the video rect only,
+/// so mpv paints a bar plain black and a blur at full strength up to the
+/// video's edge meets it in a hard line. A real blur of the whole picture would
+/// darken toward the bar by about as much as the bar fills the kernel: fully
+/// for a bar one radius wide or more, barely for a 2 px one, not at all where
+/// there is no bar. This shipped first (56494c9) as "fade wherever a panel runs
+/// past the video's edge", which at a fractional scale fired with NO bar (a
+/// 1601 px window at 1.25 puts a flush drawer 1.5 px past the edge, see the
+/// mapping note above) and gave a 2 px bar the full fade to black.
+fn bar_fade(bar_px: f64, radius_px: f64) -> f64 {
+    if !(bar_px > 0.0 && radius_px > 0.0) {
+        return 0.0;
+    }
+    (bar_px / radius_px).clamp(0.0, 1.0)
 }
 
 /// Write the option string for `rects` (at most [`MAX_BLUR_RECTS`], already in
 /// range). No rects is the disabled state: both shader stages are skipped, and
-/// the radius is written as 0 so that there is exactly one disabled string.
-fn render_blur_opts(rects: &[ShaderRect], radius: f64) -> String {
-    let radius = if rects.is_empty() { 0.0 } else { radius };
-    let mut opts: Vec<String> = Vec::with_capacity(3 + MAX_BLUR_RECTS * 5);
+/// the radius and the fades are written as 0 so that there is exactly one
+/// disabled string.
+fn render_blur_opts(rects: &[ShaderRect], radius: f64, fades: [f64; 4]) -> String {
+    let (radius, fades) = if rects.is_empty() { (0.0, [0.0; 4]) } else { (radius, fades) };
+    let mut opts: Vec<String> = Vec::with_capacity(3 + BAR_FADE_PARAMS.len() + MAX_BLUR_RECTS * 5);
     opts.push(format!("enabled={}", u8::from(!rects.is_empty())));
     opts.push(format!("count={}", rects.len()));
     opts.push(format!("radius={radius:.4}"));
+    for (name, fade) in BAR_FADE_PARAMS.iter().zip(fades) {
+        opts.push(format!("{name}={fade:.6}"));
+    }
     for i in 0..MAX_BLUR_RECTS {
         // Unused slots are zeroed rather than left stale: `count` already gates
         // them, but the whole string is written every time, so it should describe
@@ -2119,6 +2165,14 @@ mod tests {
         }
     }
 
+    /// volume-max is the shell's to set (at init), never the web's: the web
+    /// only observes it, so it stays off the set allowlist.
+    #[test]
+    fn the_volume_ceiling_is_the_shells_alone() {
+        assert!(check_mpv_setprop("volume-max").is_err());
+        assert!(VOLUME_MAX > 100, "the slider's boost band needs a ceiling above 100");
+    }
+
     /// Every property ShellVideo actually sets over the bridge must pass.
     #[test]
     fn allows_the_props_shellvideo_sets() {
@@ -2146,7 +2200,9 @@ mod tests {
     }
 
     fn video(x: f64, y: f64, width: f64, height: f64) -> VideoRect {
-        VideoRect { x, y, width, height }
+        // Geometry only: these tests are about where a rect lands, not the
+        // bars' fade (see `framed` for that).
+        VideoRect { x, y, width, height, bars: [0.0; 4] }
     }
 
     /// A 1600x900 CSS viewport on a 2x display, video filling the window: CSS px
@@ -2390,6 +2446,47 @@ mod tests {
         assert!((got.2 - 1200.0).abs() < 1e-2 && (got.3 - 700.0).abs() < 1e-2, "{opts}");
     }
 
+    /// osd-dimensions as mpv reports them, read through the real parser.
+    fn framed(w: f64, h: f64, ml: f64, mr: f64, mt: f64, mb: f64) -> VideoRect {
+        video_rect_from_osd_dimensions(&serde_json::json!({"w": w, "h": h, "ml": ml, "mr": mr, "mt": mt, "mb": mb}))
+            .unwrap()
+    }
+
+    fn bar_fades(opts: &str) -> [f64; 4] {
+        [opt(opts, "bar_l"), opt(opts, "bar_r"), opt(opts, "bar_t"), opt(opts, "bar_b")]
+    }
+
+    /// Review 1, P2-1: at scale 1.25 a 1601 px window reports a 1282 CSS px
+    /// viewport (1602.5 px), so a drawer flush with the right edge maps 1.5 px
+    /// PAST a video that fills the window. With no bars there must be no fade:
+    /// the fade follows mpv's bars, never how far a panel overhangs.
+    #[test]
+    fn blur_no_bars_means_no_fade_even_when_a_panel_overhangs_at_fractional_dpi() {
+        let full = framed(1601.0, 1001.0, 0.0, 0.0, 0.0, 0.0);
+        let drawer = BlurRect { x: 842.0, y: 0.0, width: 440.0, height: 801.0, corner: 0.0 };
+        let opts = opts_for(full, &request(vec![drawer], 1.25)).unwrap();
+        assert!(opt(&opts, "r0x") + opt(&opts, "r0w") > 1.0 + 1.0 / 1601.0, "the case must overhang: {opts}");
+        assert_eq!(bar_fades(&opts), [0.0; 4], "{opts}");
+    }
+
+    /// The fade's strength is the bar's width over the blur radius, capped at
+    /// 1: a wide bar fades fully to black, a thin bar barely darkens (a real
+    /// blur of a 2 px black bar barely darkens either), no bar not at all.
+    #[test]
+    fn blur_bar_fade_follows_each_bar_width() {
+        let drawer = BlurRect { x: 1000.0, y: 0.0, width: 600.0, height: 2000.0, corner: 0.0 };
+        // 1.25: radius = 80 output px. Wide pillarbox bars of 389 px.
+        let opts = opts_for(framed(2182.0, 790.0, 389.0, 389.0, 0.0, 0.0), &request(vec![drawer], 1.25)).unwrap();
+        assert_eq!(bar_fades(&opts), [1.0, 1.0, 0.0, 0.0], "{opts}");
+        // Thin letterbox bars of 2 px top, 3 px bottom.
+        let opts = opts_for(framed(1600.0, 905.0, 0.0, 0.0, 2.0, 3.0), &request(vec![drawer], 1.25)).unwrap();
+        let [l, r, t, b] = bar_fades(&opts);
+        assert_eq!((l, r), (0.0, 0.0), "{opts}");
+        assert!((t - 2.0 / 80.0).abs() < 1e-4 && (b - 3.0 / 80.0).abs() < 1e-4, "{opts}");
+        // Nothing open: the disabled string carries no fade either.
+        assert_eq!(bar_fades(&blur_opts_string(Err("none".into()), &request(vec![], 1.25)).unwrap()), [0.0; 4]);
+    }
+
     /// The declared range of one shader parameter: `(minimum, maximum)`.
     fn declared_range(param: &str) -> (f64, f64) {
         let block = BLUR_SHADER
@@ -2423,6 +2520,9 @@ mod tests {
         assert_eq!(declared_range("enabled"), (0.0, 1.0));
         assert_eq!(declared_range("count"), (0.0, MAX_BLUR_RECTS as f64));
         assert_eq!(declared_range("debug"), (0.0, 1.0));
+        for edge in BAR_FADE_PARAMS {
+            assert_eq!(declared_range(edge), (0.0, 1.0), "{edge}");
+        }
     }
 
     /// A panel over a sliver of video in a huge window is far bigger than the
@@ -2477,7 +2577,7 @@ mod tests {
             BLUR_SHADER.contains("#define MAX_RECTS 4") && MAX_BLUR_RECTS == 4,
             "MAX_BLUR_RECTS and the shader's MAX_RECTS have drifted apart"
         );
-        for name in ["enabled", "count", "radius"] {
+        for name in ["enabled", "count", "radius"].into_iter().chain(BAR_FADE_PARAMS) {
             assert!(BLUR_SHADER.contains(&format!("//!PARAM {name}")), "{name} is not a shader param");
         }
         for i in 0..MAX_BLUR_RECTS {

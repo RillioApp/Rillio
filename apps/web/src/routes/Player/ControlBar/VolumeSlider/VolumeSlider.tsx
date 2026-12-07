@@ -3,9 +3,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import debounce from 'lodash.debounce';
 import useRouteFocused from 'rillio/common/useRouteFocused';
-import { usePlatform } from 'rillio/common';
 import { Slider } from 'rillio/components';
 import { cn } from 'rillio/components/ui/cn';
+
+const { volumeMax, PLAIN_MAX_VOLUME } = require('../../volumeMax');
 
 // The volume slider's track is a neutral overlay bar, its filled range + thumb are
 // the foreground color, and the thumb grows (with a white inset glow) on hover or
@@ -22,16 +23,18 @@ const THUMB = 'bg-ice transition-transform duration-150 ' +
 type Props = {
     className?: string;
     volume: number | null;
+    // What the player reports as its ceiling (mpv's volume-max in the shell);
+    // null or absent means the plain 100. Never assumed here: see volumeMax.js.
+    maxVolume?: number | null;
     onVolumeChangeRequested?: (volume: number) => void;
     muted?: boolean;
 };
 
-const VolumeSlider = ({ className, volume, onVolumeChangeRequested, muted }: Props) => {
-    const { shell } = usePlatform();
+const VolumeSlider = ({ className, volume, maxVolume: reportedMax, onVolumeChangeRequested, muted }: Props) => {
     const disabled = volume === null || isNaN(volume as number);
     const routeFocused = useRouteFocused();
     const [slidingVolume, setSlidingVolume] = useState<number | null>(null);
-    const maxVolume = shell.active ? 200 : 100;
+    const maxVolume = volumeMax(reportedMax);
     const resetVolumeDebounced = useCallback(debounce(() => {
         setSlidingVolume(null);
     }, 100), []);
@@ -79,7 +82,7 @@ const VolumeSlider = ({ className, volume, onVolumeChangeRequested, muted }: Pro
             disabled={disabled}
             onSlide={onSlide}
             onComplete={onComplete}
-            audioBoost={!!shell.active}
+            audioBoost={maxVolume > PLAIN_MAX_VOLUME}
         />
     );
 };

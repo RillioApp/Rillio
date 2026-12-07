@@ -58,8 +58,12 @@
 //
 // The PARAM directives below define, in order: `enabled` (1 while a panel is
 // open, 0 skips both passes), `count` (how many rects are live), `radius`
-// (gaussian radius in OUTPUT pixels), then four rects r0..r3 as x/y/w/h in
-// OUTPUT-normalized coords plus c, the corner radius in OUTPUT pixels.
+// (gaussian radius in OUTPUT pixels), then `bar_l`, `bar_r`, `bar_t`, `bar_b`
+// (how strongly the blur fades to black toward that edge of the video, 0 to 1:
+// the shell derives each from the width of mpv's black bar on that side, so 0
+// where there is no bar and the fade then changes nothing), then four rects
+// r0..r3 as x/y/w/h in OUTPUT-normalized coords plus c, the corner radius in
+// OUTPUT pixels.
 //
 // `debug` is a MEASUREMENT AID, 0 in every normal run: at 1 the composite pass
 // paints the masked region flat magenta instead of the blurred video, so a
@@ -94,6 +98,34 @@
 //!MINIMUM 0
 //!MAXIMUM 512
 32
+
+//!PARAM bar_l
+//!DESC Fade toward the left video edge, 0 (no bar) to 1
+//!TYPE DYNAMIC float
+//!MINIMUM 0
+//!MAXIMUM 1
+0
+
+//!PARAM bar_r
+//!DESC Fade toward the right video edge, 0 (no bar) to 1
+//!TYPE DYNAMIC float
+//!MINIMUM 0
+//!MAXIMUM 1
+0
+
+//!PARAM bar_t
+//!DESC Fade toward the top video edge, 0 (no bar) to 1
+//!TYPE DYNAMIC float
+//!MINIMUM 0
+//!MAXIMUM 1
+0
+
+//!PARAM bar_b
+//!DESC Fade toward the bottom video edge, 0 (no bar) to 1
+//!TYPE DYNAMIC float
+//!MINIMUM 0
+//!MAXIMUM 1
+0
 
 //!PARAM r0x
 //!TYPE DYNAMIC float
@@ -418,6 +450,26 @@ float rillio_sd_panels(vec2 p, vec2 size) {
     return d;
 }
 
+// How much of the blur survives at p. mpv paints a letterbox/pillarbox bar
+// plain black OUTSIDE this texture, so a blur at full strength up to the
+// video's edge met it in a hard line partway across a panel. A real blur of
+// the whole picture darkens toward a bar by about as much as the bar fills the
+// kernel, so each edge fades to black over one blur radius, scaled by its
+// bar_* strength (the shell's bar width over the radius): 1 for a wide bar,
+// barely anything for a thin one, and 0 where there is no bar, where mix()
+// returns exactly 1.0 and the pixel is what it was without this function. The
+// fade depends on the bar, never on which panel p is in, so overlapping panels
+// cannot leave a seam. ALU only, no texture taps.
+float rillio_bar_fade(vec2 p, vec2 size) {
+    // smoothstep is undefined for equal edges; the radius PARAM allows 0.
+    float reach = max(radius, 1.0);
+    float f = mix(1.0, smoothstep(0.0, reach, p.x), bar_l);
+    f = min(f, mix(1.0, smoothstep(0.0, reach, size.x - p.x), bar_r));
+    f = min(f, mix(1.0, smoothstep(0.0, reach, p.y), bar_t));
+    f = min(f, mix(1.0, smoothstep(0.0, reach, size.y - p.y), bar_b));
+    return f;
+}
+
 vec4 hook()
 {
     vec2 p = HOOKED_pos * HOOKED_size;
@@ -432,7 +484,10 @@ vec4 hook()
     // last touch of smoothing.
     vec4 blurred = RB_V_texOff(vec2(0.0));
     if (debug > 0.0) {
+        // The measurement paint shows the mask as it is, never faded.
         blurred = vec4(1.0, 0.0, 1.0, 1.0);
+    } else {
+        blurred.rgb *= rillio_bar_fade(p, HOOKED_size);
     }
 
     // A 1px feather across the panel's own edge. The web panel is drawn over

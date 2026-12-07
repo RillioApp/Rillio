@@ -53,6 +53,7 @@ import Indicator from './Indicator/Indicator';
 import useMediaSession from './useMediaSession';
 
 const { trackLanguage, audioLanguageRecord, readAudioLanguage } = require('./subtitleChoice');
+const { stepVolume } = require('./volumeMax');
 const { autoPlayLink, carryHistoryState } = require('rillio/common/episodeAutoPlay');
 
 // The Google Cast SDK loads globally via a script tag; it is untyped here.
@@ -641,15 +642,15 @@ const Player = () => {
 
     const onVolumeUp = React.useCallback(() => {
         if (!menusOpen && !nextVideoPopupOpen && video.state.volume !== null) {
-            onVolumeChangeRequested(Math.min(video.state.volume + 5, 200));
+            onVolumeChangeRequested(stepVolume(video.state.volume, 1, video.state.maxVolume));
         }
-    }, [menusOpen, nextVideoPopupOpen, video.state.volume]);
+    }, [menusOpen, nextVideoPopupOpen, video.state.volume, video.state.maxVolume]);
 
     const onVolumeDown = React.useCallback(() => {
         if (!menusOpen && !nextVideoPopupOpen && video.state.volume !== null) {
-            onVolumeChangeRequested(Math.max(video.state.volume - 5, 0));
+            onVolumeChangeRequested(stepVolume(video.state.volume, -1, video.state.maxVolume));
         }
-    }, [menusOpen, nextVideoPopupOpen, video.state.volume]);
+    }, [menusOpen, nextVideoPopupOpen, video.state.volume, video.state.maxVolume]);
 
     const onGamepadSeekAndVol = React.useCallback((axis?: string) => {
         switch(axis) {
@@ -914,10 +915,10 @@ const Player = () => {
 
     onShortcut('volume', (combo: number) => {
         if (video.state.volume !== null) {
-            const volume = combo === 0 ? Math.min(video.state.volume + 5, 200) : Math.max(video.state.volume - 5, 0);
+            const volume = stepVolume(video.state.volume, combo === 0 ? 1 : -1, video.state.maxVolume);
             onVolumeChangeRequested(volume);
         }
-    }, [video.state.volume], !menusOpen);
+    }, [video.state.volume, video.state.maxVolume], !menusOpen);
 
     onShortcut('audioMenu', () => {
         closeMenus();
@@ -1040,13 +1041,9 @@ const Player = () => {
         const onWheel = ({ deltaY }: WheelEvent) => {
             if (menusOpen || video.state.volume === null) return;
 
-            if (deltaY > 0) {
-                onVolumeChangeRequested(Math.max(video.state.volume - 5, 0));
-            } else {
-                if (video.state.volume < 100) {
-                    onVolumeChangeRequested(Math.min(video.state.volume + 5, 100));
-                }
-            }
+            // The same step and ceiling as the keys and the slider (volumeMax.js).
+            const volume = stepVolume(video.state.volume, deltaY > 0 ? -1 : 1, video.state.maxVolume);
+            if (volume !== video.state.volume) onVolumeChangeRequested(volume);
         };
 
         const onMouseDownHold = (e: MouseEvent) => {
@@ -1102,7 +1099,7 @@ const Player = () => {
             window.removeEventListener('mouseup', onMouseUp);
             window.removeEventListener('blur', onBlur);
         };
-    }, [routeFocused, menusOpen, video.state.volume, video.state.paused]);
+    }, [routeFocused, menusOpen, video.state.volume, video.state.maxVolume, video.state.paused]);
 
     React.useEffect(() => {
         video.events.on('error', onError);
@@ -1185,6 +1182,7 @@ const Player = () => {
                     <VolumeChangeIndicator
                         muted={video.state.muted}
                         volume={video.state.volume}
+                        maxVolume={video.state.maxVolume}
                     />
                     :
                     null
@@ -1233,6 +1231,7 @@ const Player = () => {
                 duration={video.state.duration}
                 buffered={video.state.buffered}
                 volume={video.state.volume}
+                maxVolume={video.state.maxVolume}
                 muted={video.state.muted}
                 playbackSpeed={video.state.playbackSpeed}
                 subtitlesTracks={allSubtitleTracks}

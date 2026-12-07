@@ -123,6 +123,7 @@ const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_SHUTDOWN: c_int = 1;
 const MPV_EVENT_LOG_MESSAGE: c_int = 2;
 const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
 /// `mpv_node` (mpv/client.h). The C type is a tagged union; on 64-bit every
@@ -192,6 +193,9 @@ pub enum MpvEvent {
     /// [`Mpv::command_entry`]); a redirect lists the `inserted` entries
     /// (first id, count) the ended one expanded into.
     EndFile { reason: c_int, error: c_int, entry: i64, inserted: (i64, c_int) },
+    /// The file is open and its tracks are selected (`track-list` is final
+    /// for this entry); playback has not consumed anything yet when paused.
+    FileLoaded,
     /// A line from mpv's own log (diagnostics): `prefix`, `level`, `text`.
     LogMessage { prefix: String, level: String, text: String },
     /// mpv is shutting down; the event loop should stop.
@@ -454,6 +458,7 @@ impl Mpv {
             match (*ev).event_id {
                 MPV_EVENT_NONE => MpvEvent::Empty,
                 MPV_EVENT_SHUTDOWN => MpvEvent::Shutdown,
+                MPV_EVENT_FILE_LOADED => MpvEvent::FileLoaded,
                 MPV_EVENT_LOG_MESSAGE => {
                     let m = (*ev).data as *const MpvEventLogMessage;
                     if m.is_null() {

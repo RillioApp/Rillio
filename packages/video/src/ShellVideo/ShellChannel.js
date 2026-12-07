@@ -24,7 +24,7 @@ var STREAM_CB_QUERY_TIMEOUT = 3000;
 
 var OBSERVED_PROPS = [
     'path',
-    'time-pos', 'volume', 'pause', 'seeking', 'eof-reached',
+    'time-pos', 'volume', 'volume-max', 'pause', 'seeking', 'eof-reached',
     'duration', 'metadata', 'video-params', 'track-list', 'chapter-list',
     'paused-for-cache', 'cache-buffering-state', 'demuxer-cache-time',
     'aid', 'vid', 'sid', 'sub-scale', 'sub-pos', 'sub-delay', 'audio-delay', 'speed',

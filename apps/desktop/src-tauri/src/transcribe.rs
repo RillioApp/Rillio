@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::asr::{self, Adapter, Manifest, ModelRoot};
-use crate::autosync::{BIN_MS, SAMPLE_RATE};
+use crate::autosync::{AudioTrack, BIN_MS, SAMPLE_RATE};
 
 /// Nominal chunk length: the first lines wait for one chunk's decode and
 /// recognition. Chunks are worked through in playhead order: forward from the
@@ -102,14 +102,25 @@ pub struct Segment {
     text: String,
 }
 
-/// What the web layer receives on `subtitles-generate`.
+/// What the web layer receives on `subtitles-generate`. Every event names
+/// the stream AND the audio track it belongs to: a transcript is of one
+/// track, and a late event of the previous one must not land in another's.
 #[derive(Serialize, Clone)]
 #[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 enum Event {
     /// `state`: downloading | loading | running | done | idle | error.
-    Status { url: String, state: String, detail: Option<String>, progress: Option<f64> },
+    Status { url: String, audio_track: AudioTrack, state: String, detail: Option<String>, progress: Option<f64> },
     /// `language`: the ISO code of the language spoken, once known.
-    Segments { url: String, language: Option<String>, segments: Vec<Segment> },
+    Segments { url: String, audio_track: AudioTrack, language: Option<String>, segments: Vec<Segment> },
+}
+
+/// What a transcript is OF: one audio track of one stream. Two tracks of the
+/// same film are two transcripts (another language, often another cut of
+/// the dialogue), in memory and on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StreamKey {
+    url: String,
+    track: AudioTrack,
 }
 
 #[derive(Default)]
@@ -123,8 +134,9 @@ pub struct TranscribeState {
 
 #[derive(Default)]
 struct Inner {
-    /// The stream being transcribed; a different url resets everything below.
-    url: Option<String>,
+    /// The stream and audio track being transcribed; a different one resets
+    /// everything below (see [`Inner::retarget`]).
+    key: Option<StreamKey>,
     /// Bumped by every start and stop: the worker whose generation this no
     /// longer is exits after its current region.
     generation: u64,
@@ -158,7 +170,20 @@ struct Begin {
 }
 
 impl Inner {
-    /// A start for the current url: a worker is spawned unless one is alive.
+    /// Points the state at `key`. True when it was another stream or track:
+    /// then the running worker (if any) is superseded, it exits after its
+    /// current region and can no longer write here, and everything of the
+    /// old transcript goes, its lines, its language and its vote. The caller
+    /// saved the old transcript first, so switching back resumes from disk.
+    fn retarget(&mut self, key: &StreamKey) -> bool {
+        if self.key.as_ref() == Some(key) {
+            return false;
+        }
+        *self = Inner { generation: self.generation + 1, key: Some(key.clone()), ..Inner::default() };
+        true
+    }
+
+    /// A start for the current key: a worker is spawned unless one is alive.
     fn begin(&mut self) -> Begin {
         let spawn = !self.worker_alive;
         if spawn {
@@ -227,9 +252,12 @@ impl Inner {
     }
 }
 
-/// Start (or resume) AI subtitles for `url`. Returns immediately; the lines
-/// arrive as `subtitles-generate` events. Calling it again for the same url
-/// re-sends what is already recognized and keeps the worker going.
+/// Start (or resume) AI subtitles for `audio_track` (mpv's id, the player's
+/// `aid`) of `url`. Returns immediately; the lines arrive as
+/// `subtitles-generate` events. Calling it again for the same url and track
+/// re-sends what is already recognized and keeps the worker going; another
+/// track supersedes the running worker (one engine run at a time) after
+/// saving its transcript, and resumes the new track's own from disk.
 ///
 /// Refuses with `asr::MODEL_MISSING:<bytes>` while the model is not
 /// installed and `download` is not set (answered before any GPU is looked
@@ -241,10 +269,13 @@ pub async fn subtitles_generate_start(
     app: AppHandle,
     state: State<'_, TranscribeState>,
     url: String,
+    audio_track: u32,
     download: Option<bool>,
 ) -> Result<(), String> {
+    let track = AudioTrack::new(audio_track).map_err(|e| format!("transcribe: {e}"))?;
     let url = crate::thumbs::resolve_shadow_url(&app, &url)?;
     crate::thumbs::validate_url(&url)?;
+    let key = StreamKey { url, track };
     static WHISPER_CLEANED: std::sync::Once = std::sync::Once::new();
     if let Ok(data) = app.path().app_data_dir() {
         WHISPER_CLEANED.call_once(|| {
@@ -266,14 +297,20 @@ pub async fn subtitles_generate_start(
     let arc = state.inner.clone();
     let (begin, replay, language, complete) = {
         let mut inner = arc.lock().map_err(|_| "transcribe: poisoned")?;
-        if inner.url.as_deref() != Some(url.as_str()) {
-            // Everything but the worker bookkeeping belongs to the old stream.
-            let (generation, worker_alive) = (inner.generation, inner.worker_alive);
-            *inner = Inner { generation, worker_alive, url: Some(url.clone()), ..Inner::default() };
-            // A transcript from a previous watch: the lines are on screen
-            // immediately and only the missing chunks are ever recomputed.
-            if let Some(cache) = load_cache(&app, &url, &manifest) {
-                tracing::info!("transcribe: loaded {} cached chunks for this stream", cache.chunks.len());
+        // The transcript being left (another track or stream) is written out
+        // first: its worker saves only every few seconds, and switching back
+        // must find everything it recognized.
+        if inner.key.as_ref().is_some_and(|old| *old != key) {
+            if let Some((old, cache)) = inner.snapshot(&manifest) {
+                write_cache(&app, &old, &cache);
+            }
+        }
+        if inner.retarget(&key) {
+            // A transcript from a previous watch (or from before a switch to
+            // another track): the lines are on screen immediately and only
+            // the missing chunks are ever recomputed.
+            if let Some(cache) = load_cache(&app, &key, &manifest) {
+                tracing::info!("transcribe: loaded {} cached chunks for audio track {}", cache.chunks.len(), key.track);
                 inner.done = cache.chunks;
                 inner.language = cache.language;
                 inner.end_chunk = cache.end_chunk;
@@ -284,7 +321,7 @@ pub async fn subtitles_generate_start(
         (inner.begin(), replay, inner.language_code(), inner.complete())
     };
     if !replay.is_empty() {
-        emit(&app, Event::Segments { url: url.clone(), language, segments: replay });
+        emit(&app, Event::Segments { url: key.url.clone(), audio_track: key.track, language, segments: replay });
     }
     if !begin.spawn {
         return Ok(());
@@ -294,11 +331,11 @@ pub async fn subtitles_generate_start(
         if let Ok(mut inner) = arc.lock() {
             inner.finish(begin.generation);
         }
-        status(&app, &url, "done", None, None);
+        status(&app, &key, "done", None, None);
         return Ok(());
     }
     let run = state.run.clone();
-    let job = Job { app, arc, run, generation: begin.generation, url, adapter, root, manifest };
+    let job = Job { app, arc, run, generation: begin.generation, key, adapter, root, manifest };
     // A dedicated OS thread: decoding (mpv FFI), the model load and the GPU
     // work it waits on are all blocking.
     std::thread::Builder::new()
@@ -327,8 +364,8 @@ fn emit(app: &AppHandle, event: Event) {
     }
 }
 
-fn status(app: &AppHandle, url: &str, state: &str, detail: Option<String>, progress: Option<f64>) {
-    emit(app, Event::Status { url: url.to_owned(), state: state.into(), detail, progress });
+fn status(app: &AppHandle, key: &StreamKey, state: &str, detail: Option<String>, progress: Option<f64>) {
+    emit(app, Event::Status { url: key.url.clone(), audio_track: key.track, state: state.into(), detail, progress });
 }
 
 fn current_generation(arc: &Arc<Mutex<Inner>>) -> u64 {
@@ -341,7 +378,7 @@ struct Job {
     arc: Arc<Mutex<Inner>>,
     run: Arc<Mutex<()>>,
     generation: u64,
-    url: String,
+    key: StreamKey,
     adapter: Adapter,
     root: ModelRoot,
     manifest: Manifest,
@@ -351,6 +388,21 @@ impl Job {
     fn superseded(&self) -> bool {
         current_generation(&self.arc) != self.generation
     }
+
+    /// `f` on the shared state, only while this run is still the current
+    /// one; `None` once superseded. Every write a worker makes goes through
+    /// here, checked under the same lock as the write: a worker superseded
+    /// by a switch to another audio track must not put its chunk, its vote
+    /// or its retry into the other track's transcript.
+    fn with_current<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Result<Option<T>, String> {
+        let mut inner = self.arc.lock().map_err(|_| "transcribe: poisoned")?;
+        Ok(current_mut(&mut inner, self.generation).map(f))
+    }
+}
+
+/// The state, if `generation` is still the current run's.
+fn current_mut(inner: &mut Inner, generation: u64) -> Option<&mut Inner> {
+    (inner.generation == generation).then_some(inner)
 }
 
 fn worker(job: Job) {
@@ -367,14 +419,14 @@ fn worker(job: Job) {
     let still_current = slot.finish();
     match result {
         Ok(Finish::Complete) if still_current => {
-            save_cache(&job.app, &job.arc, &job.url, &job.manifest);
-            status(&job.app, &job.url, "done", None, None);
+            save_cache(&job.app, &job.arc, &job.manifest);
+            status(&job.app, &job.key, "done", None, None);
         }
         Ok(_) => {}
         Err(e) => {
             tracing::warn!("transcribe: {e}");
             if still_current {
-                status(&job.app, &job.url, "error", Some(e), None);
+                status(&job.app, &job.key, "error", Some(e), None);
             }
         }
     }
@@ -443,12 +495,17 @@ enum DecodeFailure {
     Timeout,
     /// mpv reported an error, or no valid WAV came back.
     Hard,
+    /// The stream has no audio track by the requested id: no retry can
+    /// find it, and decoding another track instead would be the 0.1.53 bug.
+    NoSuchTrack,
 }
 
 impl DecodeFailure {
     fn of(error: &str) -> Self {
         if error == crate::autosync::DECODE_TIMED_OUT {
             DecodeFailure::Timeout
+        } else if error.starts_with(crate::autosync::NO_SUCH_TRACK) {
+            DecodeFailure::NoSuchTrack
         } else {
             DecodeFailure::Hard
         }
@@ -457,8 +514,12 @@ impl DecodeFailure {
 
 /// A chunk failed to decode with the playhead at `playhead_ms`: it waits
 /// `RETRY_AFTER` before `next_chunk` hands it out again. True when the run
-/// should end instead ([`DecodeWatch`]).
+/// should end instead ([`DecodeWatch`]; at once for a track that is not
+/// there).
 fn decode_failed(inner: &mut Inner, watch: &mut DecodeWatch, chunk: u32, kind: DecodeFailure, playhead_ms: i64) -> bool {
+    if kind == DecodeFailure::NoSuchTrack {
+        return true;
+    }
     if kind == DecodeFailure::Hard && watch.failed(playhead_ms) {
         return true;
     }
@@ -527,7 +588,7 @@ static VERIFIED_DEV: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn run(job: &Job) -> Result<Finish, String> {
     let started = Instant::now();
-    let (app, url) = (&job.app, job.url.as_str());
+    let (app, key) = (&job.app, &job.key);
     if job.superseded() {
         return Ok(Finish::Superseded);
     }
@@ -536,7 +597,7 @@ fn run(job: &Job) -> Result<Finish, String> {
             return Ok(Finish::Superseded);
         }
     }
-    status(app, url, "loading", None, None);
+    status(app, key, "loading", None, None);
     if job.root.dev {
         let mut verified = VERIFIED_DEV.lock().unwrap_or_else(|p| p.into_inner());
         if !verified.contains(&job.root.path) {
@@ -549,7 +610,10 @@ fn run(job: &Job) -> Result<Finish, String> {
     let t = Instant::now();
     let mut engine = asr::Engine::load(&job.adapter, &job.root.path)?;
     tracing::info!("transcribe: engine on {} loaded in {} ms", engine.device, t.elapsed().as_millis());
-    status(app, url, "running", None, None);
+    if job.superseded() {
+        return Ok(Finish::Superseded);
+    }
+    status(app, key, "running", None, None);
 
     let mut stats = Stats { started: Some(started), ..Stats::default() };
     loop {
@@ -559,12 +623,14 @@ fn run(job: &Job) -> Result<Finish, String> {
         let position = crate::shell::player_time_pos(app).unwrap_or(0.0);
         let first = (position / CHUNK_S) as u32;
         let duration_chunks = crate::shell::player_duration(app).map(|d| (d / CHUNK_S).ceil() as u32);
-        let (chunk, complete) = {
-            let mut inner = job.arc.lock().map_err(|_| "transcribe: poisoned")?;
+        let Some((chunk, complete)) = job.with_current(|inner| {
             if let Some(end) = duration_chunks {
                 inner.end_chunk = Some(end);
             }
             (inner.next_chunk(first), inner.complete())
+        })?
+        else {
+            return Ok(Finish::Superseded);
         };
         if complete {
             return Ok(Finish::Complete);
@@ -579,16 +645,15 @@ fn run(job: &Job) -> Result<Finish, String> {
         }
         // Persist periodically, so a crash (or just closing the app) costs at
         // most a few seconds of work.
-        let due = {
-            let mut inner = job.arc.lock().map_err(|_| "transcribe: poisoned")?;
+        let due = job.with_current(|inner| {
             let due = inner.saved_at.map_or(true, |at| at.elapsed() >= SAVE_EVERY);
             if due {
                 inner.saved_at = Some(Instant::now());
             }
             due
-        };
-        if due {
-            save_cache(app, &job.arc, url, &job.manifest);
+        })?;
+        if due == Some(true) {
+            save_cache(app, &job.arc, &job.manifest);
         }
     }
 }
@@ -597,11 +662,11 @@ fn run(job: &Job) -> Result<Finish, String> {
 /// with progress on the status event. False when the run was stopped first:
 /// the pieces fetched so far stay for the next yes to resume from.
 fn install(job: &Job) -> Result<bool, String> {
-    let (app, url) = (&job.app, job.url.as_str());
-    status(app, url, "downloading", None, Some(0.0));
+    let (app, key) = (&job.app, &job.key);
+    status(app, key, "downloading", None, Some(0.0));
     let t = Instant::now();
     let fetch = asr::install(&job.manifest, &job.root.path, asr::MODEL_BASE_URL, |done, total| {
-        status(app, url, "downloading", None, Some(done as f64 / total.max(1) as f64));
+        status(app, key, "downloading", None, Some(done as f64 / total.max(1) as f64));
     });
     let stopped = async {
         while !job.superseded() {
@@ -642,9 +707,9 @@ struct Stats {
 /// regions, recognize each and show its lines. False when the run was
 /// superseded meanwhile (nothing of the chunk is kept).
 fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut Stats) -> Result<bool, String> {
-    let (app, arc, url) = (&job.app, &job.arc, job.url.as_str());
+    let (app, arc, key) = (&job.app, &job.arc, &job.key);
     let window = ChunkWindow::of(chunk);
-    let samples = match crate::autosync::decode_pcm(url, window.from_ms as f64 / 1000.0, (window.to_ms - window.from_ms) as f64 / 1000.0) {
+    let samples = match crate::autosync::decode_pcm(&key.url, key.track, window.from_ms as f64 / 1000.0, (window.to_ms - window.from_ms) as f64 / 1000.0) {
         Ok(samples) => {
             stats.decodes.decoded();
             samples
@@ -656,9 +721,9 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
             // never decodes (DecodeWatch).
             tracing::debug!("transcribe: chunk {chunk} decode: {e}");
             let playhead_ms = crate::shell::player_time_pos(app).map_or(0, |s| (s * 1000.0) as i64);
-            let give_up = match arc.lock() {
-                Ok(mut inner) => decode_failed(&mut inner, &mut stats.decodes, chunk, DecodeFailure::of(&e), playhead_ms),
-                Err(_) => return Err("transcribe: poisoned".into()),
+            let Some(give_up) = job.with_current(|inner| decode_failed(inner, &mut stats.decodes, chunk, DecodeFailure::of(&e), playhead_ms))?
+            else {
+                return Ok(false);
             };
             if give_up {
                 return Err(format!("The audio of this video could not be decoded: {e}"));
@@ -672,11 +737,11 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         // The file ends before this chunk begins. Only this bounds the run
         // when the duration is unknown - a merely SHORT decode is normal at
         // packet boundaries, which is what `DECODE_SLACK_MS` absorbs.
-        if let Ok(mut inner) = arc.lock() {
+        let current = job.with_current(|inner| {
             inner.end_chunk = Some(inner.end_chunk.map_or(chunk, |e| e.min(chunk)));
             inner.done.insert(chunk, Vec::new());
-        }
-        return Ok(true);
+        })?;
+        return Ok(current.is_some());
     }
     // An edge whose search window runs past the audio is the end of the file,
     // for this chunk and its neighbour alike.
@@ -699,8 +764,8 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         voiced_s += audio.len() as f64 / SAMPLE_RATE as f64;
         let heard = engine.recognize(&audio, language.as_deref())?;
         if let (None, Some(name)) = (&language, heard.language) {
-            if !heard.text.trim().is_empty() {
-                arc.lock().map_err(|_| "transcribe: poisoned")?.vote(name);
+            if !heard.text.trim().is_empty() && job.with_current(|inner| inner.vote(name))?.is_none() {
+                return Ok(false);
             }
         }
         lines.extend(lines_of(&heard.text, start_ms + bin_ms(first_bin), start_ms + bin_ms(end_bin)));
@@ -719,13 +784,12 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         stats.busy_s / stats.audio_s.max(1e-9),
         stats.audio_s,
     );
-    if job.superseded() {
-        return Ok(false);
-    }
-    let language = {
-        let mut inner = arc.lock().map_err(|_| "transcribe: poisoned")?;
+    let Some(language) = job.with_current(|inner| {
         inner.done.insert(chunk, segments.clone());
         inner.language_code()
+    })?
+    else {
+        return Ok(false);
     };
     if !segments.is_empty() {
         if !stats.first_lines {
@@ -734,22 +798,24 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
                 tracing::info!("transcribe: first lines {} ms after the start", started.elapsed().as_millis());
             }
         }
-        emit(app, Event::Segments { url: url.to_owned(), language, segments });
+        emit(app, Event::Segments { url: key.url.clone(), audio_track: key.track, language, segments });
     }
     Ok(true)
 }
 
-/// Where a stream's transcript lives. The key is derived from the url's
-/// identity, not its address: the streaming server binds a different port
-/// each run, so `http://127.0.0.1:<port>/<infohash>/<idx>` must map to the
-/// same file every time.
-fn cache_path(app: &AppHandle, url: &str, extension: &str) -> Option<PathBuf> {
+/// Where a transcript lives (see [`cache_key`]).
+fn cache_path(app: &AppHandle, key: &StreamKey, extension: &str) -> Option<PathBuf> {
     let dir = app.path().app_data_dir().ok()?.join("generated-subtitles");
-    Some(dir.join(format!("{}.{extension}", cache_key(url))))
+    Some(dir.join(format!("{}.{extension}", cache_key(key))))
 }
 
-fn cache_key(url: &str) -> String {
-    let lower = url.trim().to_ascii_lowercase();
+/// The file name of a transcript: the stream's identity and the audio track.
+/// The identity is the url's, not its address: the streaming server binds a
+/// different port each run, so `http://127.0.0.1:<port>/<infohash>/<idx>`
+/// must map to the same file every time. The track is part of it: two
+/// tracks of one film are two transcripts.
+fn cache_key(key: &StreamKey) -> String {
+    let lower = key.url.trim().to_ascii_lowercase();
     // Everything after the authority for a local server url; the whole url
     // otherwise (a remote host is part of the identity).
     let identity = lower
@@ -758,21 +824,33 @@ fn cache_key(url: &str) -> String {
         .and_then(|rest| rest.split_once('/').map(|(_, path)| path))
         .unwrap_or(&lower);
     // FNV-1a 64: stable across releases (unlike DefaultHasher), which is the
-    // whole point of a cache key written to disk.
+    // whole point of a cache key written to disk. A newline cannot occur in
+    // a url, so no url can collide with another's track suffix.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in identity.as_bytes() {
+    for byte in identity.as_bytes().iter().chain(format!("\naid={}", key.track).as_bytes()) {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
 }
 
+/// The on-disk transcript's format. 2: one file per audio track, the track
+/// recorded inside (0.1.54). A file without it (format 0, 0.1.53 and older)
+/// was decoded from whatever track mpv picked by default: rejected, never
+/// read as any track's.
+const CACHE_FORMAT: u32 = 2;
+
 /// The on-disk transcript. `chunk_s`, `model` and `segmentation` are
 /// recorded so a change to any invalidates it rather than mixing
 /// incompatible timings (a whisper transcript from an older release has
-/// another model and no segmentation: never current).
+/// another model and no segmentation: never current); `format` and
+/// `audio_track` so a file is only ever read as the track it was made from.
 #[derive(Serialize, Deserialize)]
 struct Cache {
+    #[serde(default)]
+    format: u32,
+    #[serde(default)]
+    audio_track: Option<AudioTrack>,
     chunk_s: f64,
     model: String,
     #[serde(default)]
@@ -782,33 +860,69 @@ struct Cache {
     chunks: BTreeMap<u32, Vec<Segment>>,
 }
 
-fn load_cache(app: &AppHandle, url: &str, manifest: &Manifest) -> Option<Cache> {
-    let path = cache_path(app, url, "json")?;
+impl Cache {
+    /// Why this saved transcript is not `track`'s under `model`, if it is not.
+    fn mismatch(&self, track: AudioTrack, model: &str) -> Option<&'static str> {
+        if self.format != CACHE_FORMAT {
+            Some("an older format, from before transcripts were per audio track")
+        } else if self.audio_track != Some(track) {
+            Some("another audio track")
+        } else if self.chunk_s != CHUNK_S || self.model != model || self.segmentation != SEGMENTATION {
+            Some("different chunking, model or segmentation")
+        } else {
+            None
+        }
+    }
+}
+
+impl Inner {
+    /// The transcript as it would be saved, with the key it belongs to.
+    fn snapshot(&self, manifest: &Manifest) -> Option<(StreamKey, Cache)> {
+        let key = self.key.clone()?;
+        let cache = Cache {
+            format: CACHE_FORMAT,
+            audio_track: Some(key.track),
+            chunk_s: CHUNK_S,
+            model: manifest.id(),
+            segmentation: SEGMENTATION,
+            language: self.language.clone(),
+            end_chunk: self.end_chunk,
+            chunks: self.done.clone(),
+        };
+        Some((key, cache))
+    }
+}
+
+fn load_cache(app: &AppHandle, key: &StreamKey, manifest: &Manifest) -> Option<Cache> {
+    let path = cache_path(app, key, "json")?;
     let bytes = std::fs::read(&path).ok()?;
     let cache: Cache = serde_json::from_slice(&bytes).ok()?;
-    if cache.chunk_s != CHUNK_S || cache.model != manifest.id() || cache.segmentation != SEGMENTATION {
-        tracing::debug!("transcribe: ignoring {} (different chunking, model or segmentation)", path.display());
+    if let Some(why) = cache.mismatch(key.track, &manifest.id()) {
+        tracing::info!("transcribe: ignoring {} ({why})", path.display());
         return None;
     }
     Some(cache)
 }
 
-/// Write the transcript: a JSON sidecar (what a later run resumes from) and
-/// the VTT next to it (what a person can take elsewhere). Both atomic.
-fn save_cache(app: &AppHandle, arc: &Arc<Mutex<Inner>>, url: &str, manifest: &Manifest) {
-    let (Some(json_path), Some(vtt_path)) = (cache_path(app, url, "json"), cache_path(app, url, "vtt")) else {
+/// Save the current transcript under the key it belongs to (read together
+/// under one lock, so a switch to another track can never file one track's
+/// lines under the other's name).
+fn save_cache(app: &AppHandle, arc: &Arc<Mutex<Inner>>, manifest: &Manifest) {
+    let Some((key, cache)) = arc.lock().ok().and_then(|inner| inner.snapshot(manifest)) else {
         return;
     };
-    let cache = {
-        let Ok(inner) = arc.lock() else { return };
-        Cache {
-            chunk_s: CHUNK_S,
-            model: manifest.id(),
-            segmentation: SEGMENTATION,
-            language: inner.language.clone(),
-            end_chunk: inner.end_chunk,
-            chunks: inner.done.clone(),
-        }
+    write_cache(app, &key, &cache);
+}
+
+/// Write a transcript: a JSON sidecar (what a later run resumes from) and the
+/// VTT next to it (what a person can take elsewhere). Both atomic. Nothing
+/// is written for a transcript with no chunk yet.
+fn write_cache(app: &AppHandle, key: &StreamKey, cache: &Cache) {
+    if cache.chunks.is_empty() {
+        return;
+    }
+    let (Some(json_path), Some(vtt_path)) = (cache_path(app, key, "json"), cache_path(app, key, "vtt")) else {
+        return;
     };
     if let Some(dir) = json_path.parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
@@ -1256,16 +1370,106 @@ mod tests {
         assert!(lines_of("[Music]", 0, 1000).is_empty());
     }
 
+    fn key(url: &str, aid: u32) -> StreamKey {
+        StreamKey { url: url.into(), track: AudioTrack::new(aid).unwrap() }
+    }
+
     /// The streaming server binds a different port every run, so the same
     /// file must hash the same across runs; different files must not collide.
     #[test]
     fn cache_key_follows_the_file_not_the_port() {
         let ih = "0123456789abcdef0123456789abcdef01234567";
-        assert_eq!(cache_key(&format!("http://127.0.0.1:11470/{ih}/0")), cache_key(&format!("http://127.0.0.1:49312/{ih}/0")));
-        assert_ne!(cache_key(&format!("http://127.0.0.1:11470/{ih}/0")), cache_key(&format!("http://127.0.0.1:11470/{ih}/1")));
-        assert_ne!(cache_key("https://a.example/x.mkv"), cache_key("https://b.example/x.mkv"));
-        assert_eq!(cache_key("https://a.example/x.mkv"), cache_key("  HTTPS://A.EXAMPLE/x.mkv  "));
-        assert_eq!(cache_key("https://a.example/x.mkv").len(), 16);
+        let k = |url: &str| cache_key(&key(url, 1));
+        assert_eq!(k(&format!("http://127.0.0.1:11470/{ih}/0")), k(&format!("http://127.0.0.1:49312/{ih}/0")));
+        assert_ne!(k(&format!("http://127.0.0.1:11470/{ih}/0")), k(&format!("http://127.0.0.1:11470/{ih}/1")));
+        assert_ne!(k("https://a.example/x.mkv"), k("https://b.example/x.mkv"));
+        assert_eq!(k("https://a.example/x.mkv"), k("  HTTPS://A.EXAMPLE/x.mkv  "));
+        assert_eq!(k("https://a.example/x.mkv").len(), 16);
+    }
+
+    /// The 0.1.53 bug's other half: the transcript was keyed by url alone, so
+    /// any audio track read the one transcript there was. Each track of a
+    /// file has its own file name, stable across ports.
+    #[test]
+    fn each_audio_track_has_its_own_transcript_file() {
+        let ih = "0123456789abcdef0123456789abcdef01234567";
+        let english = cache_key(&key(&format!("http://127.0.0.1:11470/{ih}/0"), 1));
+        let italian = cache_key(&key(&format!("http://127.0.0.1:11470/{ih}/0"), 2));
+        assert_ne!(english, italian);
+        assert_eq!(english, cache_key(&key(&format!("http://127.0.0.1:50001/{ih}/0"), 1)));
+    }
+
+    fn saved(format: u32, track: Option<u32>) -> Cache {
+        Cache {
+            format,
+            audio_track: track.map(|aid| AudioTrack::new(aid).unwrap()),
+            chunk_s: CHUNK_S,
+            model: "m".into(),
+            segmentation: SEGMENTATION,
+            language: Some("Italian".into()),
+            end_chunk: None,
+            chunks: BTreeMap::new(),
+        }
+    }
+
+    /// A transcript saved by 0.1.53 (no format, no track: decoded from the
+    /// default track) is rejected, not misread as the viewer's track; a
+    /// current one is read only as the track it was made from.
+    #[test]
+    fn a_saved_transcript_is_only_read_as_its_own_track() {
+        let english = AudioTrack::new(1).unwrap();
+        let old: Cache = serde_json::from_str(r#"{"chunk_s": 10.0, "model": "m", "segmentation": 1, "language": "Italian", "end_chunk": null, "chunks": {}}"#).unwrap();
+        assert!(old.mismatch(english, "m").is_some_and(|why| why.contains("older format")));
+        assert_eq!(saved(CACHE_FORMAT, Some(1)).mismatch(english, "m"), None);
+        assert_eq!(saved(CACHE_FORMAT, Some(2)).mismatch(english, "m"), Some("another audio track"));
+        assert!(saved(CACHE_FORMAT, Some(1)).mismatch(english, "other model").is_some());
+        // What is written carries the format and the track, and reads back.
+        let mut inner = Inner::default();
+        inner.retarget(&key("https://a.example/x.mkv", 1));
+        let (k, cache) = inner.snapshot(&Manifest::embedded()).unwrap();
+        assert_eq!(k.track, english);
+        let back: Cache = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert_eq!(back.mismatch(english, &Manifest::embedded().id()), None);
+    }
+
+    /// Switching the audio track restarts generation for the new track: the
+    /// running worker is superseded (it can no longer write), the old lines,
+    /// language and vote go, and the next start spawns a worker. The same
+    /// track again changes nothing.
+    #[test]
+    fn switching_the_audio_track_restarts_generation() {
+        let url = "https://a.example/x.mkv";
+        let mut inner = Inner::default();
+        assert!(inner.retarget(&key(url, 2)));
+        let first = inner.begin();
+        assert!(first.spawn);
+        inner.done.insert(0, vec![seg(0, 1000, "Buongiorno.")]);
+        for _ in 0..DETECT_REGIONS {
+            inner.vote("Italian".into());
+        }
+        assert_eq!(inner.language.as_deref(), Some("Italian"));
+        inner.votes.push("Italian".into());
+
+        assert!(!inner.retarget(&key(url, 2)), "the same track is not a switch");
+        assert_eq!(inner.begin(), Begin { spawn: false, generation: first.generation });
+
+        assert!(inner.retarget(&key(url, 1)));
+        assert!(inner.done.is_empty() && inner.language.is_none() && inner.votes.is_empty());
+        assert!(current_mut(&mut inner, first.generation).is_none(), "the old worker can no longer write");
+        let second = inner.begin();
+        assert!(second.spawn && second.generation > first.generation, "a worker for the new track");
+        assert!(!inner.finish(first.generation), "the old worker returning late frees nothing");
+        assert!(inner.worker_alive);
+    }
+
+    /// A track the stream does not have ends the run at once, with the error
+    /// (no retries, no other track).
+    #[test]
+    fn a_missing_audio_track_ends_the_run() {
+        let error = format!("{} 4 in this file (its audio tracks: 1 (eng))", crate::autosync::NO_SUCH_TRACK);
+        assert_eq!(DecodeFailure::of(&error), DecodeFailure::NoSuchTrack);
+        let mut inner = Inner { end_chunk: Some(60), ..Inner::default() };
+        assert!(decode_failed(&mut inner, &mut DecodeWatch::default(), 0, DecodeFailure::NoSuchTrack, 0));
     }
 
     /// The saved file is the same document the viewer saw: sorted, no

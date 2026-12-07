@@ -20,6 +20,11 @@ import ShaderBlurRect from '../ShaderBlurRect';
 import SnapshotBackdrop from '../SnapshotBackdrop';
 import Stepper from './Stepper';
 import SubtitleVariant from './SubtitleVariant';
+import AiVariants from './AiVariants/AiVariants';
+
+// The Languages column's order: AI pinned first (tests/aiVariants.spec.js).
+const { languageColumn } = require('../aiVariants');
+type LanguageEntry = { kind: 'ai' } | { kind: 'off' } | { kind: 'lang', lang: string };
 import FineStepper from '../FineStepper';
 
 const ORIGIN_PRIORITIES = ['LOCAL', 'EMBEDDED', 'EXCLUSIVE'];
@@ -194,45 +199,18 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
             <div className={'flex w-64 flex-none flex-col self-stretch'}>
                 <div className={HEADER}>{t('PLAYER_SUBTITLES_LANGUAGES')}</div>
                 <div className={'flex-1 self-stretch overflow-y-auto px-4'}>
-                    <Button
-                        variant={'ghost'}
-                        title={t('OFF')}
-                        onClick={subtitlesLanguageOnClick}
-                        className={cn(
-                            'mb-2 flex h-14 w-full flex-row items-center rounded-card px-6 hover:bg-surface-hover',
-                            selectedSubtitlesLanguage === null && 'bg-accent-soft',
-                        )}
-                    >
-                        <div className={'flex-1 truncate text-left text-[1.1rem] text-fg'}>{t('OFF')}</div>
-                        {selectedSubtitlesLanguage === null ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
-                    </Button>
-                    {subtitlesLanguages.map((lang, index) => (
-                        <Button
-                            key={index}
-                            variant={'ghost'}
-                            title={languages.label(lang)}
-                            data-lang={lang}
-                            onClick={subtitlesLanguageOnClick}
-                            className={cn(
-                                'mb-2 flex h-14 w-full flex-row items-center rounded-card px-6 hover:bg-surface-hover',
-                                selectedSubtitlesLanguage === lang && 'bg-accent-soft',
-                            )}
-                        >
-                            <div className={'flex-1 truncate text-left text-[1.1rem] text-fg'}>
-                                {lang === 'local' ? t('LOCAL') : languages.label(lang)}
-                            </div>
-                            {selectedSubtitlesLanguage === lang ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
-                        </Button>
-                    ))}
-                    {
-                        // AI subtitles (the shell's GPU recognizer): shell-only. A language
-                        // row of its own: picking it starts the worker (or selects
-                        // the track it already made) and it shows the phase;
-                        // picking any other language stops the worker.
-                        props.subtitlesGenerate?.supported ?
+                    {languageColumn(subtitlesLanguages, Boolean(props.subtitlesGenerate?.supported)).map((entry: LanguageEntry) => (
+                        // AI subtitles (the shell's GPU recognizer): shell-only, pinned
+                        // FIRST, above Off and the file's languages. A language row of
+                        // its own: picking it starts the worker (or selects the track
+                        // it already made) and it shows the phase; picking any other
+                        // language stops the worker.
+                        entry.kind === 'ai' ?
                             <Button
+                                key={'ai'}
                                 variant={'ghost'}
                                 title={t('SUBTITLES_GENERATE_HINT')}
+                                data-lang={GENERATED_LANGUAGE_ID}
                                 onClick={props.onSubtitlesGenerateSelect}
                                 className={cn(
                                     'mb-2 flex h-14 w-full flex-row items-center rounded-card px-6 hover:bg-surface-hover',
@@ -249,8 +227,8 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
                                     {
                                         // Just "AI": the spinner says it is working, and the
                                         // one slow phase (the one-time model download, after
-                                        // the viewer's yes) shows its percentage. Any language:
-                                        // the recognizer names it.
+                                        // the viewer's yes) shows its percentage. Which audio
+                                        // track it listens to is its variant.
                                         props.subtitlesGenerate.state === 'downloading' ?
                                             `${t('SUBTITLES_AI')} ${Math.round((props.subtitlesGenerate.progress ?? 0) * 100)}%`
                                             :
@@ -260,13 +238,52 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
                                 {selectedSubtitlesLanguage === GENERATED_LANGUAGE_ID ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
                             </Button>
                             :
-                            null
-                    }
+                            entry.kind === 'off' ?
+                                <Button
+                                    key={'off'}
+                                    variant={'ghost'}
+                                    title={t('OFF')}
+                                    onClick={subtitlesLanguageOnClick}
+                                    className={cn(
+                                        'mb-2 flex h-14 w-full flex-row items-center rounded-card px-6 hover:bg-surface-hover',
+                                        selectedSubtitlesLanguage === null && 'bg-accent-soft',
+                                    )}
+                                >
+                                    <div className={'flex-1 truncate text-left text-[1.1rem] text-fg'}>{t('OFF')}</div>
+                                    {selectedSubtitlesLanguage === null ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
+                                </Button>
+                                :
+                                <Button
+                                    key={`lang-${entry.lang}`}
+                                    variant={'ghost'}
+                                    title={languages.label(entry.lang)}
+                                    data-lang={entry.lang}
+                                    onClick={subtitlesLanguageOnClick}
+                                    className={cn(
+                                        'mb-2 flex h-14 w-full flex-row items-center rounded-card px-6 hover:bg-surface-hover',
+                                        selectedSubtitlesLanguage === entry.lang && 'bg-accent-soft',
+                                    )}
+                                >
+                                    <div className={'flex-1 truncate text-left text-[1.1rem] text-fg'}>
+                                        {entry.lang === 'local' ? t('LOCAL') : languages.label(entry.lang)}
+                                    </div>
+                                    {selectedSubtitlesLanguage === entry.lang ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
+                                </Button>
+                    ))}
                 </div>
             </div>
             <div className={'flex w-64 flex-none flex-col self-stretch'}>
                 <div className={HEADER}>{t('PLAYER_SUBTITLES_VARIANTS')}</div>
                 {
+                    selectedSubtitlesLanguage === GENERATED_LANGUAGE_ID ?
+                        <AiVariants
+                            variants={Array.isArray(props.aiVariants) ? props.aiVariants : []}
+                            addable={Array.isArray(props.aiAddableTracks) ? props.aiAddableTracks : []}
+                            selected={props.selectedAiVariant ?? null}
+                            onSelect={props.onAiVariantSelect}
+                            onAdd={props.onAiVariantAdd}
+                        />
+                        :
                     subtitlesTracksForLanguage.length > 0 ?
                         <div className={'flex-1 self-stretch overflow-y-auto px-4'}>
                             {subtitlesTracksForLanguage.map((track, index) => (

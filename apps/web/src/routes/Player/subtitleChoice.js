@@ -10,9 +10,11 @@
 // to record (only an explicit pick in the menu or the toggle shortcut) and
 // when to apply.
 //
-// A choice is { kind: 'off' }, or { kind: 'track', language, embedded,
-// forced, hearingImpaired, titleWords }: the track described by its traits,
-// never by its id (ids are per file, the next episode's file has its own).
+// A choice is { kind: 'off' }, { kind: 'ai', audioLanguage } (AI subtitles
+// from the audio track in that language, see aiVariants.js), or
+// { kind: 'track', language, embedded, forced, hearingImpaired, titleWords }:
+// the track described by its traits, never by its id (ids are per file, the
+// next episode's file has its own).
 //
 // Plain CommonJS so jest requires it directly (tests/subtitleChoice.spec.js);
 // language equivalence is injected (smartTracks.langMatches in the app) so
@@ -72,6 +74,11 @@ const readChoice = (raw) => {
     if (raw === null || raw === undefined) return { choice: null, problem: null };
     if (typeof raw !== 'object') return { choice: null, problem: `not an object: ${JSON.stringify(raw)}` };
     if (raw.kind === 'off') return { choice: OFF, problem: null };
+    if (raw.kind === 'ai') {
+        // AI subtitles from the audio track in this language (aiVariants.js).
+        const audioLanguage = typeof raw.audioLanguage === 'string' && raw.audioLanguage.length > 0 ? raw.audioLanguage : null;
+        return { choice: { kind: 'ai', audioLanguage }, problem: null };
+    }
     if (raw.kind !== 'track') return { choice: null, problem: `unknown kind: ${JSON.stringify(raw.kind)}` };
     const language = typeof raw.language === 'string' && raw.language.length > 0 ? raw.language : null;
     const titleWords = Array.isArray(raw.titleWords) ? raw.titleWords.filter((word) => typeof word === 'string') : [];
@@ -167,9 +174,11 @@ const matchChoice = (choice, candidates, langEquals) => {
  *      pickByLanguage (smartTracks.pickSubtitlesTrack in the app).
  *
  * Returns { action: 'off' } | { action: 'select', embedded, id } |
- * { action: 'wait' }, each with `final`: whether this answer can no longer
- * improve as more tracks arrive (addon tracks load after the embedded ones).
- * A non-final answer is applied and re-decided on the next track change.
+ * { action: 'ai', audioLanguage } | { action: 'wait' }, each with `final`:
+ * whether this answer can no longer improve as more tracks arrive (addon
+ * tracks load after the embedded ones). A non-final answer is applied and
+ * re-decided on the next track change. 'ai' is final here; the caller
+ * starts it once the audio tracks are known.
  */
 const decideDefault = ({ savedTrack, choice, globalLang, embeddedTracks, extraTracks, langEquals, pickByLanguage }) => {
     if (savedTrack && typeof savedTrack.id === 'string') {
@@ -182,6 +191,11 @@ const decideDefault = ({ savedTrack, choice, globalLang, embeddedTracks, extraTr
     // The saved track may still be on its way (addon tracks load late): then
     // nothing below is final.
     const awaitingSaved = Boolean(savedTrack && typeof savedTrack.id === 'string');
+
+    // An explicit AI pick outranks the tracks the file offers, as Off does.
+    if (choice !== null && choice.kind === 'ai' && !awaitingSaved) {
+        return { action: 'ai', audioLanguage: choice.audioLanguage, final: true };
+    }
 
     const candidates = embeddedTracks.map((track) => ({ track, embedded: true }))
         .concat(extraTracks.map((track) => ({ track, embedded: false })));
@@ -212,10 +226,12 @@ const decideDefault = ({ savedTrack, choice, globalLang, embeddedTracks, extraTr
  * Whether AI subtitles may start on their own for a stream: only when it
  * offers no track at all, the viewer wants subtitles (a global language),
  * and the series choice is not "Off" (an explicit Off outranks the global
- * language here exactly as it does for the default track).
+ * language here exactly as it does for the default track). A series choice
+ * of AI starts through decideDefault instead (from its remembered audio
+ * language), so not here as well.
  */
 const mayAutoGenerate = ({ hasTracks, globalLang, choice }) =>
-    !hasTracks && globalLang !== null && !(choice !== null && choice.kind === 'off');
+    !hasTracks && globalLang !== null && !(choice !== null && (choice.kind === 'off' || choice.kind === 'ai'));
 
 // The audio side of the series memory is the picked track's language
 // (StreamItemState.audioLanguage). A track that carries no language is still

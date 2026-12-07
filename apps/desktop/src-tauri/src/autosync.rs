@@ -120,15 +120,49 @@ impl Drop for BusyGuard {
     }
 }
 
+/// One audio track of a stream, by mpv's track id (`aid`, 1-based, per type).
+/// It is the identity the player itself selects with: the Audio menu's
+/// `EMBEDDED_<aid>` (packages/video ShellVideo) is mpv's `aid` with a prefix.
+/// mpv numbers a file's tracks in the demuxer's stream order, so the same
+/// file gives the same ids in the player and in a shadow instance; a track
+/// the shadow does not have (an external audio file the player loaded) is
+/// refused by [`decode_pcm`], never replaced by the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct AudioTrack(u32);
+
+impl AudioTrack {
+    /// A track id from the web layer; mpv's ids start at 1.
+    pub fn new(aid: u32) -> Result<Self, String> {
+        if aid == 0 {
+            return Err("audio track 0 does not exist (mpv numbers tracks from 1)".into());
+        }
+        Ok(Self(aid))
+    }
+
+    pub fn aid(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for AudioTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Sync the external subtitle track (`cues` = its `[start_ms, end_ms]`
-/// intervals, in subtitle time) to the speech around `position_ms` of `url`.
+/// intervals, in subtitle time) to the speech around `position_ms` of `url`,
+/// heard on `audio_track` (the one the viewer is listening to).
 #[tauri::command]
 pub async fn subtitles_autosync(
     app: tauri::AppHandle,
     url: String,
+    audio_track: u32,
     position_ms: f64,
     cues: Vec<(i64, i64)>,
 ) -> Result<Outcome, String> {
+    let track = AudioTrack::new(audio_track).map_err(|e| format!("autosync: {e}"))?;
     let url = crate::thumbs::resolve_shadow_url(&app, &url)?;
     crate::thumbs::validate_url(&url)?;
     if !position_ms.is_finite() || position_ms < 0.0 {
@@ -140,7 +174,7 @@ pub async fn subtitles_autosync(
     let guard = BusyGuard::acquire()?;
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        run(&url, position_ms, &cues)
+        run(&url, track, position_ms, &cues)
     })
     .await
     .map_err(|e| format!("autosync: worker died: {e}"))?;
@@ -152,12 +186,12 @@ pub async fn subtitles_autosync(
 }
 
 /// The blocking pipeline: decode, detect, correlate.
-fn run(url: &str, position_ms: f64, cues: &[(i64, i64)]) -> Result<Outcome, String> {
+fn run(url: &str, track: AudioTrack, position_ms: f64, cues: &[(i64, i64)]) -> Result<Outcome, String> {
     let window_start_s = (position_ms / 1000.0 - WINDOW_BEFORE_S).max(0.0);
     let window_end_s = position_ms / 1000.0 + WINDOW_AFTER_S;
 
     let t0 = Instant::now();
-    let (start_s, samples) = decode_available(url, window_start_s, window_end_s)?;
+    let (start_s, samples) = decode_available(url, track, window_start_s, window_end_s)?;
     let decoded = t0.elapsed();
     let window_start_ms = (start_s * 1000.0).round() as i64;
 
@@ -180,7 +214,7 @@ fn run(url: &str, position_ms: f64, cues: &[(i64, i64)]) -> Result<Outcome, Stri
 /// of slices that decode (a slice that fails or comes back short is a region
 /// the torrent does not have yet, or the end of the file). Returns the run's
 /// start and its samples; an error when no run reaches `MIN_RUN_S`.
-fn decode_available(url: &str, from_s: f64, to_s: f64) -> Result<(f64, Vec<i16>), String> {
+fn decode_available(url: &str, track: AudioTrack, from_s: f64, to_s: f64) -> Result<(f64, Vec<i16>), String> {
     let full = (SLICE_S * SAMPLE_RATE as f64) as usize;
     let mut best: Option<(f64, Vec<i16>)> = None;
     let mut run: Option<(f64, Vec<i16>)> = None;
@@ -188,7 +222,14 @@ fn decode_available(url: &str, from_s: f64, to_s: f64) -> Result<(f64, Vec<i16>)
     let mut last_error = String::new();
     while slice_start < to_s {
         let length = (to_s - slice_start).min(SLICE_S);
-        let decoded = decode_pcm(url, slice_start, length);
+        let decoded = decode_pcm(url, track, slice_start, length);
+        if let Err(e) = &decoded {
+            // The wrong track is not a region still downloading: no other
+            // slice would decode it either.
+            if e.starts_with(NO_SUCH_TRACK) {
+                return Err(e.clone());
+            }
+        }
         let complete = decoded.as_ref().map_or(false, |s| s.len() >= (length * SAMPLE_RATE as f64) as usize - full / 100);
         match decoded {
             Ok(samples) if complete => {
@@ -238,10 +279,94 @@ fn decode_available(url: &str, from_s: f64, to_s: f64) -> Result<(f64, Vec<i16>)
 /// error (the AI subtitles worker tells the two apart by this text).
 pub(crate) const DECODE_TIMED_OUT: &str = "autosync: decode timed out (is this part of the file downloaded?)";
 
-/// Decode `[start_s, start_s + length_s)` of `url` to 16 kHz mono s16 through
-/// a shadow mpv writing a WAV. Synchronous; returns once mpv reports END_FILE
-/// (the pcm ao is untimed, so this runs at decode speed, not playback speed).
-pub(crate) fn decode_pcm(url: &str, start_s: f64, length_s: f64) -> Result<Vec<i16>, String> {
+/// The start of [`decode_pcm`]'s error when the stream has no audio track by
+/// the requested id (or mpv would not select it). Not a region still
+/// downloading: retrying cannot help, and nothing falls back to another track.
+pub(crate) const NO_SUCH_TRACK: &str = "autosync: no audio track";
+
+/// The shadow's options for decoding `[start_s, start_s + length_s)` of
+/// `track` to `wav_path`. Every one is load-bearing (a wrong sample rate is a
+/// wrong answer, a missing `aid` decodes whatever track mpv likes best).
+fn shadow_options(wav_path: &str, track: AudioTrack, start_s: f64, length_s: f64) -> Vec<(&'static str, String)> {
+    [
+        ("vo", "null".to_owned()),
+        ("vid", "no".to_owned()),
+        ("sid", "no".to_owned()),
+        // The viewer's track, by the id the player selects it with. Never
+        // "auto": mpv's own pick is the file's default track, which is how
+        // AI subtitles came out in Italian under English audio (0.1.53).
+        ("aid", track.to_string()),
+        // Only the file's own tracks: an external audio file would be
+        // numbered after them and make the ids mean something else.
+        ("audio-file-auto", "no".to_owned()),
+        ("ao", "pcm".to_owned()),
+        ("ao-pcm-file", wav_path.to_owned()),
+        ("ao-pcm-waveheader", "yes".to_owned()),
+        ("audio-samplerate", "16000".to_owned()),
+        ("audio-channels", "mono".to_owned()),
+        ("audio-format", "s16".to_owned()),
+        ("start", format!("{start_s:.3}")),
+        ("length", format!("{length_s:.3}")),
+        // An exact start matters here (a keyframe-imprecise one would
+        // shift the whole window and land in the answer).
+        ("hr-seek", "yes".to_owned()),
+        // Paused until FILE_LOADED, when the selected track is checked
+        // against the request before a single sample is written.
+        ("pause", "yes".to_owned()),
+        ("keep-open", "no".to_owned()),
+        ("idle", "yes".to_owned()),
+        ("gapless-audio", "no".to_owned()),
+        ("audio-pitch-correction", "no".to_owned()),
+        ("config", "no".to_owned()),
+        ("load-scripts", "no".to_owned()),
+        ("ytdl", "no".to_owned()),
+        ("osc", "no".to_owned()),
+        ("cache", "yes".to_owned()),
+        ("demuxer-max-bytes", "64MiB".to_owned()),
+    ]
+    .into()
+}
+
+/// The requested track as the shadow's `track-list` (mpv's JSON) shows it
+/// once the file is loaded: its description when it is there AND selected,
+/// otherwise the [`NO_SUCH_TRACK`] error naming the audio tracks that are.
+fn selected_audio_track(track_list: &str, track: AudioTrack) -> Result<String, String> {
+    let tracks: Vec<serde_json::Value> =
+        serde_json::from_str(track_list).map_err(|e| format!("autosync: track-list is not a JSON list ({e})"))?;
+    let audio: Vec<&serde_json::Value> = tracks.iter().filter(|t| t["type"] == "audio").collect();
+    let describe = |t: &serde_json::Value| {
+        let text = |key: &str| t[key].as_str().map(str::to_owned);
+        format!(
+            "{} ({}{})",
+            t["id"],
+            text("lang").unwrap_or_else(|| "no language".into()),
+            text("title").map(|title| format!(", {title}")).unwrap_or_default()
+        )
+    };
+    match audio.iter().find(|t| t["id"].as_u64() == Some(track.aid() as u64)) {
+        Some(t) if t["selected"] == true => Ok(describe(t)),
+        Some(t) => Err(format!("{NO_SUCH_TRACK} {track} selected: mpv listed {} but did not select it", describe(t))),
+        None => Err(format!(
+            "{NO_SUCH_TRACK} {track} in this file (its audio tracks: {})",
+            if audio.is_empty() { "none".to_owned() } else { audio.iter().map(|t| describe(t)).collect::<Vec<_>>().join(", ") }
+        )),
+    }
+}
+
+/// [`selected_audio_track`] on what mpv answered for `track-list`. No answer is
+/// a failed read and says so (the file may well have the track): it is never
+/// taken for an empty list.
+fn audio_track_from(track_list: Option<String>, track: AudioTrack) -> Result<String, String> {
+    let list = track_list.ok_or_else(|| format!("autosync: could not read track-list to confirm audio track {track}"))?;
+    selected_audio_track(&list, track)
+}
+
+/// Decode `[start_s, start_s + length_s)` of `url`'s audio `track` to 16 kHz
+/// mono s16 through a shadow mpv writing a WAV. Synchronous; returns once mpv
+/// reports END_FILE (the pcm ao is untimed, so this runs at decode speed, not
+/// playback speed). A track the file does not have fails with
+/// [`NO_SUCH_TRACK`]; there is no default to fall back to.
+pub(crate) fn decode_pcm(url: &str, track: AudioTrack, start_s: f64, length_s: f64) -> Result<Vec<i16>, String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -251,49 +376,31 @@ pub(crate) fn decode_pcm(url: &str, start_s: f64, length_s: f64) -> Result<Vec<i
 
     let result = (|| {
         let mpv = Mpv::load(&mpv::default_dll_path())?;
-        for (name, value) in [
-            ("vo", "null"),
-            ("vid", "no"),
-            ("sid", "no"),
-            ("ao", "pcm"),
-            ("ao-pcm-file", wav_path.as_str()),
-            ("ao-pcm-waveheader", "yes"),
-            ("audio-samplerate", "16000"),
-            ("audio-channels", "mono"),
-            ("audio-format", "s16"),
-            ("start", &format!("{start_s:.3}")),
-            ("length", &format!("{length_s:.3}")),
-            // An exact start matters here (a keyframe-imprecise one would
-            // shift the whole window and land in the answer).
-            ("hr-seek", "yes"),
-            ("pause", "no"),
-            ("keep-open", "no"),
-            ("idle", "yes"),
-            ("gapless-audio", "no"),
-            ("audio-pitch-correction", "no"),
-            ("config", "no"),
-            ("load-scripts", "no"),
-            ("ytdl", "no"),
-            ("osc", "no"),
-            ("cache", "yes"),
-            ("demuxer-max-bytes", "64MiB"),
-        ] {
-            // Every one of these is load-bearing (a wrong sample rate is a
-            // wrong answer), so an option this libmpv refuses is a failure,
-            // not a warning.
-            mpv.set_option(name, value)
+        for (name, value) in shadow_options(&wav_path, track, start_s, length_s) {
+            // An option this libmpv refuses is a failure, not a warning.
+            mpv.set_option(name, &value)
                 .map_err(|e| format!("autosync: mpv option {name}={value}: {e}"))?;
         }
         mpv.initialize().map_err(|e| format!("autosync: mpv init: {e}"))?;
         mpv.command(&["loadfile", url]).map_err(|e| format!("autosync: loadfile: {e}"))?;
 
         let deadline = Instant::now() + DECODE_TIMEOUT;
+        let mut checked = false;
         loop {
             match mpv.wait_event(0.5) {
+                MpvEvent::FileLoaded => {
+                    let heard = audio_track_from(mpv.get_property_string("track-list"), track)?;
+                    tracing::debug!("autosync: decoding audio track {heard} from {start_s:.1}s");
+                    checked = true;
+                    mpv.set_property("pause", "no").map_err(|e| format!("autosync: unpause: {e}"))?;
+                }
                 MpvEvent::EndFile { reason, error, .. } => {
                     // mpv_end_file_reason: 0 EOF, 2 STOP, 3 QUIT, 4 ERROR, 5 REDIRECT.
                     if reason == 4 {
                         return Err(format!("autosync: decode failed: {}", mpv.error_string(error)));
+                    }
+                    if !checked {
+                        return Err("autosync: the file ended before it loaded".into());
                     }
                     break;
                 }
@@ -765,7 +872,8 @@ mod tests {
     #[ignore]
     fn decode_diag() {
         let url = "http://127.0.0.1:8766/speech-clip.mp4";
-        let (start, samples) = decode_available(url, 0.0, 48.0).expect("decode_available");
+        let track = AudioTrack::new(1).unwrap();
+        let (start, samples) = decode_available(url, track, 0.0, 48.0).expect("decode_available");
         println!("run starts at {start:.2}s, {} samples ({:.2}s)", samples.len(), samples.len() as f64 / SAMPLE_RATE as f64);
         let speech = speech_bins(&samples).expect("vad");
         for (sec, chunk) in samples.chunks(SAMPLE_RATE as usize).enumerate() {
@@ -774,8 +882,65 @@ mod tests {
             let voiced = bins.iter().filter(|&&b| b).count();
             println!("t={sec:>3}s rms={rms:>7.0} voiced={voiced:>3}/100");
         }
-        let single = decode_pcm(url, 0.0, 48.0).expect("single decode");
+        let single = decode_pcm(url, track, 0.0, 48.0).expect("single decode");
         println!("single decode: {} samples; first 10s equal to sliced: {}", single.len(), single[..160000] == samples[..160000]);
+    }
+
+    /// The 0.1.53 bug: the shadow had no `aid`, so it decoded the file's
+    /// default track whatever the viewer listened to. The requested track is
+    /// in the options, as mpv's id, and nothing else picks one.
+    #[test]
+    fn the_shadow_decodes_the_requested_track() {
+        let options = shadow_options("C:/t/x.wav", AudioTrack::new(2).unwrap(), 12.5, 10.0);
+        let get = |name: &str| {
+            let found: Vec<&String> = options.iter().filter(|(n, _)| *n == name).map(|(_, v)| v).collect();
+            assert_eq!(found.len(), 1, "{name} set exactly once: {options:?}");
+            found[0].clone()
+        };
+        assert_eq!(get("aid"), "2");
+        assert_eq!(get("audio-file-auto"), "no");
+        assert_eq!(get("start"), "12.500");
+        assert_eq!(get("length"), "10.000");
+        assert_eq!(get("pause"), "yes", "held until the selected track is checked");
+        assert_eq!(get("ao-pcm-file"), "C:/t/x.wav");
+        assert!(AudioTrack::new(0).is_err(), "mpv ids start at 1");
+    }
+
+    /// Shaped like the shipped libmpv's `track-list` for the dual-audio
+    /// report (English default off, Italian default on, Japanese), with the
+    /// viewer's English track selected in the shadow.
+    const DUAL_AUDIO: &str = r#"[
+        {"id": 1, "type": "video", "selected": false},
+        {"id": 1, "type": "audio", "lang": "eng", "title": "English", "default": false, "selected": true, "ff-index": 1},
+        {"id": 2, "type": "audio", "lang": "ita", "default": true, "selected": false, "ff-index": 2},
+        {"id": 3, "type": "audio", "lang": "jpn", "selected": false, "ff-index": 3},
+        {"id": 1, "type": "sub", "lang": "eng", "selected": false}
+    ]"#;
+
+    /// The selected track is confirmed and described; a track the file does
+    /// not have, or one mpv did not select, is an error naming what is there
+    /// (never a quiet decode of the default).
+    #[test]
+    fn a_missing_or_unselected_track_fails_loudly() {
+        assert_eq!(selected_audio_track(DUAL_AUDIO, AudioTrack::new(1).unwrap()), Ok("1 (eng, English)".into()));
+        let unselected = selected_audio_track(DUAL_AUDIO, AudioTrack::new(2).unwrap()).unwrap_err();
+        assert!(unselected.starts_with(NO_SUCH_TRACK) && unselected.contains("did not select"), "{unselected}");
+        let missing = selected_audio_track(DUAL_AUDIO, AudioTrack::new(4).unwrap()).unwrap_err();
+        assert!(missing.starts_with(NO_SUCH_TRACK), "{missing}");
+        assert!(missing.contains("1 (eng, English), 2 (ita), 3 (jpn)"), "{missing}");
+        let silent = selected_audio_track(r#"[{"id": 1, "type": "video", "selected": true}]"#, AudioTrack::new(1).unwrap()).unwrap_err();
+        assert!(silent.contains("audio tracks: none"), "{silent}");
+        assert!(selected_audio_track("not json", AudioTrack::new(1).unwrap()).is_err());
+    }
+
+    /// Review 1, P3-5: mpv not answering `track-list` is a failed READ, not a
+    /// file without audio tracks (it used to read as "audio tracks: none").
+    #[test]
+    fn an_unreadable_track_list_says_so() {
+        let error = audio_track_from(None, AudioTrack::new(1).unwrap()).unwrap_err();
+        assert!(error.contains("could not read track-list"), "{error}");
+        assert!(!error.starts_with(NO_SUCH_TRACK) && !error.contains("none"), "{error}");
+        assert_eq!(audio_track_from(Some(DUAL_AUDIO.into()), AudioTrack::new(1).unwrap()), Ok("1 (eng, English)".into()));
     }
 
     /// The VAD path itself: a 200 Hz tone-with-harmonics burst reads as voiced

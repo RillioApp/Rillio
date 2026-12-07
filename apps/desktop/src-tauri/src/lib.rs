@@ -26,7 +26,7 @@ mod transcribe {
     pub struct TranscribeState;
 
     #[tauri::command]
-    pub async fn subtitles_generate_start(_url: String, _download: Option<bool>) -> Result<(), String> {
+    pub async fn subtitles_generate_start(_url: String, _audio_track: u32, _download: Option<bool>) -> Result<(), String> {
         Err("generated subtitles are not available on this device".into())
     }
 

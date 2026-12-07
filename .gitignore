@@ -8,6 +8,7 @@
 /crates/core-web/rillio_core_web.js
 /crates/core-web/bridge.js
 /crates/core-web/worker.js
+/crates/core-web/serverOrigin.js
 
 # Node
 node_modules/

@@ -1,6 +1,6 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-const { describePreload, isSettled, nextStats, GONE } = require('../src/routes/Player/preloadStatus');
+const { describePreload, isSettled, nextStats, GONE, ringParts, detailsKeys } = require('../src/routes/Player/preloadStatus');
 
 const MB = 1000 * 1000;
 const stats = (over) => ({
@@ -94,5 +94,38 @@ describe('isSettled', () => {
         expect(isSettled({ phase: 'failed' })).toBe(true);
         expect(isSettled({ phase: 'downloading' })).toBe(false);
         expect(isSettled({ phase: 'waitingPeers' })).toBe(false);
+    });
+});
+
+describe('ringParts (the ring on the next-episode button)', () => {
+    it('draws the ring and its track only while the preload works or has stopped', () => {
+        for (const phase of ['starting', 'waitingPeers', 'downloading', 'paused', 'failed']) {
+            expect(ringParts(phase)).toEqual({ track: true, ring: 'shown', badge: false });
+        }
+    });
+
+    it('on ready the ring completes and fades, the track is hidden, and a checkmark badge stays', () => {
+        expect(ringParts('ready')).toEqual({ track: false, ring: 'complete-then-fade', badge: true });
+    });
+});
+
+describe('detailsKeys (the next-episode tooltip)', () => {
+    it('on ready it says the next episode is ready to play, and what that means', () => {
+        expect(detailsKeys('ready')).toEqual({ title: 'PRELOAD_NEXT_READY', explain: 'PRELOAD_READY_EXPLAIN' });
+    });
+
+    it('while working it explains what ready will mean; a failure has no extra lines', () => {
+        for (const phase of ['starting', 'waitingPeers', 'downloading', 'paused']) {
+            expect(detailsKeys(phase)).toEqual({ title: null, explain: 'PRELOAD_READY_MEANS' });
+        }
+        expect(detailsKeys('failed')).toEqual({ title: null, explain: null });
+    });
+
+    it('every key it names exists in en-US.json', () => {
+        const en = require('../../../packages/translations/en-US.json');
+        for (const phase of ['starting', 'waitingPeers', 'downloading', 'paused', 'ready', 'failed']) {
+            const { title, explain } = detailsKeys(phase);
+            for (const key of [title, explain].filter(Boolean)) expect(typeof en[key]).toBe('string');
+        }
     });
 });

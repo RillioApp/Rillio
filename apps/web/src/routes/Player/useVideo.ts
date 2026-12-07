@@ -31,6 +31,9 @@ const useVideo = () => {
         buffering: null,
         buffered: null,
         volume: null,
+        // The player's own volume ceiling (mpv's volume-max in the shell);
+        // null where the player reports none. See volumeMax.js.
+        maxVolume: null,
         muted: null,
         playbackSpeed: null,
         videoParams: null,

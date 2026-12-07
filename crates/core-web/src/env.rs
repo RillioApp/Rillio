@@ -24,34 +24,36 @@ extern "C" {
     async fn local_storage_set_item(key: String, value: String) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_namespace = ["self"])]
     async fn local_storage_remove_item(key: String) -> Result<(), JsValue>;
-    /// The streaming server's REAL address, or null until the shell has
-    /// reported one. Defined at worker.js module scope, so it is always
-    /// callable; see the comment there.
-    #[wasm_bindgen(js_namespace = ["self"])]
-    fn rillio_streaming_server_url() -> JsValue;
+    /// The streaming server's REAL address. In the shell it resolves only once
+    /// the shell has reported one (rejecting loudly after a bounded wait);
+    /// outside the shell it resolves null at once. Defined at worker.js module
+    /// scope, so it is always callable; see src/serverOrigin.js.
+    #[wasm_bindgen(catch, js_namespace = ["self"])]
+    async fn rillio_streaming_server_origin() -> Result<JsValue, JsValue>;
 }
 
 /// The symbolic streaming-server origin. Profile settings hold this (never a
 /// dynamic port), so every server url the core builds starts with it.
 const DEFAULT_STREAMING_SERVER_ORIGIN: &str = "http://127.0.0.1:11470";
 
+/// The part after the symbolic origin when `url` is built from it. Only a
+/// path, query or fragment may follow the origin: a host that merely starts
+/// the same way is a different host.
+fn symbolic_rest(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix(DEFAULT_STREAMING_SERVER_ORIGIN)?;
+    (rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+        .then_some(rest)
+}
+
 /// Point a url built from the symbolic origin at wherever the server actually
 /// bound. Anything else - a user-configured remote server, an addon, the
 /// Stremio API - is left exactly as the core produced it. `actual` is None
-/// until the shell has reported an address, in which case the symbolic default
-/// stands, which is the right answer on every boot that got the port it asked
-/// for.
+/// only outside the shell (the gate in src/serverOrigin.js makes a shell
+/// request wait for the address), where the symbolic default IS the address.
 fn rewrite_origin(url: String, actual: Option<String>) -> String {
-    if !url.starts_with(DEFAULT_STREAMING_SERVER_ORIGIN) {
+    let Some(rest) = symbolic_rest(&url) else {
         return url;
-    }
-    // Only a path, query or fragment may follow the origin: a host that merely
-    // starts the same way is a different host.
-    let rest = &url[DEFAULT_STREAMING_SERVER_ORIGIN.len()..];
-    if !(rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
-    {
-        return url;
-    }
+    };
     match actual {
         Some(actual) => {
             let actual = actual.trim_end_matches('/');
@@ -65,9 +67,22 @@ fn rewrite_origin(url: String, actual: Option<String>) -> String {
     }
 }
 
-fn rewrite_streaming_server_url(url: String) -> String {
-    let actual = rillio_streaming_server_url().as_string();
-    rewrite_origin(url, actual)
+/// The url a request really goes to. A symbolic one waits for the shell's
+/// address first (never guessing 11470, which may be another process's port);
+/// a wait that times out fails the request.
+async fn resolve_request_url(url: String) -> Result<String, EnvError> {
+    if symbolic_rest(&url).is_none() {
+        return Ok(url);
+    }
+    let actual = rillio_streaming_server_origin().await.map_err(|error| {
+        EnvError::Fetch(
+            error
+                .dyn_into::<js_sys::Error>()
+                .map(|error| String::from(error.message()))
+                .unwrap_or_else(|_| UNKNOWN_ERROR.to_owned()),
+        )
+    })?;
+    Ok(rewrite_origin(url, actual.as_string()))
 }
 
 #[cfg(test)]
@@ -110,8 +125,20 @@ mod rewrite_origin_tests {
     }
 
     #[test]
+    fn only_a_symbolic_url_waits_for_the_address() {
+        use super::symbolic_rest;
+        assert_eq!(symbolic_rest("http://127.0.0.1:11470/settings"), Some("/settings"));
+        assert_eq!(symbolic_rest("http://127.0.0.1:11470"), Some(""));
+        assert_eq!(symbolic_rest("http://127.0.0.1:11470?x"), Some("?x"));
+        assert_eq!(symbolic_rest("http://127.0.0.1:114700/x"), None);
+        assert_eq!(symbolic_rest("http://127.0.0.1:11470@evil.example/"), None);
+        assert_eq!(symbolic_rest("http://192.168.1.5:11470/settings"), None);
+        assert_eq!(symbolic_rest("https://v3-cinemeta.strem.io/manifest.json"), None);
+    }
+
+    #[test]
     fn leaves_everything_else_alone() {
-        // No address reported yet.
+        // Outside the shell (no address, ever): the setting is the address.
         assert_eq!(
             rewrite_origin("http://127.0.0.1:11470/settings".to_owned(), None),
             "http://127.0.0.1:11470/settings"
@@ -160,19 +187,6 @@ impl Env for WebEnv {
         for<'de> OUT: Deserialize<'de> + 'static,
     {
         let (parts, body) = request.into_parts();
-        let url = rewrite_streaming_server_url(parts.uri.to_string());
-        let method = parts.method.as_str();
-        let headers = {
-            let mut headers = HashMap::new();
-            for (key, value) in parts.headers.iter() {
-                let key = key.as_str().to_owned();
-                let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-                headers.entry(key).or_insert_with(Vec::new).push(value);
-            }
-            <JsValue as JsValueSerdeExt>::from_serde(&headers)
-                .expect("WebEnv::fetch: JsValue from Headers failed to be built")
-        };
-
         let body = match serde_json::to_string(&body) {
             Ok(ref body) if body != "null" && parts.method != Method::GET => {
                 let js_value = JsValue::from_str(body);
@@ -180,17 +194,31 @@ impl Env for WebEnv {
             }
             _ => None,
         };
-        let mut request_options = web_sys::RequestInit::new();
-        request_options
-            .method(method)
-            .headers(&headers)
-            .body(body.as_ref());
-
-        let request = web_sys::Request::new_with_str_and_init(&url, &request_options)
-            .expect("request builder failed");
-
-        let promise = global().fetch_with_request(&request);
         async move {
+            // Resolved BEFORE the request exists: a symbolic url waits here for
+            // the shell's address and is never sent to the symbolic port.
+            let url = resolve_request_url(parts.uri.to_string()).await?;
+            let method = parts.method.as_str();
+            let headers = {
+                let mut headers = HashMap::new();
+                for (key, value) in parts.headers.iter() {
+                    let key = key.as_str().to_owned();
+                    let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                    headers.entry(key).or_insert_with(Vec::new).push(value);
+                }
+                <JsValue as JsValueSerdeExt>::from_serde(&headers)
+                    .expect("WebEnv::fetch: JsValue from Headers failed to be built")
+            };
+            let mut request_options = web_sys::RequestInit::new();
+            request_options
+                .method(method)
+                .headers(&headers)
+                .body(body.as_ref());
+
+            let request = web_sys::Request::new_with_str_and_init(&url, &request_options)
+                .expect("request builder failed");
+
+            let promise = global().fetch_with_request(&request);
             let js_fut = JsFuture::from(promise);
             let resp = js_fut.await.map_err(|error| {
                 tracing::error!(

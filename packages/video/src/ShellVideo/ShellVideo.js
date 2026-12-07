@@ -46,6 +46,9 @@ var stremioToMPVProps = {
     'buffering': 'buffering',
     'buffered': 'demuxer-cache-time',
     'volume': 'volume',
+    // The ceiling mpv holds the volume to (the shell sets it at init); the
+    // slider reads it from here so it can never ask past what mpv accepts.
+    'maxVolume': 'volume-max',
     'muted': 'mute',
     'playbackSpeed': 'speed',
     'audioTracks': 'audioTracks',
@@ -661,6 +664,11 @@ function ShellVideo(options) {
                 onPropChanged('muted');
                 onPropChanged('subtitlesTracks');
                 onPropChanged('selectedSubtitlesTrackId');
+                // The audio list too: the web must not read the previous
+                // file's tracks until mpv reports the next one's (the
+                // series' AI default picks an aid from this list).
+                onPropChanged('audioTracks');
+                onPropChanged('selectedAudioTrackId');
                 onPropChanged('chapters');
                 setBackground(true);
                 break;
