@@ -41,11 +41,14 @@ function fakeMpv() {
     };
 }
 
-// The fixture's tracks as the shipped libmpv lists them (trimmed).
-const trackList = (selectedAid) => [
+// The fixture's tracks as the shipped libmpv lists them (trimmed), plus two
+// subtitle tracks.
+const trackList = (selectedAid, selectedSid = null) => [
     { id: 1, type: 'video', selected: true, codec: 'h264' },
     { id: 1, type: 'audio', lang: 'ita', title: 'Italiano', default: true, selected: selectedAid === 1 },
     { id: 2, type: 'audio', lang: 'eng', title: 'English', default: false, selected: selectedAid === 2 },
+    { id: 1, type: 'sub', lang: 'eng', title: 'English', default: false, selected: selectedSid === 1 },
+    { id: 2, type: 'sub', lang: 'jpn', title: 'Japanese', default: false, selected: selectedSid === 2 },
 ];
 
 global.window = global.window || {};
@@ -62,6 +65,8 @@ function build(mpv) {
     video.on('propChanged', (name, value) => { state[name] = value; });
     video.dispatch({ type: 'observeProp', propName: 'selectedAudioTrackId' });
     video.dispatch({ type: 'observeProp', propName: 'audioTracks' });
+    video.dispatch({ type: 'observeProp', propName: 'selectedSubtitlesTrackId' });
+    video.dispatch({ type: 'observeProp', propName: 'subtitlesTracks' });
     return { video, state };
 }
 
@@ -139,4 +144,53 @@ test('no audio selected (aid=no) reads as no track', async () => {
     mpv.report('track-list', trackList(null));
     mpv.report('aid', 'no');
     expect(state.selectedAudioTrackId).toBe(null);
+});
+
+// Subtitles have the same two faults: the list's `mode` compared mpv's number
+// with an EMBEDDED_n id (never "showing"), and the shown track came from the
+// observed `sid`, which mpv drops when it did not change. The web resets its
+// copy on unload, and a sid that ends up where it was (the load's `sid no`
+// and the series' choice coalesced between two observer passes, or a new
+// visit on the same file) leaves it null while that track shows.
+const showsSub = (mpv, sid) => {
+    mpv.report('track-list', trackList(2, sid));
+    mpv.report('sid', sid === null ? false : sid);
+};
+
+test('the subtitle list marks the shown track, and a switch moves the mark and the id', async () => {
+    const mpv = fakeMpv();
+    const { video, state } = build(mpv);
+    load(video);
+    await flush();
+    showsSub(mpv, 2);
+    expect(state.selectedSubtitlesTrackId).toBe('EMBEDDED_2');
+    expect(state.subtitlesTracks.map((t) => [t.id, t.mode])).toEqual([['EMBEDDED_1', 'disabled'], ['EMBEDDED_2', 'showing']]);
+    showsSub(mpv, 1);
+    expect(state.selectedSubtitlesTrackId).toBe('EMBEDDED_1');
+    expect(state.subtitlesTracks.map((t) => [t.id, t.mode])).toEqual([['EMBEDDED_1', 'showing'], ['EMBEDDED_2', 'disabled']]);
+});
+
+test('the shown subtitle track is known again when the same file loads a second time', async () => {
+    const mpv = fakeMpv();
+    const { video, state } = build(mpv);
+    load(video);
+    await flush();
+    showsSub(mpv, 2);
+    load(video);
+    stops(mpv);
+    await flush();
+    expect(state.selectedSubtitlesTrackId).toBe(null);
+    showsSub(mpv, 2);
+    expect(state.selectedSubtitlesTrackId).toBe('EMBEDDED_2');
+});
+
+test('subtitles off (sid=no) reads as no track, every track disabled', async () => {
+    const mpv = fakeMpv();
+    const { video, state } = build(mpv);
+    load(video);
+    await flush();
+    showsSub(mpv, 1);
+    showsSub(mpv, null);
+    expect(state.selectedSubtitlesTrackId).toBe(null);
+    expect(state.subtitlesTracks.map((t) => t.mode)).toEqual(['disabled', 'disabled']);
 });

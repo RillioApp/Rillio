@@ -30,9 +30,9 @@ var OBSERVED_PROPS = [
     'time-pos', 'volume', 'volume-max', 'pause', 'seeking', 'eof-reached',
     'duration', 'metadata', 'video-params', 'track-list', 'chapter-list',
     'paused-for-cache', 'cache-buffering-state', 'demuxer-cache-time',
-    // No 'aid': the playing audio track is track-list's selected entry
-    // (ShellVideo says why).
-    'vid', 'sid', 'sub-scale', 'sub-pos', 'sub-delay', 'audio-delay', 'speed',
+    // No 'aid' or 'sid': the playing audio and subtitle tracks are
+    // track-list's selected entries (ShellVideo `embeddedTracks` says why).
+    'vid', 'sub-scale', 'sub-pos', 'sub-delay', 'audio-delay', 'speed',
     'mpv-version', 'ffmpeg-version',
 ];
 

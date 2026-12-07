@@ -42,6 +42,36 @@ function bytePlaneUrl(stream) {
     return 'rillio://' + infoHash + '/' + fileIdx;
 }
 
+// One kind of track from mpv's `track-list` (`type`: 'audio' or 'sub'), and
+// the one playing. `track-list` is reported on every load (it empties on
+// stop) and on every switch (mpv player/command.c: MP_EVENT_TRACK_SWITCHED
+// notifies "track-list"), and its `selected` entry is the one source of which
+// track plays; each track's `mode` follows that same entry. `describe(x,
+// index)` gives what differs per kind (lang, and for subtitles title/SDH).
+function embeddedTracks(trackList, type, describe) {
+    var entries = trackList.filter(function(x) { return x.type === type; });
+    var playing = entries.find(function(x) { return x.selected === true; });
+    return {
+        selectedId: playing ? 'EMBEDDED_' + playing.id : null,
+        tracks: entries.map(function(x, index) {
+            return Object.assign({
+                id: 'EMBEDDED_' + x.id,
+                label: x.title === undefined || x.lang === undefined ? '' : x.title || x.lang,
+                origin: 'EMBEDDED',
+                embedded: true,
+                // `forced` / `default` ride along for the smart track
+                // selector: forced tracks are partial translations (signs,
+                // alien dialogue) that must not win normal selection but
+                // SHOULD win when the audio language matches the viewer's
+                // subtitle language.
+                forced: x.forced === true,
+                default: x['default'] === true,
+                mode: x === playing ? 'showing' : 'disabled',
+            }, describe(x, index));
+        }),
+    };
+}
+
 var stremioToMPVProps = {
     'loaded': 'loaded',
     'stream': null,
@@ -239,16 +269,16 @@ function ShellVideo(options) {
                 onPropChanged('buffered');
                 break;
             }
-            // The playing audio track is read from `track-list` below, never
-            // from `aid`: mpv reports an observed property only when it
-            // changes, and the web sets `aid` itself (which sets mpv's
-            // option), so the next file of the same layout keeps the same aid
-            // and mpv says nothing. The web's copy, reset on unload, then
-            // stayed null while that track played ("No audio track is
-            // selected"; tests/shellVideoAudioTrack.spec.js).
+            // The playing audio and subtitle tracks are read from
+            // `track-list` below, never from `aid` / `sid`: mpv reports an
+            // observed property only when it changes, and the web sets both
+            // itself (which sets mpv's option), so the next file of the same
+            // layout keeps the same id and mpv says nothing. The web's copy,
+            // reset on unload, then stayed null while that track played ("No
+            // audio track is selected"; tests/shellVideoAudioTrack.spec.js).
             case 'aid':
-                return;
             case 'sid':
+                return;
             case 'vid': {
                 props[args.name] = embeddedProp(args);
                 break;
@@ -273,55 +303,33 @@ function ShellVideo(options) {
             // In that case onPropChanged() is manually invoked as track-list contains all
             // the tracks but we have different event for each track type
             case 'track-list': {
-                // `forced` / `default` ride along for the smart track selector:
-                // forced tracks are partial translations (signs, alien dialogue)
-                // that must not win normal selection but SHOULD win when the
-                // audio language matches the viewer's subtitle language.
-                // `track-list` is reported on every load (it empties on stop)
-                // and on every switch, and names the selected track: the one
-                // source of which audio track is playing.
-                var audio = args.data.filter(function(x) { return x.type === 'audio'; });
-                var playingAudio = audio.find(function(x) { return x.selected === true; });
-                props.aid = playingAudio ? 'EMBEDDED_' + playingAudio.id : null;
-                props.audioTracks = audio
-                    .map(function(x, index) {
-                        return {
-                            id: 'EMBEDDED_' + x.id,
-                            lang: x.lang === undefined ? 'Track' + (index + 1) : x.lang,
-                            label: x.title === undefined || x.lang === undefined ? '' : x.title || x.lang,
-                            origin: 'EMBEDDED',
-                            embedded: true,
-                            forced: x.forced === true,
-                            default: x['default'] === true,
-                            mode: x === playingAudio ? 'showing' : 'disabled',
-                        };
-                    });
+                // The tracks and the playing one of each kind, from the one
+                // source (embeddedTracks says why).
+                var audio = embeddedTracks(args.data, 'audio', function(x, index) {
+                    return { lang: x.lang === undefined ? 'Track' + (index + 1) : x.lang };
+                });
+                props.aid = audio.selectedId;
+                props.audioTracks = audio.tracks;
                 onPropChanged('audioTracks');
                 onPropChanged('selectedAudioTrackId');
 
-                props.subtitlesTracks = args.data
-                    .filter(function(x) { return x.type === 'sub'; })
-                    .map(function(x, index) {
-                        return {
-                            id: 'EMBEDDED_' + x.id,
-                            lang: x.lang === undefined ? 'Track ' + (index + 1) : x.lang,
-                            label: x.title === undefined || x.lang === undefined ? '' : x.title || x.lang,
-                            origin: 'EMBEDDED',
-                            embedded: true,
-                            forced: x.forced === true,
-                            default: x['default'] === true,
-                            // The raw title and the SDH flag (mpv >= 0.37)
-                            // describe the track for the per-series subtitle
-                            // choice (routes/Player/subtitleChoice.js): the
-                            // label above is empty for a track with no
-                            // language, which is exactly when the title is
-                            // all there is to match on.
-                            title: typeof x.title === 'string' ? x.title : null,
-                            hearingImpaired: x['hearing-impaired'] === true,
-                            mode: x.id === props.sid ? 'showing' : 'disabled',
-                        };
-                    });
+                var subtitles = embeddedTracks(args.data, 'sub', function(x, index) {
+                    return {
+                        lang: x.lang === undefined ? 'Track ' + (index + 1) : x.lang,
+                        // The raw title and the SDH flag (mpv >= 0.37)
+                        // describe the track for the per-series subtitle
+                        // choice (routes/Player/subtitleChoice.js): the
+                        // label is empty for a track with no language,
+                        // which is exactly when the title is all there is
+                        // to match on.
+                        title: typeof x.title === 'string' ? x.title : null,
+                        hearingImpaired: x['hearing-impaired'] === true,
+                    };
+                });
+                props.sid = subtitles.selectedId;
+                props.subtitlesTracks = subtitles.tracks;
                 onPropChanged('subtitlesTracks');
+                onPropChanged('selectedSubtitlesTrackId');
                 break;
             }
             // Chapters power the skip-intro pill (a chapter named "Opening"/
