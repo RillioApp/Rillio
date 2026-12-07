@@ -154,8 +154,13 @@ const useSubtitles = ({
     const variantSegments = useRef<Map<number, Map<number, GeneratedSentence>>>(new Map());
     const variantLang = useRef<Map<number, string>>(new Map());
     // The viewer's AI subtitle layout (common/subtitleLayoutPrefs), kept
-    // current by its change events below.
-    const subtitleLayoutRef = useRef<SubtitleLayout>(getSubtitleLayout());
+    // current by its change events below. Read once, on the first render:
+    // `useRef(getSubtitleLayout())` read the stored prefs on every render
+    // and threw the value away.
+    const subtitleLayoutRef = useRef<SubtitleLayout | null>(null);
+    if (subtitleLayoutRef.current === null) {
+        subtitleLayoutRef.current = getSubtitleLayout();
+    }
     // The box on screen the AI track is laid out to (see its effect below).
     const fitRef = useRef<BoxFit | null>(null);
     // Each variant's laid-out sentences, reused by the next layout.
