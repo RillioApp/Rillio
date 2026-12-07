@@ -239,7 +239,15 @@ function ShellVideo(options) {
                 onPropChanged('buffered');
                 break;
             }
+            // The playing audio track is read from `track-list` below, never
+            // from `aid`: mpv reports an observed property only when it
+            // changes, and the web sets `aid` itself (which sets mpv's
+            // option), so the next file of the same layout keeps the same aid
+            // and mpv says nothing. The web's copy, reset on unload, then
+            // stayed null while that track played ("No audio track is
+            // selected"; tests/shellVideoAudioTrack.spec.js).
             case 'aid':
+                return;
             case 'sid':
             case 'vid': {
                 props[args.name] = embeddedProp(args);
@@ -269,7 +277,13 @@ function ShellVideo(options) {
                 // forced tracks are partial translations (signs, alien dialogue)
                 // that must not win normal selection but SHOULD win when the
                 // audio language matches the viewer's subtitle language.
-                props.audioTracks = args.data.filter(function(x) { return x.type === 'audio'; })
+                // `track-list` is reported on every load (it empties on stop)
+                // and on every switch, and names the selected track: the one
+                // source of which audio track is playing.
+                var audio = args.data.filter(function(x) { return x.type === 'audio'; });
+                var playingAudio = audio.find(function(x) { return x.selected === true; });
+                props.aid = playingAudio ? 'EMBEDDED_' + playingAudio.id : null;
+                props.audioTracks = audio
                     .map(function(x, index) {
                         return {
                             id: 'EMBEDDED_' + x.id,
@@ -279,10 +293,11 @@ function ShellVideo(options) {
                             embedded: true,
                             forced: x.forced === true,
                             default: x['default'] === true,
-                            mode: x.id === props.aid ? 'showing' : 'disabled',
+                            mode: x === playingAudio ? 'showing' : 'disabled',
                         };
                     });
                 onPropChanged('audioTracks');
+                onPropChanged('selectedAudioTrackId');
 
                 props.subtitlesTracks = args.data
                     .filter(function(x) { return x.type === 'sub'; })

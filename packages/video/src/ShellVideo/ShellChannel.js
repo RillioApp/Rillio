@@ -27,7 +27,9 @@ var OBSERVED_PROPS = [
     'time-pos', 'volume', 'volume-max', 'pause', 'seeking', 'eof-reached',
     'duration', 'metadata', 'video-params', 'track-list', 'chapter-list',
     'paused-for-cache', 'cache-buffering-state', 'demuxer-cache-time',
-    'aid', 'vid', 'sid', 'sub-scale', 'sub-pos', 'sub-delay', 'audio-delay', 'speed',
+    // No 'aid': the playing audio track is track-list's selected entry
+    // (ShellVideo says why).
+    'vid', 'sid', 'sub-scale', 'sub-pos', 'sub-delay', 'audio-delay', 'speed',
     'mpv-version', 'ffmpeg-version',
 ];
 
