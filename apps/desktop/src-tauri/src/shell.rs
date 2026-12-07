@@ -437,6 +437,14 @@ const MPV_SETPROP_ALLOWLIST: &[&str] = &[
 pub(crate) const TONE_MAPPING_OPTIONS: [(&str, &str); 2] =
     [("hdr-compute-peak", "yes"), ("tone-mapping", "bt.2446a")];
 
+/// The loudest the player goes, in mpv's percent (100 = unchanged). mpv's own
+/// default `volume-max` is 130 while the web slider offered 200, so a slide to
+/// the top was refused by mpv and the echoed volume snapped the thumb back.
+/// This is the ONE owner of the bound: set on mpv at init, and the web reads
+/// it back from mpv (`volume-max`, observed by ShellChannel) rather than
+/// holding a number of its own.
+pub(crate) const VOLUME_MAX: u32 = 200;
+
 /// What [`shell_init`] returns to the web client's `useShell`.
 #[derive(Serialize)]
 pub struct ShellInit {
@@ -613,6 +621,11 @@ impl Controller {
             if let Err(e) = mpv.set_option(name, value) {
                 tracing::warn!("mpv: option {name}={value} not applied: {e}");
             }
+        }
+        // The volume ceiling (see VOLUME_MAX). If mpv refused it, the web still
+        // reads mpv's own volume-max, so the slider and mpv cannot disagree.
+        if let Err(e) = mpv.set_option("volume-max", &VOLUME_MAX.to_string()) {
+            tracing::warn!("mpv: option volume-max={VOLUME_MAX} not applied: {e}");
         }
         // Windows-only: HDR passthrough into the DWM-composited window,
         // diagnosed 2026-07-12 on a Windows-HDR desktop.
@@ -2117,6 +2130,14 @@ mod tests {
                 "loadfile should reject {bad:?}"
             );
         }
+    }
+
+    /// volume-max is the shell's to set (at init), never the web's: the web
+    /// only observes it, so it stays off the set allowlist.
+    #[test]
+    fn the_volume_ceiling_is_the_shells_alone() {
+        assert!(check_mpv_setprop("volume-max").is_err());
+        assert!(VOLUME_MAX > 100, "the slider's boost band needs a ceiling above 100");
     }
 
     /// Every property ShellVideo actually sets over the bridge must pass.

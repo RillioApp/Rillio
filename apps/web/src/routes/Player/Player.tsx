@@ -53,6 +53,7 @@ import Indicator from './Indicator/Indicator';
 import useMediaSession from './useMediaSession';
 
 const { trackLanguage, audioLanguageRecord, readAudioLanguage } = require('./subtitleChoice');
+const { volumeMax } = require('./volumeMax');
 const { autoPlayLink, carryHistoryState } = require('rillio/common/episodeAutoPlay');
 
 // The Google Cast SDK loads globally via a script tag; it is untyped here.
@@ -641,9 +642,9 @@ const Player = () => {
 
     const onVolumeUp = React.useCallback(() => {
         if (!menusOpen && !nextVideoPopupOpen && video.state.volume !== null) {
-            onVolumeChangeRequested(Math.min(video.state.volume + 5, 200));
+            onVolumeChangeRequested(Math.min(video.state.volume + 5, volumeMax(video.state.maxVolume)));
         }
-    }, [menusOpen, nextVideoPopupOpen, video.state.volume]);
+    }, [menusOpen, nextVideoPopupOpen, video.state.volume, video.state.maxVolume]);
 
     const onVolumeDown = React.useCallback(() => {
         if (!menusOpen && !nextVideoPopupOpen && video.state.volume !== null) {
@@ -914,10 +915,10 @@ const Player = () => {
 
     onShortcut('volume', (combo: number) => {
         if (video.state.volume !== null) {
-            const volume = combo === 0 ? Math.min(video.state.volume + 5, 200) : Math.max(video.state.volume - 5, 0);
+            const volume = combo === 0 ? Math.min(video.state.volume + 5, volumeMax(video.state.maxVolume)) : Math.max(video.state.volume - 5, 0);
             onVolumeChangeRequested(volume);
         }
-    }, [video.state.volume], !menusOpen);
+    }, [video.state.volume, video.state.maxVolume], !menusOpen);
 
     onShortcut('audioMenu', () => {
         closeMenus();
@@ -1185,6 +1186,7 @@ const Player = () => {
                     <VolumeChangeIndicator
                         muted={video.state.muted}
                         volume={video.state.volume}
+                        maxVolume={video.state.maxVolume}
                     />
                     :
                     null
@@ -1233,6 +1235,7 @@ const Player = () => {
                 duration={video.state.duration}
                 buffered={video.state.buffered}
                 volume={video.state.volume}
+                maxVolume={video.state.maxVolume}
                 muted={video.state.muted}
                 playbackSpeed={video.state.playbackSpeed}
                 subtitlesTracks={allSubtitleTracks}

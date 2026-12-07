@@ -46,6 +46,8 @@ type Props = {
     duration?: number | null;
     buffered?: number;
     volume?: number | null;
+    // The player's own ceiling (mpv's volume-max in the shell), null if none.
+    maxVolume?: number | null;
     muted?: boolean | null;
     playbackSpeed?: number | null;
     subtitlesTracks?: unknown[];
@@ -85,6 +87,7 @@ const ControlBar = forwardRef<HTMLDivElement, Props>(function ControlBar({
     duration,
     buffered,
     volume,
+    maxVolume,
     muted,
     playbackSpeed,
     subtitlesTracks,
@@ -244,6 +247,7 @@ const ControlBar = forwardRef<HTMLDivElement, Props>(function ControlBar({
                             <VolumeSlider
                                 className={'mr-2 h-10 w-36 flex-none [--thumb-size:0.9rem] [--track-size:0.3rem]'}
                                 volume={volume ?? null}
+                                maxVolume={maxVolume ?? null}
                                 muted={muted ?? undefined}
                                 onVolumeChangeRequested={onVolumeChangeRequested}
                             />

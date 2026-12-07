@@ -46,6 +46,9 @@ var stremioToMPVProps = {
     'buffering': 'buffering',
     'buffered': 'demuxer-cache-time',
     'volume': 'volume',
+    // The ceiling mpv holds the volume to (the shell sets it at init); the
+    // slider reads it from here so it can never ask past what mpv accepts.
+    'maxVolume': 'volume-max',
     'muted': 'mute',
     'playbackSpeed': 'speed',
     'audioTracks': 'audioTracks',
