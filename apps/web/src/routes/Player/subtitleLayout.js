@@ -90,6 +90,17 @@ const LONGEST_HANG_MS = 1500;
  * voice ends.
  */
 const SLOWEST_SPEECH_CPS = 2;
+/**
+ * The time a word said at a place speech resumes (an onset) takes, at the
+ * least: the trim keeps the speech span this long past the last onset, so
+ * that word is up before its lead-out starts (review round 3: 哇！ ended on
+ * its onset and had only the lead-out). Measured on the same two films:
+ * the sentences of one word (Latin) or at most three letters (Japanese)
+ * the dialogue audio confirms as voiced, 52 of them, take 330 ms from their
+ * start to their last voiced moment at the 10th percentile (median 650; the
+ * shortest are あ。 210 and Ah. 230).
+ */
+const SHORTEST_WORD_MS = 330;
 /** A gap to the next cue shorter than this is closed to the minimum gap (Netflix). */
 const CHAIN_UNDER_MS = 500;
 /** The minimum gap is two frames; 24 fps (83 ms) when the frame rate is unknown. */
@@ -506,9 +517,11 @@ const layoutSentence = (input, settings, language, fit) => {
     // display estimate, and changing it must not need recognition again.
     const longestSayMs = Math.round(sentence.width(0, sentence.tokens.length) / (SLOWEST_SPEECH_CPS * script.readingScale) * 1000);
     const heardEndMs = Math.max(input.endMs, startMs);
-    // Speech resuming inside the span is speech: never trimmed before it.
-    const lastOnsetMs = Math.max(startMs, ...input.onsets.filter((onset) => onset < heardEndMs));
-    let endMs = Math.min(heardEndMs, Math.max(startMs + longestSayMs, lastOnsetMs));
+    // Speech resuming inside the span is speech: never trimmed before the
+    // word said there is (SHORTEST_WORD_MS after the last onset).
+    const onsets = input.onsets.filter((onset) => onset > startMs && onset < heardEndMs);
+    const lastWordEndMs = onsets.length === 0 ? startMs : Math.max(...onsets) + SHORTEST_WORD_MS;
+    let endMs = Math.min(heardEndMs, Math.max(startMs + longestSayMs, lastWordEndMs));
     let parts = splitSentence(sentence, endMs - startMs, limits);
     // A sentence too long for one cue heard in (almost) no time: its parts
     // would follow one another 1 ms apart, each up for 1 ms (review round

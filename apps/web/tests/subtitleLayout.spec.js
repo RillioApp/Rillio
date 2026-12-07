@@ -293,11 +293,22 @@ describe('subtitle layout: durations', () => {
         // Review round 2: the trim cut cues while the voice was still going.
         // Speech resumed 5 s in: it is still speech there, so the line stays
         // until 500 ms after that.
+        // (The word said there takes the shortest word time, 330 ms, then
+        // the 500 ms lead-out.)
         const [resumed] = lay([sentence(10000, 21400, 'Yeah.', [15000])]);
-        expect(resumed.endMs).toBe(15500);
+        expect(resumed.endMs).toBe(15000 + 330 + 500);
         // Tomb Raider, 透明な世界に。: speech resumes 5.8 s into a 6.1 s span.
         const [japanese] = lay([sentence(1311830, 1317950, '透明な世界に。', [1316250, 1316710, 1317630])], {}, { language: 'ja' });
         expect(japanese.endMs).toBeGreaterThanOrEqual(1317630 + 500);
+    });
+
+    it('keeps the word said at the last onset up for the time a short word takes, then the lead-out', () => {
+        // Review round 3: the trim could end exactly on the last onset, so
+        // 哇！ (Tomb Raider, speech resuming 2.94 s in) had only the 500 ms
+        // lead-out for its word. The shortest one-word delivery heard in
+        // the replayed films (10th percentile) is 330 ms.
+        const [wow] = lay([sentence(0, 5000, '哇！', [2940])], {}, { language: 'ja' });
+        expect(wow.endMs).toBe(2940 + 330 + 500);
     });
 
     it('does not trim a short word drawn out at the slowest delivery heard in the films', () => {
