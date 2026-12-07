@@ -22,7 +22,9 @@ const { rulesFor } = require('../src/routes/Player/subtitleLayoutRules');
 
 const GAP_MS = 83;
 
-const sentence = (startMs, endMs, text, onsets = []) => ({ startMs, endMs, text, onsets });
+const sentence = (startMs, endMs, text, onsets = [], filler = false) => ({ startMs, endMs, text, onsets, filler });
+// A sentence the shell marked fillers alone (transcribe.rs `Sentence::filler`).
+const fillerSentence = (startMs, endMs, text) => sentence(startMs, endMs, text, [], true);
 const lay = (sentences, settings = {}, options = {}) =>
     layoutTrack(sentences, { ...DEFAULT_LAYOUT, ...settings }, { language: 'en', ...options });
 const linesOf = (cues) => cues.flatMap((cue) => cue.text.split('\n'));
@@ -535,10 +537,12 @@ describe('subtitle layout: any input comes out in order', () => {
         const error = jest.spyOn(console, 'error').mockImplementation(() => {});
         try {
             const dropped = [];
-            const bad = { startMs: Number.NaN, endMs: 2000, text: 'Broken.', onsets: [] };
-            const cues = lay([sentence(0, 1500, 'Before it.'), bad, sentence(3000, 4500, 'After it.'), null], {}, { onDropped: (s) => dropped.push(s) });
+            const bad = { startMs: Number.NaN, endMs: 2000, text: 'Broken.', onsets: [], filler: false };
+            // Unmarked: whether it is fillers alone is not known, so it is not guessed.
+            const unmarked = { startMs: 2000, endMs: 2500, text: 'Unmarked.', onsets: [] };
+            const cues = lay([sentence(0, 1500, 'Before it.'), bad, unmarked, sentence(3000, 4500, 'After it.'), null], {}, { onDropped: (s) => dropped.push(s) });
             expect(cues.map((cue) => cue.text)).toEqual(['Before it.', 'After it.']);
-            expect(dropped).toEqual([bad, null]);
+            expect(dropped).toEqual([bad, unmarked, null]);
             expect(error).toHaveBeenCalledWith(expect.stringMatching(/dropped a malformed sentence.*Broken\./));
         } finally {
             error.mockRestore();
@@ -612,6 +616,88 @@ describe('subtitle layout: the viewer\'s settings', () => {
         expect(() => lay([], { readingSpeed: 'warp' })).toThrow(/reading speed/);
         expect(() => lay([], { lineLength: 80 })).toThrow(/line length/);
         expect(() => lay([], { lines: 3 })).toThrow(/lines/);
+        expect(() => lay([], { showFillers: 'yes' })).toThrow(/fillers/);
+        expect(() => lay([], { showFillers: undefined })).toThrow(/fillers/);
+    });
+});
+
+// Michael 2026-12-08: "Show sounds like hmm and uh", on by default. The
+// shell marks each sentence that is fillers alone (fillers.rs); the layout
+// leaves the marked ones out when the setting is off, before anything is
+// timed or merged, so the track is laid out as if they were never heard.
+describe('subtitle layout: sounds like hmm and uh', () => {
+    const track = [
+        sentence(0, 2000, 'Where are you going?'),
+        fillerSentence(5000, 5400, 'Hmm.'),
+        sentence(9000, 10500, 'Over there.'),
+    ];
+    const texts = (cues) => cues.map((cue) => cue.text);
+
+    it('shows them by default, and hides them when the viewer turns them off', () => {
+        expect(DEFAULT_LAYOUT.showFillers).toBe(true);
+        expect(texts(lay(track))).toEqual(['Where are you going?', 'Hmm.', 'Over there.']);
+        expect(texts(lay(track, { showFillers: false }))).toEqual(['Where are you going?', 'Over there.']);
+    });
+
+    it('lays the track out, when they are hidden, exactly as if they were never heard', () => {
+        // Said inside the line before it: shown, it cuts that line's speech
+        // short; hidden, it must not.
+        const inside = [
+            sentence(0, 3000, 'We should leave after lunch today.'),
+            fillerSentence(1500, 1800, 'Uh.'),
+            sentence(3200, 4000, 'Fine.'),
+        ];
+        const without = inside.filter((s) => !s.filler);
+        expect(lay(inside, { showFillers: false })).toEqual(lay(without));
+        expect(lay(inside)).not.toEqual(lay(without));
+    });
+
+    it('merges a shown filler with a neighbour under the 833 ms floor, and never a hidden one', () => {
+        // "Go." could be up 517 ms before "Hmm." comes: shown, the two share
+        // a cue (like "Eh. Oh." in the durations above).
+        const close = [sentence(0, 300, 'Go.'), fillerSentence(600, 900, 'Hmm.'), sentence(5000, 5300, 'Ah.')];
+        expect(lay(close)).toEqual([
+            { startMs: 0, endMs: 1400, text: 'Go. Hmm.' },
+            { startMs: 5000, endMs: 5000 + MIN_CUE_MS, text: 'Ah.' },
+        ]);
+        // Hidden: "Go." stands alone, up its full second, and no cue holds "Hmm.".
+        const hidden = lay(close, { showFillers: false });
+        expect(hidden).toEqual([
+            { startMs: 0, endMs: MIN_CUE_MS, text: 'Go.' },
+            { startMs: 5000, endMs: 5000 + MIN_CUE_MS, text: 'Ah.' },
+        ]);
+        // A filler first, a real line right after it: the same both ways round.
+        const before = [fillerSentence(0, 300, 'Uh.'), sentence(600, 900, 'Go.')];
+        expect(texts(lay(before))).toEqual(['Uh. Go.']);
+        expect(lay(before, { showFillers: false })).toEqual([{ startMs: 600, endMs: 600 + MIN_CUE_MS, text: 'Go.' }]);
+        for (const cue of lay([...close, ...before.map((s) => ({ ...s, startMs: s.startMs + 20000, endMs: s.endMs + 20000 }))], { showFillers: false })) {
+            expect(cue.text).not.toMatch(/Hmm|Uh/);
+        }
+    });
+
+    it('a line with words in it is never hidden, whatever it starts with', () => {
+        const cues = lay([sentence(0, 1500, 'Oh. Okay.'), sentence(3000, 4000, 'Mm-hmm.')], { showFillers: false });
+        expect(texts(cues)).toEqual(['Oh. Okay.', 'Mm-hmm.']);
+    });
+
+    it('toggled live on one cache, each layout is the one it would be fresh', () => {
+        // The player keeps one cache per track and lays it out again on the
+        // change event (useSubtitles, onSubtitleLayoutChange).
+        const { createLayoutCache } = require('../src/routes/Player/subtitleLayout');
+        const cache = createLayoutCache();
+        for (const showFillers of [true, false, true, false]) {
+            expect(lay(track, { showFillers }, { cache })).toEqual(lay(track, { showFillers }));
+        }
+    });
+
+    it('starts the cache over when the setting changes', () => {
+        const { createLayoutCache } = require('../src/routes/Player/subtitleLayout');
+        const cache = createLayoutCache();
+        lay(track, {}, { cache });
+        const kept = new Map(cache.parts);
+        lay(track, { showFillers: false }, { cache });
+        expect(cache.context.settings.showFillers).toBe(false);
+        for (const [key, parts] of cache.parts) expect(kept.get(key)).not.toBe(parts);
     });
 });
 

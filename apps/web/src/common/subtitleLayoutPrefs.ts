@@ -1,7 +1,8 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-// The viewer's AI subtitle layout: reading speed, line length and how many
-// lines (Settings > Player > Subtitles). Stored like the auto-pick preference
+// The viewer's AI subtitle layout: reading speed, line length, how many
+// lines and whether sounds like "hmm" are shown (Settings > Player >
+// Subtitles). Stored like the auto-pick preference
 // (common/autoPickPrefs): per profile, via common/profileStorage, because the
 // core settings schema is fixed in Rust (crates/core) and this is a web-only
 // preference. What each value means, and which values exist, is the layout
@@ -26,13 +27,14 @@ const { READING_SPEEDS, LINE_LENGTH, LINE_COUNTS, DEFAULT_LAYOUT } = require('ri
 };
 
 export type ReadingSpeed = 'slow' | 'standard' | 'fast';
-export type SubtitleLayout = { readingSpeed: ReadingSpeed, lineLength: number, lines: number };
+export type SubtitleLayout = { readingSpeed: ReadingSpeed, lineLength: number, lines: number, showFillers: boolean };
 type Name = keyof SubtitleLayout;
 
 const KEYS: Record<Name, string> = {
     readingSpeed: 'rillio.subtitleLayout.readingSpeed',
     lineLength: 'rillio.subtitleLayout.lineLength',
     lines: 'rillio.subtitleLayout.lines',
+    showFillers: 'rillio.subtitleLayout.showFillers',
 };
 
 /** Every key this module writes (Clear data removes them with the others). */
@@ -49,6 +51,7 @@ const PARSE: { [N in Name]: (stored: string) => SubtitleLayout[N] | null } = {
         const value = Number(stored);
         return /^\d+$/.test(stored) && LINE_COUNTS.includes(value) ? value : null;
     },
+    showFillers: (stored) => (stored === 'true' ? true : stored === 'false' ? false : null),
 };
 
 const read = <N extends Name>(name: N): SubtitleLayout[N] => {
@@ -72,6 +75,7 @@ export const getSubtitleLayout = (): SubtitleLayout => ({
     readingSpeed: read('readingSpeed'),
     lineLength: read('lineLength'),
     lines: read('lines'),
+    showFillers: read('showFillers'),
 });
 
 const listeners = new Set<(layout: SubtitleLayout) => void>();

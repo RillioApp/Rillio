@@ -333,6 +333,10 @@ const usePlayerOptions = (profile: Profile) => {
         value: `${subtitleLayout.lines}`,
         onSelect: (value: string) => saveSubtitleLayout('lines', parseInt(value, 10)),
     }), [saveSubtitleLayout, subtitleLayout.lines, t]);
+    const aiSubtitlesFillersToggle = useMemo(() => ({
+        checked: subtitleLayout.showFillers,
+        onClick: () => saveSubtitleLayout('showFillers', !subtitleLayout.showFillers),
+    }), [saveSubtitleLayout, subtitleLayout.showFillers]);
 
     const playInBackgroundToggle = useMemo(() => ({
         checked: profile.settings.playInBackground,
@@ -448,6 +452,7 @@ const usePlayerOptions = (profile: Profile) => {
         aiSubtitlesReadingSpeedSelect,
         aiSubtitlesLineLengthSelect,
         aiSubtitlesLinesSelect,
+        aiSubtitlesFillersToggle,
         playInBackgroundToggle,
         hardwareDecodingToggle,
         gpuVideoProcessingToggle,

@@ -53,7 +53,12 @@ const LINE_LENGTH = Object.freeze({ min: 32, max: 50 });
 const LINE_COUNTS = Object.freeze([1, 2]);
 /** The standard Latin line (Netflix English), the default line length. */
 const STANDARD_LINE = 42;
-const DEFAULT_LAYOUT = Object.freeze({ readingSpeed: 'standard', lineLength: STANDARD_LINE, lines: 2 });
+/**
+ * `showFillers`: whether sentences the shell marked fillers alone ("Hmm.",
+ * "嗯。", transcribe.rs `Sentence::filler`, fillers.rs) are shown. On by
+ * default (Michael 2026-12-08: "Show sounds like hmm and uh").
+ */
+const DEFAULT_LAYOUT = Object.freeze({ readingSpeed: 'standard', lineLength: STANDARD_LINE, lines: 2, showFillers: true });
 
 /** Never longer on screen (Netflix, Prime Video, ESIST). */
 const MAX_CUE_MS = 7000;
@@ -212,6 +217,9 @@ const checkSettings = (settings) => {
     if (!LINE_COUNTS.includes(lines)) {
         throw new Error(`subtitleLayout: ${JSON.stringify(lines)} lines is not one of ${LINE_COUNTS.join(', ')}`);
     }
+    if (typeof settings.showFillers !== 'boolean') {
+        throw new Error(`subtitleLayout: show fillers ${JSON.stringify(settings.showFillers)} is not true or false`);
+    }
 };
 
 // The box on screen: the width a line may take and the cue's font to
@@ -224,8 +232,10 @@ const checkFit = (fit) => {
     return fit;
 };
 
+// `filler` is required: a sentence without the mark is not guessed at.
 const isSentence = (sentence) => Boolean(sentence) && isTime(sentence.startMs) && isTime(sentence.endMs) &&
-    isString(sentence.text) && Array.isArray(sentence.onsets) && sentence.onsets.every(isTime);
+    isString(sentence.text) && Array.isArray(sentence.onsets) && sentence.onsets.every(isTime) &&
+    typeof sentence.filler === 'boolean';
 
 /**
  * The script a sentence is laid out in (SCRIPTS' keys): a track whose
@@ -611,9 +621,9 @@ const mergeParts = (a, b) => {
 
 /**
  * The cues of a whole AI track.
- * @param {Iterable<{ startMs: number, endMs: number, text: string, onsets: number[] }>} sentences
+ * @param {Iterable<{ startMs: number, endMs: number, text: string, onsets: number[], filler: boolean }>} sentences
  *   what the shell recognized (transcribe.rs `Sentence`), in any order
- * @param {{ readingSpeed: 'slow' | 'standard' | 'fast', lineLength: number, lines: number }} settings
+ * @param {{ readingSpeed: 'slow' | 'standard' | 'fast', lineLength: number, lines: number, showFillers: boolean }} settings
  * @param {{ language?: string | null, frameRate?: number | null, fit?: { room: number, measure: (text: string) => number } | null, cache?: object | null, onDropped?: (sentence: unknown) => void }} [options]
  *   the language shown (its break rules), the video's frame rate (the gap),
  *   the box on screen: the width a line may take and a text's width in the
@@ -633,8 +643,11 @@ const layoutTrack = (sentences, settings, options = {}) => {
     // `onDropped` for the caller to count and show), and the rest are laid
     // out: one bad sentence must not stop every one after it from showing
     // (review round 4).
+    // Fillers the viewer hides are left out here, before anything is timed or
+    // merged: the track is laid out as if they were never heard, so a hidden
+    // one neither cuts the line before it short nor joins a real line's cue.
     const sorted = [...sentences].filter((sentence) => {
-        if (isSentence(sentence)) return true;
+        if (isSentence(sentence)) return settings.showFillers || !sentence.filler;
         console.error(`subtitleLayout: dropped a malformed sentence: ${JSON.stringify(sentence)}`);
         if (typeof options.onDropped === 'function') options.onDropped(sentence);
         return false;
@@ -720,7 +733,8 @@ const forContext = (cache, context) => {
     const same = known !== null && known.language === context.language && sameFit(known.fit, context.fit) &&
         known.settings.readingSpeed === context.settings.readingSpeed &&
         known.settings.lineLength === context.settings.lineLength &&
-        known.settings.lines === context.settings.lines;
+        known.settings.lines === context.settings.lines &&
+        known.settings.showFillers === context.settings.showFillers;
     if (!same) {
         const fit = context.fit === null ? null : { room: context.fit.room, measure: context.fit.measure };
         cache.context = { language: context.language, fit, settings: { ...context.settings } };

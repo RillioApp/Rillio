@@ -2069,6 +2069,8 @@
 	"SETTINGS_AI_SUBTITLES_LINES": "AI subtitles lines",
 	"SETTINGS_AI_SUBTITLES_LINES_ONE": "One line",
 	"SETTINGS_AI_SUBTITLES_LINES_TWO": "Up to two lines",
+	"SETTINGS_AI_SUBTITLES_FILLERS": "Show sounds like hmm and uh",
+	"SETTINGS_AI_SUBTITLES_FILLERS_DESCRIPTION": "Lines in AI subtitles that are only a sound, like \"hmm\", \"uh\" or \"oh\". Turn off to hide them.",
 	"SETTINGS_AI_SUBTITLES_SAVE_FAILED": "Couldn't save this setting. It is unchanged.",
 	"PRELOAD_EPISODE_LABEL": "Episode {{number}}",
 	"PRELOAD_STARTED_TOAST": "Preloading {{episode}}",
