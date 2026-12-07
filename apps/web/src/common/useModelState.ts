@@ -4,7 +4,7 @@ import * as React from 'react';
 import { deepEqual } from 'fast-equals';
 import { useCore } from 'rillio/core';
 import { useCoreSuspender } from 'rillio/common/CoreSuspender';
-import useRouteFocused from 'rillio/common/useRouteFocused';
+import { useRouteOnTop } from 'rillio/common/useRouteFocused';
 
 // lodash.throttle / lodash.intersection ship no type declarations, so they are
 // kept as untyped `require` (typed `any`) rather than introducing a broken import.
@@ -21,7 +21,12 @@ type ModelStateOptions = {
 
 const useModelState = ({ action, ...args }: ModelStateOptions): any => {
     const core = useCore();
-    const routeFocused = useRouteFocused();
+    // The route being on top, NOT window focus: a view whose window was not
+    // focused when it mounted (or lost focus before its state came back)
+    // never received its model's state. The player then never saw its stream
+    // and never loaded until the window was focused again (0.1.54, "it didn't
+    // load in the first try"; measured in the dev shell, tests/modelStateFocus).
+    const routeFocused = useRouteOnTop();
     const mountedRef = React.useRef(false);
     const [model, timeout, map, deps] = React.useMemo(() => {
         return [args.model, args.timeout, args.map, args.deps] as const;
