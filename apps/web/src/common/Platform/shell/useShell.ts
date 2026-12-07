@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import EventEmitter from 'eventemitter3';
-import { useTauriApi } from './isShell';
+import { useTauriApi, isShell, getTauri } from './isShell';
+const { createShellSend } = require('./shellBridge');
 
 const IPC = globalThis?.chrome?.webview;
 const LEGACY_IPC = globalThis?.qt?.webChannelTransport;
@@ -20,30 +21,20 @@ enum ShellEventType {
     INVOKE_METHOD = 6,
 }
 
-// The Tauri API the bridge sends through, kept by whichever useShell rendered
-// last (they all see the same global). Module state so that the transport
-// below can be ONE object for the app's lifetime.
-let tauriApi: any = null;
-
 const on = (name: string, listener: (arg: any) => void) => events.on(name, listener);
 const off = (name: string, listener: (arg: any) => void) => events.off(name, listener);
-const send = (method: string, ...args: (string | number | object)[]) => {
-    if (tauriApi) {
-        tauriApi.core.invoke('shell_send', { method, args })
-            .catch((e: unknown) => console.error('Shell', 'shell_send failed', method, e));
-        return;
-    }
-
-    try {
-        IPC?.postMessage(JSON.stringify({
-            id: 0,
-            type: ShellEventType.INVOKE_METHOD,
-            args: [method, ...args],
-        }));
-    } catch (e) {
-        console.error('Shell', 'Failed to send event', e);
-    }
-};
+// In the shell every send goes over Tauri's invoke, waiting for the API if a
+// send comes first; never chrome.webview.postMessage, which the shell drops
+// without a word (shellBridge.js says why).
+const send: (method: string, ...args: (string | number | object)[]) => void = createShellSend({
+    inShell: isShell,
+    getApi: getTauri,
+    postMessage: (message: string) => {
+        if (!IPC) throw new Error('no WebView host to post to');
+        IPC.postMessage(message);
+    },
+    onError: (...args: unknown[]) => console.error(...args),
+});
 
 // Stable identity: the shell player owns ONE subscription per transport
 // (packages/video ShellChannel), so every render must hand it the same object.
@@ -76,7 +67,6 @@ const useShell = (): Shell => {
     // isShell(); the global can attach a tick after first render.
     const TAURI = useTauriApi();
     const USE_TAURI = !!TAURI;
-    tauriApi = TAURI || null;
     const [state, setState] = useState<ShellState>({
         initialized: false,
         version: null,
