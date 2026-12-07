@@ -62,6 +62,15 @@ mod model {
         pub progress: Option<f64>,
         pub scheduled: bool,
         pub deep_links: VideoDeepLinks,
+        /// The torrent this title was last played from, at or before this
+        /// video: the infoHash of the StreamsBucket's `last_stream_item`, the
+        /// same stream `last_stream` below names once this video is the
+        /// selected one. The episode list's Preload ranks with it exactly as
+        /// the streams page does when Watch opens that episode (the web
+        /// ranking's continuity term), without loading the episode's streams
+        /// into this model. `None` when nothing was played yet or the last
+        /// stream is not a torrent.
+        pub last_stream_info_hash: Option<String>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -104,6 +113,18 @@ mod model {
         /// stream ranking prefers streams from the same torrent (a season
         /// pack needs no new swarm). `None` when nothing was played yet.
         pub last_stream: Option<&'a rillio_core::types::resource::Stream>,
+    }
+}
+
+/// A torrent stream's infoHash, lowercase hex as the stream serializes it;
+/// `None` for any other source.
+#[cfg(feature = "wasm")]
+fn torrent_info_hash(stream: &rillio_core::types::resource::Stream) -> Option<String> {
+    match &stream.source {
+        rillio_core::types::resource::StreamSource::Torrent { info_hash, .. } => {
+            Some(info_hash.iter().map(|byte| format!("{byte:02x}")).collect())
+        }
+        _ => None,
     }
 }
 
@@ -187,6 +208,10 @@ pub fn serialize_meta_details<E: Env + 'static>(
                                     &ctx.profile.settings,
                                 ))
                                 .into_web_deep_links(),
+                                last_stream_info_hash: ctx
+                                    .streams
+                                    .last_stream_item(&video.id, meta_item)
+                                    .and_then(|item| torrent_info_hash(&item.stream)),
                             })
                             .collect::<Vec<_>>(),
                         trailer_streams: meta_item
