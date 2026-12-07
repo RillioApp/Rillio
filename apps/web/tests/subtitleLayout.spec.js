@@ -145,6 +145,16 @@ describe('subtitle layout: where lines and cues break', () => {
         expect(top.length).toBeLessThanOrEqual(bottom.length);
     });
 
+    it('puts a word longer than a line on one line of a two-line cue, not in a cue of its own', () => {
+        const long = 'Supercalifragilisticexpialidociousexpialidociousxx'; // 50 characters
+        const text = `He said ${long} loudly and then left the room quickly.`;
+        const cues = lay([sentence(0, 5000, text)]);
+        expectSameWords(cues, text);
+        const withLong = cues.find((cue) => cue.text.includes(long));
+        expect(withLong.text.split('\n').length).toBe(2);
+        for (const cue of cues) expect(cue.text).not.toBe('He said');
+    });
+
     it('adds no ellipses and drops no words', () => {
         const text = 'This goes on for a while, and then a little longer, and then it goes on even longer than anyone expected it to.';
         const cues = lay([sentence(0, 9000, text)]);

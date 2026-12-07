@@ -294,8 +294,9 @@ const prepare = (text, rules, cjk) => {
 /**
  * The lines of tokens i..j-1 as one cue: one line if it fits, else two
  * (when allowed) at the break of least cost; null when they do not fit.
- * A single token wider than a line is let through on its own line (a word
- * is never cut).
+ * A single token wider than a line is let through as a line of its own (a
+ * word is never cut), alone or as one of the two lines, so the words around
+ * it are not left as a fragment cue.
  */
 const breakLines = (sentence, i, j, limits) => {
     const { width, join, costs, tokens } = sentence;
@@ -303,10 +304,11 @@ const breakLines = (sentence, i, j, limits) => {
         return { lines: [join(i, j)], cost: 0 };
     }
     if (limits.lines < 2) return null;
+    const fits = (from, to) => to - from === 1 || width(from, to) <= limits.chars;
     let best = null;
     for (let k = i + 1; k < j; k += 1) {
         const top = width(i, k), bottom = width(k, j);
-        if (top > limits.chars || bottom > limits.chars) continue;
+        if (!fits(i, k) || !fits(k, j)) continue;
         const difference = (top - bottom) / limits.chars;
         let cost = costs[k - 1] + (difference > 0 ? difference * TOP_HEAVY_COST : -difference * BOTTOM_HEAVY_COST);
         const topWords = tokens.slice(i, k).filter((token, n) => n === 0 || token.space).length;
@@ -327,12 +329,16 @@ const splitSentence = (sentence, spanMs, limits) => {
     const n = tokens.length;
     const total = chars[n] || 1;
     const timeAt = (k) => spanMs * chars[k] / total;
+    // The widest a cue's text can be: its lines full, one of them a single
+    // token wider than a line (breakLines).
+    const widestToken = Math.max(...tokens.map((_, k) => width(k, k + 1)));
+    const widestCue = limits.chars * (limits.lines - 1) + Math.max(limits.chars, widestToken) + 1;
     const best = new Array(n + 1).fill(null);
     best[0] = { cost: 0, from: -1, lines: null };
     for (let j = 1; j <= n; j += 1) {
         for (let i = j - 1; i >= 0; i -= 1) {
             if (best[i] === null) continue;
-            if (j - i > 1 && width(i, j) > limits.chars * limits.lines) break;
+            if (j - i > 1 && width(i, j) > widestCue) break;
             const span = timeAt(j) - timeAt(i);
             if (j - i > 1 && span > MAX_CUE_MS) break;
             const broken = breakLines(sentence, i, j, limits);
