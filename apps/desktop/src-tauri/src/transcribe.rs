@@ -37,7 +37,8 @@
 //! more media time than a song overrule the tag (`TAG_OVERRULE_SPAN_MS`).
 //! Another language stands only for a region with words in it (`has_words`,
 //! fillers.rs): the model is surest of the language of a grunt, which then
-//! shows nothing and counts for nothing.
+//! shows nothing and counts for nothing; a line of fillers alone shows in
+//! no language (`worded`).
 //! Otherwise it is the model's own: it names one per region, `DETECT_REGIONS`
 //! regions with text vote, and the winner is then forced on every later
 //! region, so a shout or a song cannot flip the track mid-film.
@@ -95,7 +96,8 @@ const DETECT_REGIONS: usize = 5;
 /// track in an opening song's language). 4: sentences with their speech span
 /// and onsets, laid out by the web (3 saved cues already held for reading
 /// time, without onsets). 5: another language than the track's tag stands
-/// only for a region with words in it (rule 2; 4 saved grunts as "嗯。").
+/// only for a region with words in it (rule 2; 4 saved grunts as "嗯。"),
+/// and a line of fillers alone ("Hmm.", "うん。") shows in no language.
 const SEGMENTATION: u32 = 5;
 /// A chunk whose decode failed (torrent region not downloaded yet) is retried
 /// after this long.
@@ -911,42 +913,67 @@ fn has_words(text: &str, language: Option<&str>) -> bool {
     gives_lines(text) && crate::fillers::words(text, language) >= MIN_WORDS
 }
 
+/// What a region was heard as, with its text only when it holds words
+/// ([`has_words`] in the language it came out in): a line of fillers or
+/// sounds alone ("Hmm.", "うん。", "嗯。") shows nothing in any language and
+/// is no evidence of one. Measured on the two replays: 31 such lines (Sintel
+/// 6, Tomb Raider King 25), none of Sintel's in its official subtitles, 19 of
+/// Tomb's with no official cue near them, 3 not voiced at all in the
+/// dialogue-only reference.
+fn worded(heard: asr::Heard) -> asr::Heard {
+    if heard.text.is_empty() || has_words(&heard.text, heard.language.as_deref()) {
+        return heard;
+    }
+    tracing::debug!("transcribe: a region heard as {:?} holds no words ({:?}): no line", heard.language, heard.text);
+    asr::Heard { text: String::new(), ..heard }
+}
+
 /// One region heard with the track's tagged language as the prior. The model
 /// names the language itself (no extra work when it names the prior, the
-/// usual case); when it names another, a region without words in it
-/// ([`has_words`]) comes out empty (rule 2: the model is surest of a grunt's
-/// language, and heard again in the track's it is a grunt there too), and
-/// one with words is scored against the prior on the region in one pass
-/// (any name it writes, ours or not, see `asr::Engine::language_log_odds`)
-/// and stands only by [`other_language_stands`], else the region is heard
-/// again in the prior. The result is labelled with the language it came out
-/// in ([`Inner::heard`] counts the ones that stood).
+/// usual case). A region without words ([`worded`]) comes out empty in any
+/// language, and when the model named another than the prior that costs no
+/// further decode (rule 2: the model is surest of a grunt's language, and
+/// heard again in the track's it is a grunt there too). One with words in
+/// another language is [`other_language_with_words`]'s. The result is
+/// labelled with the language it came out in ([`Inner::heard`] counts the
+/// ones that stood).
 fn hear_with_prior(engine: &mut impl Hearing, audio: &[f32], prior: &str) -> Result<asr::Heard, String> {
-    let heard = engine.recognize(audio, None)?;
+    let heard = worded(engine.recognize(audio, None)?);
     let Some(named) = heard.language.clone() else { return Ok(heard) };
-    if named.eq_ignore_ascii_case(prior) || heard.text.trim().is_empty() {
+    if named.eq_ignore_ascii_case(prior) || heard.text.is_empty() {
         return Ok(heard);
     }
-    if !has_words(&heard.text, Some(&named)) {
-        tracing::debug!("transcribe: a region the model named {named} holds no words ({:?}): no line", heard.text);
-        return Ok(asr::Heard { text: String::new(), ..heard });
-    }
-    let log_odds = engine.language_log_odds(audio, &named, prior)?;
+    other_language_with_words(engine, audio, heard, &named, prior)
+}
+
+/// THE ONE PLACE that decides what a region with words in another language
+/// than the track's (`named`, the free decode `heard`) shows: today it is
+/// scored against the prior on the region in one pass (any name it writes,
+/// ours or not, see `asr::Engine::language_log_odds`) and stands in its own
+/// language by [`other_language_stands`], else it is heard again in the
+/// prior (and shows only if it holds words there). Forcing the track's
+/// language on a sung line can make the model write it in that language
+/// (an anime ending's Japanese lyrics came out as English sentences on an
+/// English track); whether that should replace showing the line in its own
+/// language is being measured, and changes here alone.
+fn other_language_with_words(engine: &mut impl Hearing, audio: &[f32], heard: asr::Heard, named: &str, prior: &str) -> Result<asr::Heard, String> {
+    let log_odds = engine.language_log_odds(audio, named, prior)?;
     if other_language_stands(log_odds) {
         tracing::debug!("transcribe: a region stays {named} against the track's {prior} (log-odds {log_odds:.2})");
         return Ok(heard);
     }
     tracing::debug!("transcribe: a region the model named {named} is heard in the track's {prior} (log-odds {log_odds:.2})");
-    engine.recognize(audio, Some(prior))
+    engine.recognize(audio, Some(prior)).map(worded)
 }
 
 /// One region heard as the track's state says: under the track's tag (the
 /// prior) while it has one, else in the locked `language`, else free (for
-/// the vote). What was heard goes to [`Inner::heard`].
+/// the vote); a wordless one comes out empty ([`worded`]). What was heard
+/// goes to [`Inner::heard`].
 fn hear(engine: &mut impl Hearing, audio: &[f32], language: Option<&str>, prior: Option<&str>) -> Result<asr::Heard, String> {
     match prior {
         Some(prior) => hear_with_prior(engine, audio, prior),
-        None => engine.recognize(audio, language),
+        None => engine.recognize(audio, language).map(worded),
     }
 }
 
@@ -1769,6 +1796,29 @@ mod tests {
         }
         assert_eq!((inner.prior.as_deref(), inner.overruled.as_deref()), (Some("English"), None));
         assert!(inner.trial.is_empty(), "trial {:?}", inner.trial);
+    }
+
+    /// A wordless line shows nothing in the track's language either, nor on
+    /// an untagged track (before its language locks or after). The two
+    /// replays showed 31 lines with no word (Sintel 6, Tomb Raider King 25:
+    /// "Hmm.", "Ah.", "うん。", "あ。", "嗯。"): the official subtitles carry
+    /// none of Sintel's and have no cue near 19 of Tomb's, and 3 are not
+    /// voiced at all in the dialogue-only reference. A line with a word in
+    /// it stays whole, its filler too.
+    #[test]
+    fn a_wordless_line_shows_nothing_in_any_language() {
+        let mut agrees = Fake::new("English", vec![]).writing("English", "Hmm.");
+        assert_eq!(hear_with_prior(&mut agrees, &[0.0; 16], "English").unwrap().text, "");
+        // Named Cantonese with a word (呃 is "to cheat" there), held in the
+        // track's Japanese by the prior, where it is a grunt (Tomb, 1068 s).
+        let mut reheard = Fake::new("Cantonese", vec![("Cantonese", -0.17), ("Japanese", -1.88)]).writing("Cantonese", "呃。").writing("Japanese", "あ");
+        assert_eq!(hear_with_prior(&mut reheard, &[0.0; 16], "Japanese").unwrap().text, "");
+        let mut free = Fake::new("Japanese", vec![]).writing("Japanese", "うんうん。");
+        assert_eq!(hear(&mut free, &[0.0; 16], None, None).unwrap().text, "", "untagged, before the lock");
+        let mut locked = Fake::new("Chinese", vec![]).writing("English", "Um.");
+        assert_eq!(hear(&mut locked, &[0.0; 16], Some("English"), None).unwrap().text, "", "locked");
+        let mut line = Fake::new("English", vec![]).writing("English", "Oh dear.");
+        assert_eq!(hear(&mut line, &[0.0; 16], None, Some("English")).unwrap().text, "Oh dear.");
     }
 
     fn said(language: &str) -> asr::Heard {
