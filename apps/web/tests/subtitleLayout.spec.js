@@ -261,7 +261,8 @@ describe('subtitle layout: CJK words and scripts', () => {
         // out as Latin, could share no cue with it, and flashed for 267 ms.
         const cues = lay([sentence(0, 300, 'OK。'), sentence(350, 3000, 'これはiPhone 15 Pro Maxの新しいカメラです。')], {}, { language: 'ja' });
         for (const cue of cues) expect(cue.endMs - cue.startMs).toBeGreaterThanOrEqual(SHORTEST_PART_MS);
-        expect(cues[0].text.startsWith('OK。')).toBe(true);
+        // Joined the Japanese way: no space after 。.
+        expect(cues[0].text.startsWith('OK。これは')).toBe(true);
         const latin = lay([sentence(0, 200, 'OK.'), sentence(250, 3000, 'あの時はどうしても言えなかった。')], {}, { language: 'ja' });
         expect(latin.map((cue) => cue.text.replace(/\s/g, ''))).toEqual(['OK.あの時はどうしても言えなかった。']);
         // Counted the Japanese way: half-width characters count a half.
@@ -415,7 +416,7 @@ describe('subtitle layout: durations', () => {
             sentence(3200, 3400, 'え？'),
             sentence(3450, 9000, '本当はずっと君のことを待っていたんだよ、それだけは忘れないで。'),
         ], {}, { language: 'ja' });
-        expect(close[0].text).toContain('え？');
+        expect(close[0].text.replace(/\n/g, '')).toContain('言えなかった。え？');
     });
 
     it('keeps a short cue when no neighbour can take its words within the limits: the words win', () => {

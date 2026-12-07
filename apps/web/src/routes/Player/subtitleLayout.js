@@ -163,6 +163,8 @@ const LETTER = /\p{L}/u;
 const WIDE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}　-〿！-｠￠-￦]/u;
 // A character that is a word of its own: CJK writes no spaces between words.
 const SOLO = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+// CJK and full-width punctuation (、。「」 ！？ and the like).
+const WIDE_MARK = /[、-〿！-｠]/u;
 // Never at the start of a line: closing punctuation joins what it closes.
 // (The full Japanese line-start rules, kinsoku, were not read for this,
 // standards-research.md section 6: only punctuation is kept off a line's
@@ -554,8 +556,13 @@ const layoutSentence = (input, settings, language, fit) => {
     });
 };
 
-/** Two texts as one: a space between them unless both sides are written without one. */
-const joinText = (a, b) => (SOLO.test([...a].pop()) && SOLO.test([...b][0]) ? a + b : `${a} ${b}`);
+/**
+ * Two texts as one: a space between them unless both sides are written
+ * without one (Chinese and Japanese characters and their full-width
+ * punctuation: 。え？, not 。 え？).
+ */
+const unspaced = (ch) => SOLO.test(ch) || WIDE_MARK.test(ch);
+const joinText = (a, b) => (unspaced([...a].pop()) && unspaced([...b][0]) ? a + b : `${a} ${b}`);
 
 /**
  * Parts `a` and `b` (in that order) as one cue, or null when that cue
