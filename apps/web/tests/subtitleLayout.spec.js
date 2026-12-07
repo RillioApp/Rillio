@@ -607,6 +607,27 @@ describe('subtitle layout: the box on screen', () => {
         for (const row of linesOf(japanese)) expect([...row].length).toBeLessThanOrEqual(10);
     });
 
+    it('breaks a hyphenated word or a path wider than the box itself, so the browser never has to', () => {
+        // Review round 2: a single token wider than the box was let through
+        // whole, and the browser (white-space: pre-wrap) broke it at a hyphen
+        // into a line the layout did not count.
+        const fit = { room: 300, measure: monospace(10) };
+        const compound = 'editor-in-chief-of-the-northern-gazette'; // 39 characters
+        const text = `We met the ${compound} at the station and then the mayor at home.`;
+        const cues = lay([sentence(0, 5000, text)], {}, { fit });
+        for (const row of linesOf(cues)) expect(fit.measure(row)).toBeLessThanOrEqual(fit.room);
+        for (const cue of cues) expect(cue.text.split('\n').length).toBeLessThanOrEqual(2);
+        // Nothing added at a break inside the word: a break after a hyphen
+        // stands for nothing, any other for a space.
+        expect(cues.map((cue) => cue.text.replace(/-\n/g, '-').replace(/\n/g, ' ')).join(' ')).toBe(text);
+        const path = 'C:/Users/viewer/Videos/Holiday/2026/beach-day/clip.mkv'; // 53 characters
+        const pathCues = lay([sentence(0, 5000, `Open ${path} now.`)], {}, { fit });
+        for (const row of linesOf(pathCues)) expect(fit.measure(row)).toBeLessThanOrEqual(fit.room);
+        // A word with no hyphen still goes whole (a word is never cut).
+        const whole = lay([sentence(0, 5000, 'He said Supercalifragilisticexpialidociousness loudly.')], {}, { fit });
+        expect(linesOf(whole)).toContain('Supercalifragilisticexpialidociousness');
+    });
+
     it('a box wider than the setting changes nothing', () => {
         const texts = (fit) => lay([sentence(1000, 7500, MICHAEL_ROW)], {}, { fit }).map((cue) => cue.text);
         expect(texts({ room: 2000, measure: monospace(10) })).toEqual(texts(null));

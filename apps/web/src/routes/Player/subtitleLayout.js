@@ -125,6 +125,9 @@ const COST = Object.freeze({
     wordEdge: 3,
     cjk: 6,
     plain: 8,
+    // After a hyphen or a slash inside one word (tokenize): for a word wider
+    // than the line; a protected pair aside, the last place to break.
+    insideWord: 12,
     leans: 14,
     binds: 40,
 });
@@ -167,6 +170,9 @@ const OPENING = /[（「『【〔〈《([{“‘]/u;
 const SENTENCE_END = /[.?!。！？…‥]["'”’」』)）\]]*$/u;
 const CLAUSE_END = /[,;:、，；：]["'”’」』)）\]]*$/u;
 const DASH = /^[-‐–—]+$/u;
+// After a hyphen or a slash between two letters or digits: inside a word.
+const WORD_JOINT = /(?<=[\p{L}\p{N}][-‐/])(?=[\p{L}\p{N}])/u;
+const ENDS_IN_JOINT = /[\p{L}\p{N}][-‐/]$/u;
 
 const isString = (value) => typeof value === 'string';
 const isTime = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -282,7 +288,12 @@ const tokenize = (text) => {
         glue = OPENING.test(ch);
         space = false;
     }
-    return tokens;
+    // A hyphenated word or a path is broken after its hyphens and slashes,
+    // which are where a browser would break it (white-space: pre-wrap): the
+    // layout owns every break, so a word wider than the line is broken
+    // there by the layout, counted, and never by the browser (review round
+    // 2). The pieces join with no space.
+    return tokens.flatMap((token) => token.text.split(WORD_JOINT).map((text, k) => ({ text, space: k === 0 ? token.space : false })));
 };
 
 const bare = (word) => word.toLowerCase().replace(/’/g, '\'').replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
@@ -332,6 +343,7 @@ const breakCost = (tokens, i, rules, cjk) => {
     if (rules.abbreviations.has(wordA) && /\.$/.test(a.text)) return COST.binds;
     if (SENTENCE_END.test(a.text)) return COST.sentence;
     if (CLAUSE_END.test(a.text) || DASH.test(a.text) || DASH.test(b.text)) return COST.clause;
+    if (!b.space && ENDS_IN_JOINT.test(a.text)) return COST.insideWord;
     if (!b.space) return unspacedCost(a, b, rules);
     if (rules.bindsNext.has(wordA) || rules.titles.has(wordA)) return COST.binds;
     // Two capitalized words in a row are a name, unless the first is
