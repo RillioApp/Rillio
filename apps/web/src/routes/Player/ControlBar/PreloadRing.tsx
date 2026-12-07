@@ -3,8 +3,9 @@
 /**
  * The next-episode preload, shown on the next-episode button: a thin ring
  * around it fills with the episode's download (accent); once the episode is
- * ready the ring completes, fades out, and a small accent dot stays at the
- * button's top-right (a ring drawn full forever read as a stray border). Hovering or
+ * ready the ring completes, fades out, and a small accent checkmark badge
+ * stays at the button's top-right (a ring drawn full forever read as a stray
+ * border). Hovering or
  * focusing the button tells which episode, how far, how fast, and what
  * "ready" means. Visible whenever the control bar is; nothing when no preload
  * runs. The numbers and their meaning come from preloadStatus.js.
@@ -12,6 +13,7 @@
 
 import React, { type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Check } from 'lucide-react';
 import { Tooltip } from 'rillio/components/ui/tooltip';
 import { cn } from 'rillio/components/ui/cn';
 
@@ -36,8 +38,8 @@ const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 const DETAILS_COLLISION_PADDING = 16;
 const DETAILS_SIDE_OFFSET = 40;
 
-// What is drawn per phase (jest-covered in tests/preloadStatus.spec.js).
-const { ringParts } = require('../preloadStatus');
+// What is drawn and said per phase (jest-covered in tests/preloadStatus.spec.js).
+const { ringParts, detailsKeys } = require('../preloadStatus');
 // The ring's fill, and on 'ready' its fade after the fill completes.
 const FILL_MS = 500;
 const FADE_MS = 600;
@@ -66,18 +68,22 @@ const PreloadRing = ({ progress, children }: Props) => {
             default: throw new Error(`PreloadRing: unknown phase ${status.phase}`);
         }
     })();
+    // Ready: "Next episode is ready to play" leads, under it the episode and
+    // what ready buys (preloadStatus.detailsKeys).
+    const keys = detailsKeys(status.phase);
     const label = (
-        <div className={'flex flex-col gap-0.5'} data-preload-details={''}>
-            <div className={'font-semibold'}>{episode}</div>
-            <div>{line}</div>
-            {status.phase !== 'failed' && status.phase !== 'ready' ? <div className={'text-fg-muted'}>{t('PRELOAD_READY_MEANS')}</div> : null}
+        <div className={'flex flex-col gap-0.5'} data-preload-details={status.phase}>
+            {keys.title ? <div className={'font-semibold'}>{t(keys.title)}</div> : null}
+            <div className={keys.title ? undefined : 'font-semibold'}>{episode}</div>
+            {keys.title ? null : <div>{line}</div>}
+            {keys.explain ? <div className={'text-fg-muted'}>{t(keys.explain)}</div> : null}
         </div>
     );
     // Still looking (no bytes moving yet): the ring breathes instead of
     // pretending to progress.
     const searching = status.phase === 'starting' || status.phase === 'waitingPeers';
     // On 'ready' the ring fills, then fades (FILL_MS, then FADE_MS), and the
-    // dot fades in after it (preloadStatus.ringParts).
+    // checkmark badge fades in after it (preloadStatus.ringParts).
     const parts = ringParts(status.phase);
     const fading = parts.ring === 'complete-then-fade';
     return (
@@ -116,10 +122,15 @@ const PreloadRing = ({ progress, children }: Props) => {
             </svg>
             <span
                 aria-hidden={'true'}
-                data-preload-ready-dot={parts.dot ? 'shown' : 'hidden'}
-                style={{ transition: parts.dot ? `opacity ${FADE_MS}ms var(--ease-smooth) ${FILL_MS + FADE_MS / 2}ms` : 'none' }}
-                className={cn('pointer-events-none absolute right-0.5 top-0.5 size-2 rounded-full bg-primary', parts.dot ? 'opacity-100' : 'opacity-0')}
-            />
+                data-preload-ready-badge={parts.badge ? 'shown' : 'hidden'}
+                style={{ transition: parts.badge ? `opacity ${FADE_MS}ms var(--ease-smooth) ${FILL_MS + FADE_MS / 2}ms` : 'none' }}
+                className={cn(
+                    'pointer-events-none absolute -right-0.5 -top-0.5 flex size-3.5 items-center justify-center rounded-full bg-primary text-primary-foreground',
+                    parts.badge ? 'opacity-100' : 'opacity-0',
+                )}
+            >
+                <Check className={'size-2.5'} strokeWidth={3.5} />
+            </span>
         </span>
     );
 };

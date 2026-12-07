@@ -82,11 +82,22 @@ const isSettled = (status) => status.phase === 'hidden' || status.phase === 'rea
 // What the next-episode button draws for a phase (ControlBar/PreloadRing):
 // the progress ring and its background track while the preload works or has
 // stopped (starting, waitingPeers, downloading, paused, failed). On 'ready'
-// the ring completes, fades out, and a small accent dot stays at the
-// button's top-right: a ring drawn full forever read as a stray border.
+// the ring completes, fades out, and a small accent checkmark badge stays at
+// the button's top-right: a ring drawn full forever read as a stray border.
 const ringParts = (phase) => {
     const ready = phase === 'ready';
-    return { track: !ready, ring: ready ? 'complete-then-fade' : 'shown', dot: ready };
+    return { track: !ready, ring: ready ? 'complete-then-fade' : 'shown', badge: ready };
 };
 
-module.exports = { PHASES, GONE, nextStats, describePreload, isSettled, ringParts };
+// The tooltip's lines for a phase, as translation keys. 'ready' says what it
+// means ("Next episode is ready to play", then why it matters) under the
+// episode's name.
+const detailsKeys = (phase) => {
+    switch (phase) {
+        case 'ready': return { title: 'PRELOAD_NEXT_READY', explain: 'PRELOAD_READY_EXPLAIN' };
+        case 'failed': return { title: null, explain: null };
+        default: return { title: null, explain: 'PRELOAD_READY_MEANS' };
+    }
+};
+
+module.exports = { PHASES, GONE, nextStats, describePreload, isSettled, ringParts, detailsKeys };

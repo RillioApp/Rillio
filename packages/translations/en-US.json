@@ -2067,6 +2067,7 @@
 	"PRELOAD_STATUS_DOWNLOADING": "{{percent}}% of the episode, {{speed}} MB/s from {{peers}} peers",
 	"PRELOAD_STATUS_PAUSED": "Paused at {{percent}}%",
 	"PRELOAD_STATUS_READY": "Ready to play",
+	"PRELOAD_NEXT_READY": "Next episode is ready to play",
 	"PRELOAD_STATUS_FAILED": "Failed",
 	"PRELOAD_READY_MEANS": "Ready means the whole episode is downloaded.",
 	"PRELOAD_NOT_A_TORRENT": "This source is not a torrent.",
