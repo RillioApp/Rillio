@@ -247,6 +247,18 @@ describe('subtitle layout: CJK words and scripts', () => {
         expect(rows.some((row) => row.endsWith('가서,'))).toBe(true);
     });
 
+    it('lays a Latin sentence in a Japanese track out as Japanese, so it can share a cue', () => {
+        // Review round 2: "OK。" 50 ms before a Japanese sentence was laid
+        // out as Latin, could share no cue with it, and flashed for 267 ms.
+        const cues = lay([sentence(0, 300, 'OK。'), sentence(350, 3000, 'これはiPhone 15 Pro Maxの新しいカメラです。')], {}, { language: 'ja' });
+        for (const cue of cues) expect(cue.endMs - cue.startMs).toBeGreaterThanOrEqual(SHORTEST_PART_MS);
+        expect(cues[0].text.startsWith('OK。')).toBe(true);
+        const latin = lay([sentence(0, 200, 'OK.'), sentence(250, 3000, 'あの時はどうしても言えなかった。')], {}, { language: 'ja' });
+        expect(latin.map((cue) => cue.text.replace(/\s/g, ''))).toEqual(['OK.あの時はどうしても言えなかった。']);
+        // Counted the Japanese way: half-width characters count a half.
+        for (const row of linesOf(cues)) expect(widthOf(row, true)).toBeLessThanOrEqual(16);
+    });
+
     it('reads all-kanji Japanese at the Japanese speed when the track is Japanese', () => {
         // 11 characters said in 0.5 s: up for their reading time, at 7/20 of
         // the Latin speed for Japanese (11/20 for Chinese, without the language).

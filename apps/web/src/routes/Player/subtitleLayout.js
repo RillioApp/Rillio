@@ -203,14 +203,18 @@ const checkSentence = (sentence) => {
 };
 
 /**
- * Which script a text is mostly written in (SCRIPTS' keys). CJK text takes
- * the script its language names when that is known: Japanese written all in
- * kanji would otherwise read as Chinese, at Chinese reading speed.
+ * The script a sentence is laid out in (SCRIPTS' keys): a track whose
+ * language names a CJK script lays every sentence out in it, whatever the
+ * sentence is written in. Japanese written all in kanji would otherwise read
+ * as Chinese, at Chinese reading speed; and a Latin "OK。" in a Japanese
+ * track, laid out as Latin, could share no cue with the Japanese around it
+ * and flashed (review round 2). CJK subtitles count Latin text in them as
+ * half-width (Netflix Japanese), so this is how they lay it out too. A track
+ * of any other language, or none, takes the script its text is mostly in.
  */
 const scriptOf = (text, language) => {
-    const seen = scriptOfText(text);
     const named = scriptOfLanguage(language);
-    return named !== null && SCRIPTS[seen].cjk && SCRIPTS[named].cjk ? named : seen;
+    return named !== null && SCRIPTS[named].cjk ? named : scriptOfText(text);
 };
 
 const scriptOfText = (text) => {
