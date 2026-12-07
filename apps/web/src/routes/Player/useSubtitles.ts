@@ -9,6 +9,7 @@ import { getSubtitleLayout, onSubtitleLayoutChange, type SubtitleLayout } from '
 import { langMatches, pickSubtitlesTrack } from './smartTracks';
 import type { AiModelsRequest } from './AiModelsDialog/AiModelsDialog';
 import type {
+    AiVariantLayout,
     SelectedSubtitleTrack,
     SubtitleTrack,
     SubtitlesGenerateState,
@@ -48,7 +49,7 @@ const { modelMissingBytes, noGpuMessage } = require('./modelMissing');
 
 // AI subtitles' variants, one transcript per audio track, chosen apart from
 // the track heard (jest-covered in tests/aiVariants.spec.js).
-const { audioTrackAid, reduceVariants, variantRows, addableTracks, aiChoice, variantForChoice, withSpokenLanguage, EMPTY_VARIANTS } = require('./aiVariants');
+const { audioTrackAid, reduceVariants, variantRows, addableTracks, aiChoice, variantForChoice, withSpokenLanguage, EMPTY_VARIANTS, withLayoutResult, withLayoutState } = require('./aiVariants');
 type AiVariants = { variants: number[], selected: number | null };
 
 // The offset applied against the player's controls (jest-covered in
@@ -157,6 +158,9 @@ const useSubtitles = ({
     const aiVariantsRef = useRef<AiVariants>(aiVariants);
     const variantSegments = useRef<Map<number, Map<number, GeneratedSentence>>>(new Map());
     const variantLang = useRef<Map<number, string>>(new Map());
+    // Each variant's layout state (aiVariants.withLayoutResult): the error
+    // that holds its layout back, and how many malformed sentences it dropped.
+    const [layoutState, setLayoutState] = useState<Map<number, AiVariantLayout>>(() => new Map());
     // The viewer's AI subtitle layout (common/subtitleLayoutPrefs), kept
     // current by its change events below. Read once, on the first render:
     // `useRef(getSubtitleLayout())` read the stored prefs on every render
@@ -444,8 +448,12 @@ const useSubtitles = ({
         // A layout error (the layout and its canvas measure throw on purpose)
         // must not unmount the player from inside an effect: it is reported
         // loudly and the track keeps its last good layout, or shows none.
+        // Malformed sentences are dropped (loudly, by the layout) and counted,
+        // so the variant's menu row shows the drop instead of hiding it.
+        let dropped = 0;
+        const onDropped = () => { dropped += 1; };
         const { shown, error, firstReport } = layoutGuard.current.lay(aid, () => {
-            const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit, cache });
+            const cues = layoutTrack(segments ? segments.values() : [], subtitleLayoutRef.current, { language, fit, cache, onDropped });
             return { vtt: toVtt(cues), laidFor: fit === null ? null : { room: fit.room, font: fit.font } };
         });
         if (error !== null) {
@@ -453,6 +461,14 @@ const useSubtitles = ({
             if (firstReport) {
                 toast.show({ type: 'error', title: t('SUBTITLES_GENERATE_FAILED'), message: messageOf(error), timeout: 6000 });
             }
+        }
+        // The failed state stays on the variant while the error holds and
+        // clears on the next layout that succeeds. A failed run keeps the
+        // last known drop count (it did not get far enough to count).
+        if (aid !== null) {
+            setLayoutState((state) => withLayoutResult(state, aid, error === null
+                ? { error: null, dropped }
+                : { error: messageOf(error), dropped: null }));
         }
         videoRef.current.setGeneratedSubtitles(shown === null ? toVtt([]) : shown.vtt, language, t('SUBTITLES_GENERATED_LABEL'), shown === null ? null : shown.laidFor);
     }, [t, toast]);
@@ -810,6 +826,7 @@ const useSubtitles = ({
         variantLang.current = new Map();
         layoutCaches.current = new Map();
         layoutGuard.current.reset();
+        setLayoutState(new Map());
         updateVariants({ type: 'reset' });
         selectGeneratedWhenReady.current = false;
         // The dialog belongs to the stream it was opened on: the stop below
@@ -1106,7 +1123,7 @@ const useSubtitles = ({
         onSubtitlesAutoSync: autoSync,
         subtitlesGenerate: generate,
         onSubtitlesGenerateSelect: selectGenerate,
-        aiVariants: variantRows(video.state.audioTracks, aiVariants.variants),
+        aiVariants: withLayoutState(variantRows(video.state.audioTracks, aiVariants.variants), layoutState),
         aiAddableTracks: addableTracks(video.state.audioTracks, aiVariants.variants),
         selectedAiVariant: aiVariants.selected,
         onAiVariantSelect: selectAiVariant,

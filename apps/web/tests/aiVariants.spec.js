@@ -144,3 +144,34 @@ describe('the spoken language a variant is labelled with', () => {
         expect(withSpokenLanguage(voting, 1, 'ja').get(1)).toBe('ja');
     });
 });
+
+// Review round 4: a layout error that repeated froze the AI track at its
+// last good layout for the rest of the film behind one 6 s toast, and a
+// dropped sentence was only in the console. Each variant carries how its
+// last layout went, for the menu to show next to it.
+describe('a variant\'s layout state', () => {
+    const { withLayoutResult, withLayoutState, LAYOUT_OK } = require('../src/routes/Player/aiVariants');
+
+    it('is fine until a layout says otherwise', () => {
+        expect(withLayoutState(variantRows([], [1]), new Map())).toEqual([{ aid: 1, language: null, number: 1, layout: LAYOUT_OK }]);
+        expect(LAYOUT_OK).toEqual({ error: null, dropped: 0 });
+    });
+
+    it('holds a failure with its message for as long as it lasts, and clears it when a layout succeeds', () => {
+        let state = new Map();
+        state = withLayoutResult(state, 1, { error: 'textMeasure: the canvas did not take the font', dropped: 0 });
+        expect(withLayoutState(variantRows([], [1, 2]), state).map((row) => row.layout.error)).toEqual(['textMeasure: the canvas did not take the font', null]);
+        const again = withLayoutResult(state, 1, { error: 'textMeasure: the canvas did not take the font', dropped: null });
+        expect(again).toBe(state);
+        state = withLayoutResult(again, 1, { error: null, dropped: 0 });
+        expect(state.get(1)).toEqual(LAYOUT_OK);
+    });
+
+    it('counts the sentences a layout left out, and keeps the count through a failed layout', () => {
+        let state = withLayoutResult(new Map(), 1, { error: null, dropped: 2 });
+        expect(state.get(1)).toEqual({ error: null, dropped: 2 });
+        // A failed layout cannot count: the last count stands.
+        state = withLayoutResult(state, 1, { error: 'broken', dropped: null });
+        expect(state.get(1)).toEqual({ error: 'broken', dropped: 2 });
+    });
+});

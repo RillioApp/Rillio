@@ -157,7 +157,34 @@ const withSpokenLanguage = (labels, aid, language) => {
 // no dead option.
 const TRANSLATION_TARGETS = Object.freeze([]);
 
+/**
+ * How a variant's last layout went, shown next to it in the menu (review
+ * round 4: a layout error that repeats must not freeze the track behind one
+ * toast, nor a dropped sentence stay in the console): `error`, the message
+ * while its layout fails (its last good layout stays shown), null once one
+ * succeeds; `dropped`, the malformed sentences its layout leaves out.
+ */
+const LAYOUT_OK = Object.freeze({ error: null, dropped: 0 });
+
+/**
+ * The layout state after a layout of variant `aid`: `error` its message or
+ * null; `dropped` the count it left out, or null when it could not count (a
+ * failed layout), keeping the last one. The same Map when nothing changed.
+ */
+const withLayoutResult = (state, aid, { error, dropped }) => {
+    const known = state.get(aid) || LAYOUT_OK;
+    const next = { error, dropped: dropped === null ? known.dropped : dropped };
+    if (next.error === known.error && next.dropped === known.dropped) return state;
+    return new Map(state).set(aid, next.error === null && next.dropped === 0 ? LAYOUT_OK : next);
+};
+
+/** The variant rows with their layout state (`layout`). */
+const withLayoutState = (rows, state) => rows.map((row) => ({ ...row, layout: state.get(row.aid) || LAYOUT_OK }));
+
 module.exports = {
+    withLayoutResult,
+    withLayoutState,
+    LAYOUT_OK,
     audioTrackAid,
     reduceVariants,
     variantRows,

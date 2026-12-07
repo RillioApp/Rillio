@@ -13,10 +13,10 @@ import { useTranslation } from 'react-i18next';
 import { Plus } from 'lucide-react';
 import { languages } from 'rillio/common';
 import { Button, cn } from 'rillio/components/ui';
-import type { AiVariantRow } from '../../useSubtitles.types';
+import type { AiVariantRow, AiVariantShown } from '../../useSubtitles.types';
 
 type Props = {
-    variants: AiVariantRow[],
+    variants: AiVariantShown[],
     addable: AiVariantRow[],
     selected: number | null,
     onSelect: (aid: number) => void,
@@ -54,9 +54,31 @@ const AiVariants = ({ variants, addable, selected, onSelect, onAdd }: Props) => 
                         {/* Wraps rather than truncates: "From English audio" was cut to "From English au..." in the column's width
                             (the kit Button is whitespace-nowrap, so the label opts back into normal wrapping). */}
                         <div className={'min-w-0 whitespace-normal break-words text-left text-[1.1rem] leading-6 text-fg'}>{label(row)}</div>
-                        <div className={'truncate text-[0.9rem] text-fg-muted'}>{t('SUBTITLES_AI')}</div>
+                        {/* A layout that fails keeps the last good one on screen; the row says so for as long as the error
+                            holds (useSubtitles.pushGenerated), with the error's short message. */}
+                        {
+                            row.layout.error !== null ?
+                                <div className={'w-full truncate text-left text-[0.9rem] text-danger'} title={row.layout.error} data-layout-failed={'true'}>
+                                    {t('SUBTITLES_AI_LAYOUT_FAILED', { message: row.layout.error })}
+                                </div>
+                                :
+                                <div className={'truncate text-[0.9rem] text-fg-muted'}>{t('SUBTITLES_AI')}</div>
+                        }
+                        {
+                            row.layout.dropped > 0 ?
+                                <div className={'truncate text-[0.9rem] text-warning'} data-layout-dropped={row.layout.dropped}>
+                                    {t('SUBTITLES_AI_LINES_DROPPED', { count: row.layout.dropped })}
+                                </div>
+                                :
+                                null
+                        }
                     </div>
-                    {selected === row.aid ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null}
+                    {
+                        row.layout.error !== null ?
+                            <div className={'ml-4 size-2 flex-none rounded-full bg-danger'} />
+                            :
+                            selected === row.aid ? <div className={'ml-4 size-2 flex-none rounded-full bg-primary'} /> : null
+                    }
                 </Button>
             ))}
             <Button

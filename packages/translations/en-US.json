@@ -257,6 +257,8 @@
 	"SUBTITLES_AI_ADD_VARIANT": "Add a variant",
 	"SUBTITLES_AI_PICK_AUDIO": "From audio track:",
 	"SUBTITLES_AI_ALL_ADDED": "Every audio track is added.",
+	"SUBTITLES_AI_LAYOUT_FAILED": "Layout failed: {{message}}",
+	"SUBTITLES_AI_LINES_DROPPED": "Malformed lines skipped: {{count}}",
 	"PLAYER_NO_AUDIO_TRACK": "No audio track is selected, so there is nothing to listen to.",
 	"GENERATED": "AI transcription",
 	"SUBTITLES_AUTO_SYNC": "Sync",

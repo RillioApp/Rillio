@@ -40,6 +40,17 @@ export type AiVariantRow = {
     number: number,
 };
 
+// A variant's layout state (aiVariants.withLayoutResult): the short message
+// of the error that holds its layout back (null once a layout succeeds) and
+// how many malformed sentences its layout dropped.
+export type AiVariantLayout = {
+    error: string | null,
+    dropped: number,
+};
+
+// A variant row as the menu shows it: the row plus its layout state.
+export type AiVariantShown = AiVariantRow & { layout: AiVariantLayout };
+
 export type VideoSubtitleState = {
     stream: { url?: unknown } | null,
     time: number | null,
@@ -128,7 +139,7 @@ export type SubtitlesMenuProps = {
     // AI variants: one per audio track transcribed; the "+" picker offers
     // the rest. Picking one shows (and generates) its transcript; the audio
     // heard does not change.
-    aiVariants: AiVariantRow[],
+    aiVariants: AiVariantShown[],
     aiAddableTracks: AiVariantRow[],
     selectedAiVariant: number | null,
     onAiVariantSelect: (aid: number) => void,
