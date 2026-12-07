@@ -231,6 +231,15 @@ describe('subtitle layout: CJK words and scripts', () => {
         expectKept(lay([sentence(0, 9000, plain)], {}, { language: 'ja' }), ['けど', 'こと', '待って']);
     });
 
+    it('never starts a Japanese line with the particle of the word before', () => {
+        // Review round 2: 君のこと / を待って. こと ends in と, itself a
+        // particle elsewhere, so the break before を read as a word's end.
+        const rows = linesOf(lay([sentence(0, 3000, '本当はずっと君のことを待っていたんだよ。')], {}, { language: 'ja' }));
+        expect(rows.length).toBe(2);
+        for (const row of rows) expect(row.startsWith('を') ? `"${row}" starts with を` : 'ok').toBe('ok');
+        expectKept([{ text: rows.join('\n') }], ['ことを']);
+    });
+
     it('breaks Japanese at a change of script, and keeps a Latin name whole', () => {
         const text = 'これはiPhone 15 Pro Maxの新しいカメラです。すごいでしょう？';
         expectKept(lay([sentence(0, 5000, text)], {}, { language: 'ja' }), ['iPhone 15 Pro Max', 'カメラ']);

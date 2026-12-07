@@ -125,6 +125,9 @@ const COST = Object.freeze({
     wordEdge: 3,
     cjk: 6,
     plain: 8,
+    // A line starting with the particle of the word before (君のこと / を):
+    // dearer than a break anywhere else in CJK text.
+    beforeParticle: 10,
     // After a hyphen or a slash inside one word (tokenize): for a word wider
     // than the line; a protected pair aside, the last place to break.
     insideWord: 12,
@@ -326,9 +329,10 @@ const firstLetter = (text) => [...text].find((ch) => LETTER_OR_DIGIT.test(ch)) |
 const unspacedCost = (a, b, rules) => {
     const end = lastLetter(a.text), start = firstLetter(b.text);
     if (end === null || start === null) return COST.cjk;
+    // A particle belongs to the word before it: first, since the word before
+    // may end in a character that is a particle elsewhere (こと|を).
+    if (rules.breakAfter.has(start)) return COST.beforeParticle;
     if (rules.breakAfter.has(end) || rules.breakBefore.has(start)) return COST.wordEdge;
-    // A particle belongs to the word before it.
-    if (rules.breakAfter.has(start)) return COST.cjk;
     const from = classOf(end), to = classOf(start);
     if (rules.scriptChange && from !== to && !rules.sameWord.has(`${from}>${to}`)) return COST.wordEdge;
     return COST.cjk;
