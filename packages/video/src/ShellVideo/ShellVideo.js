@@ -664,6 +664,11 @@ function ShellVideo(options) {
                 onPropChanged('muted');
                 onPropChanged('subtitlesTracks');
                 onPropChanged('selectedSubtitlesTrackId');
+                // The audio list too: the web must not read the previous
+                // file's tracks until mpv reports the next one's (the
+                // series' AI default picks an aid from this list).
+                onPropChanged('audioTracks');
+                onPropChanged('selectedAudioTrackId');
                 onPropChanged('chapters');
                 setBackground(true);
                 break;
