@@ -20,6 +20,27 @@ const canvasContext = () => {
     return context;
 };
 
+// A font's size in px and its families (quotes and spacing aside).
+const SIZE_AND_FAMILIES = /(\d*\.?\d+)px\s+(.+)$/;
+const familiesOf = (list) => list.split(',').map((family) => family.trim().replace(/^["']|["']$/g, '')).join(',');
+
+/**
+ * The canvas keeps its old font, silently, when it cannot parse the one it
+ * is set to (10px sans-serif at first): every width after that would be
+ * wrong. So the font is read back, and a canvas without the size and
+ * families asked for fails loud. The canvas serializes a font its own way
+ * (normal style and weight left out, a fractional size to 6 digits), so
+ * those two are what is compared.
+ */
+const checkFont = (asked, canvas) => {
+    const want = SIZE_AND_FAMILIES.exec(asked), got = SIZE_AND_FAMILIES.exec(canvas.font);
+    const same = want !== null && got !== null && Math.abs(Number(want[1]) - Number(got[1])) < 0.01 &&
+        familiesOf(want[2]) === familiesOf(got[2]);
+    if (!same) {
+        throw new Error(`textMeasure: the canvas did not take the font ${JSON.stringify(asked)} (it has ${JSON.stringify(canvas.font)})`);
+    }
+};
+
 /**
  * @param {string} font a CSS font ("normal 400 43.2px Nunito Sans, ...")
  * @returns {(text: string) => number} a text's width in px
@@ -31,11 +52,16 @@ const measureIn = (font) => {
         byFont.set(font, widths);
     }
     const known = widths;
+    let checked = false;
     return (text) => {
         let width = known.get(text);
         if (width === undefined) {
             const canvas = canvasContext();
             canvas.font = font;
+            if (!checked) {
+                checkFont(font, canvas);
+                checked = true;
+            }
             width = canvas.measureText(text).width;
             known.set(text, width);
         }
