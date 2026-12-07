@@ -73,8 +73,10 @@ const MIN_LINE_CHARS: usize = 4;
 /// The spoken language is the majority of the first regions with text.
 const DETECT_REGIONS: usize = 5;
 /// Recorded in the transcript cache: a change to how audio becomes regions
-/// or lines invalidates what an older build saved.
-const SEGMENTATION: u32 = 1;
+/// or lines invalidates what an older build saved. 2: the track's language
+/// tag is the prior on each region's language (a transcript made under the
+/// first regions' vote can hold a whole track in the wrong language, 0.1.54).
+const SEGMENTATION: u32 = 2;
 /// A chunk whose decode failed (torrent region not downloaded yet) is retried
 /// after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -144,8 +146,14 @@ struct Inner {
     done: BTreeMap<u32, Vec<Segment>>,
     /// Chunks whose decode failed, and when to try them again.
     retry_after: BTreeMap<u32, Instant>,
-    /// The spoken language (the model's name for it), locked by the vote.
+    /// The spoken language (the model's name for it): the track's tag when
+    /// it has one the model knows (see `prior`), else locked by the vote.
     language: Option<String>,
+    /// The language the audio track is tagged with, as the model names it:
+    /// a strong prior on each region's language, never a force
+    /// ([`hear_with_prior`]). None: untagged (or a language the model does
+    /// not know), and the vote decides.
+    prior: Option<String>,
     /// The language the model named for each region with text, until
     /// `DETECT_REGIONS` of them decide.
     votes: Vec<String>,
@@ -227,6 +235,19 @@ impl Inner {
     /// The spoken language's ISO code, what the web labels the track with.
     fn language_code(&self) -> Option<String> {
         self.language.as_deref().and_then(asr::language_code).map(str::to_owned)
+    }
+
+    /// The decoded track's language tag (mpv's `lang`). A tag the model
+    /// knows is the prior and the transcript's language, whatever a cached
+    /// transcript or the vote said; none leaves the vote to decide.
+    fn tagged(&mut self, tag: Option<&str>) {
+        let prior = tag.and_then(asr::language_of_tag).map(str::to_owned);
+        if prior.is_some() && prior != self.prior {
+            tracing::info!("transcribe: the audio track is tagged {tag:?}: {prior:?} is the prior on each region's language");
+            self.language = prior.clone();
+            self.votes.clear();
+        }
+        self.prior = prior;
     }
 
     /// Counts the language one region was heard in, while none is locked.
@@ -703,16 +724,75 @@ struct Stats {
     decodes: DecodeWatch,
 }
 
+/// How much likelier than the track's tagged language another one must be,
+/// by the model's own reckoning for one region, to be what the region is
+/// heard in. The tag is a strong prior, not a force: a song or a line in
+/// another language still comes out in that language when the model is sure
+/// of it, while a region it hesitates on (an English line it half-hears as
+/// Japanese) is heard in the track's language. Measured on Common Voice
+/// clips under an English prior (STATUS.md, ai-subs-track-truth): 54 Japanese
+/// clips the model named Japanese at odds of at least e^6.56 (about 700) over
+/// English, median e^12.3, so 100 leaves real speech in another language
+/// alone with room to spare; 60 English clips: none named Japanese.
+const TAG_PRIOR_ODDS: f64 = 100.0;
+
+/// What [`hear_with_prior`] needs of the recognizer (the engine; a fake in
+/// the tests).
+trait Hearing {
+    fn recognize(&mut self, audio: &[f32], language: Option<&str>) -> Result<asr::Heard, String>;
+    fn language_logprob(&mut self, audio: &[f32], language: &str) -> Result<f32, String>;
+}
+
+impl Hearing for asr::Engine {
+    fn recognize(&mut self, audio: &[f32], language: Option<&str>) -> Result<asr::Heard, String> {
+        asr::Engine::recognize(self, audio, language)
+    }
+    fn language_logprob(&mut self, audio: &[f32], language: &str) -> Result<f32, String> {
+        asr::Engine::language_logprob(self, audio, language)
+    }
+}
+
+/// Whether a region the model named `other` stays in that language against
+/// the track's `prior`: the model's odds for it (`other_logprob` against
+/// `prior_logprob`, the same region) must beat [`TAG_PRIOR_ODDS`].
+fn other_language_stands(other_logprob: f32, prior_logprob: f32) -> bool {
+    (other_logprob - prior_logprob) as f64 > TAG_PRIOR_ODDS.ln()
+}
+
+/// One region heard with the track's tagged language as the prior. The model
+/// names the language itself (no extra work when it names the prior, the
+/// usual case); when it names another, both are scored on the region and the
+/// other stands only by [`other_language_stands`], else the region is heard
+/// again in the prior.
+fn hear_with_prior(engine: &mut impl Hearing, audio: &[f32], prior: &str) -> Result<asr::Heard, String> {
+    let heard = engine.recognize(audio, None)?;
+    let Some(named) = heard.language.clone() else { return Ok(heard) };
+    if named.eq_ignore_ascii_case(prior) || heard.text.trim().is_empty() {
+        return Ok(heard);
+    }
+    let other = engine.language_logprob(audio, &named)?;
+    let tagged = engine.language_logprob(audio, prior)?;
+    if other_language_stands(other, tagged) {
+        tracing::debug!("transcribe: a region stays {named} against the track's {prior} (log-odds {:.2})", other - tagged);
+        return Ok(heard);
+    }
+    tracing::debug!("transcribe: a region the model named {named} is heard in the track's {prior} (log-odds {:.2})", other - tagged);
+    engine.recognize(audio, Some(prior))
+}
+
 /// Decode one chunk with the audio around its edges, cut it into speech
 /// regions, recognize each and show its lines. False when the run was
 /// superseded meanwhile (nothing of the chunk is kept).
 fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut Stats) -> Result<bool, String> {
     let (app, arc, key) = (&job.app, &job.arc, &job.key);
     let window = ChunkWindow::of(chunk);
-    let samples = match crate::autosync::decode_pcm(&key.url, key.track, window.from_ms as f64 / 1000.0, (window.to_ms - window.from_ms) as f64 / 1000.0) {
-        Ok(samples) => {
+    let samples = match crate::autosync::decode_pcm_tagged(&key.url, key.track, window.from_ms as f64 / 1000.0, (window.to_ms - window.from_ms) as f64 / 1000.0) {
+        Ok(decoded) => {
             stats.decodes.decoded();
-            samples
+            if job.with_current(|inner| inner.tagged(decoded.tag.as_deref()))?.is_none() {
+                return Ok(false);
+            }
+            decoded.samples
         }
         Err(e) => {
             // Typically a torrent region that is not downloaded yet; the
@@ -758,16 +838,25 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         if job.superseded() {
             return Ok(false);
         }
-        let language = arc.lock().map_err(|_| "transcribe: poisoned")?.language.clone();
+        let (language, prior) = {
+            let inner = arc.lock().map_err(|_| "transcribe: poisoned")?;
+            (inner.language.clone(), inner.prior.clone())
+        };
         let region = &span[ms_to_samples(bin_ms(first_bin))..ms_to_samples(bin_ms(end_bin)).min(span.len())];
         let audio: Vec<f32> = region.iter().map(|&s| s as f32 / 32768.0).collect();
         voiced_s += audio.len() as f64 / SAMPLE_RATE as f64;
-        let heard = engine.recognize(&audio, language.as_deref())?;
-        if let (None, Some(name)) = (&language, heard.language) {
-            if !heard.text.trim().is_empty() && job.with_current(|inner| inner.vote(name))?.is_none() {
-                return Ok(false);
+        let heard = match &prior {
+            Some(prior) => hear_with_prior(engine, &audio, prior)?,
+            None => {
+                let heard = engine.recognize(&audio, language.as_deref())?;
+                if let (None, Some(name)) = (&language, heard.language.clone()) {
+                    if !heard.text.trim().is_empty() && job.with_current(|inner| inner.vote(name))?.is_none() {
+                        return Ok(false);
+                    }
+                }
+                heard
             }
-        }
+        };
         lines.extend(lines_of(&heard.text, start_ms + bin_ms(first_bin), start_ms + bin_ms(end_bin)));
     }
     let segments = readable(lines);
@@ -1321,6 +1410,73 @@ mod tests {
         assert_eq!(inner.language.as_deref(), Some("English"), "locked");
     }
 
+    /// A tagged track: the tag is the transcript's language from the first
+    /// decode, over a cached or voted one, and the vote is out of it. An
+    /// untagged one (or "und") leaves the vote to decide.
+    #[test]
+    fn a_tagged_track_is_the_prior_not_the_vote() {
+        let mut inner = Inner::default();
+        inner.language = Some("Japanese".into());
+        inner.tagged(Some("eng"));
+        assert_eq!(inner.prior.as_deref(), Some("English"));
+        assert_eq!(inner.language.as_deref(), Some("English"));
+        assert_eq!(inner.language_code().as_deref(), Some("en"));
+        let mut untagged = Inner::default();
+        untagged.tagged(Some("und"));
+        untagged.tagged(None);
+        assert_eq!((untagged.prior, untagged.language), (None, None));
+    }
+
+    /// A recognizer whose answers are set per language: what the free decode
+    /// names, each language's log-probability, and every call made.
+    struct Fake {
+        named: &'static str,
+        logprobs: Vec<(&'static str, f32)>,
+        calls: Vec<String>,
+    }
+
+    impl Hearing for Fake {
+        fn recognize(&mut self, _audio: &[f32], language: Option<&str>) -> Result<asr::Heard, String> {
+            self.calls.push(format!("recognize {language:?}"));
+            let language = language.unwrap_or(self.named);
+            Ok(asr::Heard { language: Some(language.into()), text: format!("words in {language}") })
+        }
+        fn language_logprob(&mut self, _audio: &[f32], language: &str) -> Result<f32, String> {
+            self.calls.push(format!("score {language}"));
+            self.logprobs.iter().find(|(l, _)| *l == language).map(|(_, lp)| *lp).ok_or_else(|| format!("no score for {language}"))
+        }
+    }
+
+    /// Michael 2026-12-07: "we need to give priority to the soundtrack
+    /// language, there still might be elements in other languages but less
+    /// likely". A region the model names in the track's language costs
+    /// nothing more; one it names otherwise but hesitates on is heard in the
+    /// track's language; one it is sure of keeps its own.
+    #[test]
+    fn the_tracks_language_is_a_strong_prior_not_a_force() {
+        let mut agrees = Fake { named: "English", logprobs: vec![], calls: vec![] };
+        let heard = hear_with_prior(&mut agrees, &[0.0; 16], "English").unwrap();
+        assert_eq!(heard.text, "words in English");
+        assert_eq!(agrees.calls, ["recognize None"]);
+
+        // The model says Japanese at odds e^1.5 (about 4.5 to 1): under the
+        // prior's 100, so the region is heard in English.
+        let mut hesitates = Fake { named: "Japanese", logprobs: vec![("Japanese", -0.2), ("English", -1.7)], calls: vec![] };
+        let heard = hear_with_prior(&mut hesitates, &[0.0; 16], "English").unwrap();
+        assert_eq!((heard.language.as_deref(), heard.text.as_str()), (Some("English"), "words in English"));
+        assert_eq!(hesitates.calls, ["recognize None", "score Japanese", "score English", "recognize Some(\"English\")"]);
+
+        // Sure of Japanese (odds e^8): a Japanese song on an English track
+        // stays Japanese.
+        let mut sure = Fake { named: "Japanese", logprobs: vec![("Japanese", -0.001), ("English", -8.0)], calls: vec![] };
+        let heard = hear_with_prior(&mut sure, &[0.0; 16], "English").unwrap();
+        assert_eq!(heard.text, "words in Japanese");
+        assert_eq!(sure.calls.len(), 3, "no second decode");
+
+        assert!(other_language_stands(-0.01, -0.01 - (TAG_PRIOR_ODDS.ln() as f32) - 0.01));
+        assert!(!other_language_stands(-0.01, -0.01 - (TAG_PRIOR_ODDS.ln() as f32) + 0.01));
+    }
+
     #[test]
     fn chunks_go_forward_from_the_playhead_then_back() {
         let mut inner = Inner { end_chunk: Some(5), ..Inner::default() };
@@ -1560,6 +1716,8 @@ mod tests {
         let total_ms = samples_to_ms(samples.len());
         let chunks = (total_ms as f64 / CHUNK_MS as f64).ceil() as u32;
         let mut inner = Inner::default();
+        // RILLIO_ASR_TAG: the track's language tag ("eng"), as a decode reads it.
+        inner.tagged(std::env::var("RILLIO_ASR_TAG").ok().as_deref());
         let mut out = Vec::new();
         let (mut busy, mut voiced) = (0.0f64, 0.0f64);
         let run = Instant::now();
@@ -1577,10 +1735,17 @@ mod tests {
             for (a, b) in regions(&crate::autosync::speech_bins(span).unwrap()) {
                 let region: Vec<f32> = span[ms_to_samples(bin_ms(a))..ms_to_samples(bin_ms(b)).min(span.len())].iter().map(|&s| s as f32 / 32768.0).collect();
                 voiced += region.len() as f64 / SAMPLE_RATE as f64;
-                let heard = engine.recognize(&region, inner.language.as_deref()).unwrap();
-                if let (None, Some(name)) = (&inner.language, heard.language) {
-                    inner.vote(name);
-                }
+                let heard = match inner.prior.clone() {
+                    Some(prior) => hear_with_prior(&mut engine, &region, &prior).unwrap(),
+                    None => {
+                        let heard = engine.recognize(&region, inner.language.as_deref()).unwrap();
+                        if let (None, Some(name)) = (&inner.language, heard.language.clone()) {
+                            inner.vote(name);
+                        }
+                        heard
+                    }
+                };
+                eprintln!("region {:.2}-{:.2}s {:?}: {}", (start_ms + bin_ms(a)) as f64 / 1000.0, (start_ms + bin_ms(b)) as f64 / 1000.0, heard.language, heard.text);
                 lines.extend(lines_of(&heard.text, start_ms + bin_ms(a), start_ms + bin_ms(b)));
             }
             let took = t.elapsed().as_secs_f64();
@@ -1603,6 +1768,48 @@ mod tests {
         phase("after-recognition");
         drop(engine);
         phase("released");
+    }
+
+    /// THE PRIOR'S MEASUREMENT on a real GPU (ignored, through gpu-go): per
+    /// clip (one utterance, one region), the language the model names on its
+    /// own, its log-probability for the clip's true language, the named one
+    /// and the prior, and what [`hear_with_prior`] decides. One TSV row per
+    /// clip to `$RILLIO_LANG_OUT`.
+    ///   RILLIO_MODELS_DIR=<component-v1> RILLIO_LANG_CLIPS=<path TAB true language per line>
+    ///   RILLIO_LANG_PRIOR=English RILLIO_LANG_OUT=<out.tsv>
+    ///   cargo test --lib transcribe::tests::language_on_real_clips -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn language_on_real_clips() {
+        let list = std::fs::read_to_string(std::env::var("RILLIO_LANG_CLIPS").expect("RILLIO_LANG_CLIPS")).unwrap();
+        let prior = std::env::var("RILLIO_LANG_PRIOR").expect("RILLIO_LANG_PRIOR");
+        let manifest = Manifest::embedded();
+        let root = asr::model_root(&std::env::temp_dir(), &manifest);
+        assert!(root.dev, "set {}", asr::MODELS_DIR_ENV);
+        asr::verify(&manifest, &root.path).unwrap();
+        let adapter = asr::pick_adapter(&asr::adapters()).unwrap();
+        let mut engine = asr::Engine::load(&adapter, &root.path).unwrap();
+        let mut rows = vec!["clip\ttrue\tnamed\tlp_true\tlp_named\tlp_prior\tdecided\ttext".to_owned()];
+        for line in list.lines().filter(|l| !l.trim().is_empty()) {
+            let (path, truth) = line.split_once('\t').expect("path TAB language");
+            let audio = qwen3_asr_gpu::load_wav16k(std::path::Path::new(path)).unwrap();
+            let free = engine.recognize(&audio, None).unwrap();
+            let named = free.language.clone().unwrap_or_default();
+            let mut score = |language: &str| if language.is_empty() { f32::NAN } else { engine.language_logprob(&audio, language).unwrap() };
+            let (lp_true, lp_named, lp_prior) = (score(truth), score(&named), score(&prior));
+            let decided = hear_with_prior(&mut engine, &audio, &prior).unwrap();
+            let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+            let row = format!(
+                "{name}\t{truth}\t{named}\t{lp_true:.3}\t{lp_named:.3}\t{lp_prior:.3}\t{}\t{}",
+                decided.language.unwrap_or_default(),
+                decided.text.replace(['\t', '\n'], " ")
+            );
+            eprintln!("{row}");
+            rows.push(row);
+        }
+        if let Ok(out) = std::env::var("RILLIO_LANG_OUT") {
+            std::fs::write(out, rows.join("\n") + "\n").unwrap();
+        }
     }
 
     #[test]

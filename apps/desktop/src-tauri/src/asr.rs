@@ -276,6 +276,31 @@ impl Engine {
         }
     }
 
+    /// The model's log-probability that this region's language is `language`
+    /// (a model language name): how likely it is to say "language <name>"
+    /// before the text, from one teacher-forced pass over the prompt with
+    /// "language" already said (the model's own first token) and the name and
+    /// the text tag forced. Comparable between languages for the same audio.
+    pub fn language_logprob(&mut self, wav16k: &[f32], language: &str) -> Result<f32, String> {
+        use qwen3_asr::Recognizer as _;
+        let model = self.model.as_mut().ok_or("asr: the engine was released")?;
+        let forced = model
+            .tokenizer()
+            .encode(&format!(" {language}<asr_text>"))
+            .map_err(|e| format!("asr: tokenizing the language name {language}: {e:#}"))?;
+        let request = qwen3_asr::Request { prefix: "language".into(), ..Default::default() };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.forced_logits(wav16k, &request, &forced)));
+        let logits = match result {
+            Ok(Ok((logits, _encoder))) => logits,
+            Ok(Err(e)) => return Err(format!("asr: scoring the language failed: {e:#}")),
+            Err(_) => {
+                self.release();
+                return Err("asr: the graphics driver failed while scoring the language".into());
+            }
+        };
+        sequence_logprob(&logits, &forced)
+    }
+
     /// Drops the model (its buffers and recorded decode step) and asks the
     /// device's pools to give the freed pages back to the driver.
     fn release(&mut self) {
@@ -301,44 +326,78 @@ impl Drop for Engine {
     }
 }
 
+/// The log-probability of the tokens `forced` under teacher-forced logits:
+/// row i (of `forced.len() + 1`, each a vocabulary's worth) predicts
+/// `forced[i]`.
+fn sequence_logprob(logits: &[f32], forced: &[u32]) -> Result<f32, String> {
+    let rows = forced.len() + 1;
+    if forced.is_empty() || logits.len() % rows != 0 {
+        return Err(format!("asr: {} logits are not {rows} rows", logits.len()));
+    }
+    let vocab = logits.len() / rows;
+    let mut sum = 0.0f64;
+    for (i, &token) in forced.iter().enumerate() {
+        let row = &logits[i * vocab..(i + 1) * vocab];
+        let target = *row.get(token as usize).ok_or_else(|| format!("asr: token {token} is past the vocabulary of {vocab}"))?;
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let norm = row.iter().map(|&x| ((x - max) as f64).exp()).sum::<f64>().ln() + max as f64;
+        sum += target as f64 - norm;
+    }
+    Ok(sum as f32)
+}
+
 /// The ISO 639-1 code (639-3 for Cantonese) of a model language name, what
 /// the web labels the track with.
 pub fn language_code(name: &str) -> Option<&'static str> {
-    LANGUAGES.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(code, _)| *code)
+    LANGUAGES.iter().find(|(_, _, n)| n.eq_ignore_ascii_case(name)).map(|(code, _, _)| *code)
 }
 
-/// The model's 30 languages (qwen3_asr::text::SUPPORTED_LANGUAGES) by code.
-const LANGUAGES: &[(&str, &str)] = &[
-    ("ar", "Arabic"),
-    ("cs", "Czech"),
-    ("da", "Danish"),
-    ("de", "German"),
-    ("el", "Greek"),
-    ("en", "English"),
-    ("es", "Spanish"),
-    ("fa", "Persian"),
-    ("fi", "Finnish"),
-    ("fr", "French"),
-    ("hi", "Hindi"),
-    ("hu", "Hungarian"),
-    ("id", "Indonesian"),
-    ("it", "Italian"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-    ("mk", "Macedonian"),
-    ("ms", "Malay"),
-    ("nl", "Dutch"),
-    ("pl", "Polish"),
-    ("pt", "Portuguese"),
-    ("ro", "Romanian"),
-    ("ru", "Russian"),
-    ("sv", "Swedish"),
-    ("th", "Thai"),
-    ("tl", "Filipino"),
-    ("tr", "Turkish"),
-    ("vi", "Vietnamese"),
-    ("yue", "Cantonese"),
-    ("zh", "Chinese"),
+/// The model's name for the language an audio track is tagged with (mpv's
+/// `lang`: ISO 639-2, bibliographic or terminological, or 639-1, sometimes
+/// with a region, "en-US"). None for no tag, "und", or a language the model
+/// does not know.
+pub fn language_of_tag(tag: &str) -> Option<&'static str> {
+    let base = tag.trim().split(['-', '_']).next()?.to_ascii_lowercase();
+    LANGUAGES
+        .iter()
+        .find(|(one, others, _)| *one == base || others.contains(&base.as_str()))
+        .map(|(_, _, name)| *name)
+}
+
+/// The model's 30 languages (qwen3_asr::text::SUPPORTED_LANGUAGES): the code
+/// the web labels with, the other codes a track may be tagged with (ISO
+/// 639-2/T, 639-2/B where it differs, 639-3), the model's name.
+const LANGUAGES: &[(&str, &[&str], &str)] = &[
+    ("ar", &["ara"], "Arabic"),
+    ("cs", &["ces", "cze"], "Czech"),
+    ("da", &["dan"], "Danish"),
+    ("de", &["deu", "ger"], "German"),
+    ("el", &["ell", "gre"], "Greek"),
+    ("en", &["eng"], "English"),
+    ("es", &["spa"], "Spanish"),
+    ("fa", &["fas", "per"], "Persian"),
+    ("fi", &["fin"], "Finnish"),
+    ("fr", &["fra", "fre"], "French"),
+    ("hi", &["hin"], "Hindi"),
+    ("hu", &["hun"], "Hungarian"),
+    ("id", &["ind"], "Indonesian"),
+    ("it", &["ita"], "Italian"),
+    ("ja", &["jpn"], "Japanese"),
+    ("ko", &["kor"], "Korean"),
+    ("mk", &["mkd", "mac"], "Macedonian"),
+    ("ms", &["msa", "may"], "Malay"),
+    ("nl", &["nld", "dut"], "Dutch"),
+    ("pl", &["pol"], "Polish"),
+    ("pt", &["por"], "Portuguese"),
+    ("ro", &["ron", "rum"], "Romanian"),
+    ("ru", &["rus"], "Russian"),
+    ("sv", &["swe"], "Swedish"),
+    ("th", &["tha"], "Thai"),
+    ("tl", &["tgl", "fil"], "Filipino"),
+    ("tr", &["tur"], "Turkish"),
+    ("vi", &["vie"], "Vietnamese"),
+    ("yue", &[], "Cantonese"),
+    ("zh", &["zho", "chi", "cmn"], "Chinese"),
 ];
 
 #[cfg(test)]
@@ -409,6 +468,40 @@ mod tests {
         for name in qwen3_asr::text::SUPPORTED_LANGUAGES {
             assert!(language_code(name).is_some(), "{name} has no code");
         }
+    }
+
+    /// An audio track's tag, as files carry it, names the model's language.
+    #[test]
+    fn track_tags_map_to_model_languages() {
+        assert_eq!(language_of_tag("eng"), Some("English"));
+        assert_eq!(language_of_tag("jpn"), Some("Japanese"));
+        assert_eq!(language_of_tag("ja"), Some("Japanese"));
+        assert_eq!(language_of_tag("ger"), Some("German"));
+        assert_eq!(language_of_tag("deu"), Some("German"));
+        assert_eq!(language_of_tag("en-US"), Some("English"));
+        assert_eq!(language_of_tag("pt_BR"), Some("Portuguese"));
+        assert_eq!(language_of_tag(" FRE "), Some("French"));
+        assert_eq!(language_of_tag("und"), None);
+        assert_eq!(language_of_tag("heb"), None, "Hebrew is not one of the model's languages");
+        assert_eq!(language_of_tag(""), None);
+        for name in qwen3_asr::text::SUPPORTED_LANGUAGES {
+            let code = language_code(name).unwrap();
+            assert_eq!(language_of_tag(code), Some(name), "{code}");
+        }
+    }
+
+    /// The forced tokens' log-probability: each row's log-softmax at its token.
+    #[test]
+    fn a_forced_sequence_scores_its_tokens() {
+        // Two rows predict the two forced tokens; the third (after the last)
+        // is not part of the score.
+        let ln = |x: f64| x.ln();
+        let logits = [0.0, 0.0, 0.0, 0.0, ln(3.0) as f32, 0.0, 9.0, 9.0, 9.0];
+        let lp = sequence_logprob(&logits, &[2, 1]).unwrap();
+        let expected = ln(1.0 / 3.0) + ln(3.0 / 5.0);
+        assert!((lp as f64 - expected).abs() < 1e-5, "{lp} vs {expected}");
+        assert!(sequence_logprob(&logits, &[2, 7]).is_err(), "a token past the vocabulary");
+        assert!(sequence_logprob(&logits[..8], &[2, 1]).is_err(), "rows that do not divide");
     }
 
     // ---- install ---------------------------------------------------------

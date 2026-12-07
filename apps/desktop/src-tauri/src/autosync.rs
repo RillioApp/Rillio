@@ -361,12 +361,35 @@ fn audio_track_from(track_list: Option<String>, track: AudioTrack) -> Result<Str
     selected_audio_track(&list, track)
 }
 
+/// The language `track` is tagged with in mpv's `track-list` (its `lang`), if
+/// it carries one.
+fn track_tag(track_list: &str, track: AudioTrack) -> Option<String> {
+    let tracks: Vec<serde_json::Value> = serde_json::from_str(track_list).ok()?;
+    tracks
+        .iter()
+        .find(|t| t["type"] == "audio" && t["id"].as_u64() == Some(track.aid() as u64))
+        .and_then(|t| t["lang"].as_str())
+        .map(str::to_owned)
+}
+
+/// What [`decode_pcm_tagged`] decoded: 16 kHz mono samples, and the language
+/// the track is tagged with in the file (mpv's `lang`), when it has one.
+pub(crate) struct Decoded {
+    pub samples: Vec<i16>,
+    pub tag: Option<String>,
+}
+
+/// [`decode_pcm_tagged`] without the tag.
+pub(crate) fn decode_pcm(url: &str, track: AudioTrack, start_s: f64, length_s: f64) -> Result<Vec<i16>, String> {
+    decode_pcm_tagged(url, track, start_s, length_s).map(|decoded| decoded.samples)
+}
+
 /// Decode `[start_s, start_s + length_s)` of `url`'s audio `track` to 16 kHz
 /// mono s16 through a shadow mpv writing a WAV. Synchronous; returns once mpv
 /// reports END_FILE (the pcm ao is untimed, so this runs at decode speed, not
 /// playback speed). A track the file does not have fails with
 /// [`NO_SUCH_TRACK`]; there is no default to fall back to.
-pub(crate) fn decode_pcm(url: &str, track: AudioTrack, start_s: f64, length_s: f64) -> Result<Vec<i16>, String> {
+pub(crate) fn decode_pcm_tagged(url: &str, track: AudioTrack, start_s: f64, length_s: f64) -> Result<Decoded, String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -386,10 +409,13 @@ pub(crate) fn decode_pcm(url: &str, track: AudioTrack, start_s: f64, length_s: f
 
         let deadline = Instant::now() + DECODE_TIMEOUT;
         let mut checked = false;
+        let mut tag = None;
         loop {
             match mpv.wait_event(0.5) {
                 MpvEvent::FileLoaded => {
-                    let heard = audio_track_from(mpv.get_property_string("track-list"), track)?;
+                    let track_list = mpv.get_property_string("track-list");
+                    tag = track_list.as_deref().and_then(|list| track_tag(list, track));
+                    let heard = audio_track_from(track_list, track)?;
                     tracing::debug!("autosync: decoding audio track {heard} from {start_s:.1}s");
                     checked = true;
                     mpv.set_property("pause", "no").map_err(|e| format!("autosync: unpause: {e}"))?;
@@ -415,7 +441,7 @@ pub(crate) fn decode_pcm(url: &str, track: AudioTrack, start_s: f64, length_s: f
         // WAV header; read only after that.
         drop(mpv);
         let bytes = std::fs::read(&wav).map_err(|e| format!("autosync: reading {wav_path}: {e}"))?;
-        parse_wav_s16_mono(&bytes)
+        Ok(Decoded { samples: parse_wav_s16_mono(&bytes)?, tag })
     })();
     let _ = std::fs::remove_file(&wav);
     result
@@ -931,6 +957,16 @@ mod tests {
         let silent = selected_audio_track(r#"[{"id": 1, "type": "video", "selected": true}]"#, AudioTrack::new(1).unwrap()).unwrap_err();
         assert!(silent.contains("audio tracks: none"), "{silent}");
         assert!(selected_audio_track("not json", AudioTrack::new(1).unwrap()).is_err());
+    }
+
+    /// The decoded track's language tag, the AI subtitles' prior on what is
+    /// spoken: the requested track's own, none when it carries none.
+    #[test]
+    fn the_decoded_tracks_tag_is_its_own() {
+        assert_eq!(track_tag(DUAL_AUDIO, AudioTrack::new(1).unwrap()).as_deref(), Some("eng"));
+        assert_eq!(track_tag(DUAL_AUDIO, AudioTrack::new(3).unwrap()).as_deref(), Some("jpn"));
+        assert_eq!(track_tag(r#"[{"id": 1, "type": "audio", "selected": true}]"#, AudioTrack::new(1).unwrap()), None);
+        assert_eq!(track_tag(DUAL_AUDIO, AudioTrack::new(9).unwrap()), None);
     }
 
     /// Review 1, P3-5: mpv not answering `track-list` is a failed READ, not a
