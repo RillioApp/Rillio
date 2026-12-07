@@ -154,23 +154,30 @@ jobs:
           Copy-Item $exe.FullName "RillioSetup.exe"
           gh release upload $env:TAG_NAME "RillioSetup-$ver.exe" "RillioSetup.exe" --clobber --repo ${{ github.repository }}
 
+  # ANDROID PAUSED (Michael 2026-12-07: "lets skip android for now later
+  # revisit it, desktop only for now"). To bring it back: drop `if: false`
+  # here and on the two APK steps below, put `android` back in publish's
+  # `needs`, and the two APK names back in the SHA256SUMS loop.
   android:
+    if: false
     uses: ./.github/workflows/build-android.yml
     secrets: inherit
 
   publish:
-    needs: [desktop, android]
+    needs: [desktop]
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
+        if: false
         with:
           name: android-apk
 
       # Version-stable name for the website + a versioned copy, mirroring the
       # installer's two names.
       - name: Attach the APK
+        if: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
@@ -194,7 +201,7 @@ jobs:
           gh release download "$TAG_NAME" --repo "${{ github.repository }}" \
             --pattern 'RillioSetup*.exe' --dir . --clobber
           : > SHA256SUMS.txt
-          for f in "RillioSetup-$ver.exe" RillioSetup.exe "Rillio-AndroidTV-$ver.apk" Rillio-AndroidTV.apk; do
+          for f in "RillioSetup-$ver.exe" RillioSetup.exe; do
             [ -f "$f" ] || { echo "$f not found, cannot hash" >&2; exit 1; }
             sha256sum "$f" >> SHA256SUMS.txt
           done
