@@ -302,6 +302,15 @@ describe('subtitle layout: durations', () => {
         expect(japanese.endMs).toBeGreaterThanOrEqual(1317630 + 500);
     });
 
+    it('trims a Japanese span at the slowest Japanese delivery measured, not a scaled Latin one', () => {
+        // Review round 3: Tomb Raider's 331 voiced sentences put the slowest
+        // Japanese delivery (2nd percentile) at 1.6 characters a second; the
+        // Latin 2 scaled by the reading scale (0.7) kept music up for twice
+        // as long. そうだね。, 5 wide: its speech is taken to end 3125 ms in.
+        const [japanese] = lay([sentence(0, 11000, 'そうだね。')], {}, { language: 'ja' });
+        expect(japanese.endMs).toBe(Math.round(5 / 1.6 * 1000) + 500);
+    });
+
     it('keeps the word said at the last onset up for the time a short word takes, then the lead-out', () => {
         // Review round 3: the trim could end exactly on the last onset, so
         // 哇！ (Tomb Raider, speech resuming 2.94 s in) had only the 500 ms

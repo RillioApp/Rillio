@@ -66,30 +66,34 @@ const LEAD_OUT_MS = 500;
 /** The longest a line hangs past its speech, to be read or to reach the minimum (BBC: at most 1.5 s). */
 const LONGEST_HANG_MS = 1500;
 /**
- * The slowest a sentence is said, in Latin characters a second (other
- * scripts scaled like their reading speed). A speech span longer than its
- * text takes at this rate holds something else the voice detector kept
- * (music, noise): the sentence's speech is taken to end there, though never
- * before the place speech last resumes in it (`onsets`). An estimate, like
- * all timing inside a span, until word-level timing exists.
+ * The slowest a sentence is said, per script, in that script's characters a
+ * second (widthOf). A speech span longer than its text takes at this rate
+ * holds something else the voice detector kept (music, noise): the
+ * sentence's speech is taken to end there, though never before the word
+ * said where speech last resumes in it (`onsets`, SHORTEST_WORD_MS). An
+ * estimate, like all timing inside a span, until word-level timing exists.
  *
- * Measured, not guessed (review round 2: the earlier 5, a third of
+ * Measured, not guessed (review round 2: the earlier 5 Latin, a third of
  * conversational English, cut 19 of Sintel's 61 sentences and 25 of Tomb
  * Raider's 356 while the voice was still going). Over the two films the
  * AI subtitles were replayed on, each sentence the dialogue audio confirms
  * as voiced (the centre channel of Sintel's 5.1 mix, 8 dB over the others;
  * the vocals stem of Tomb Raider; voiced for at least half the time from
  * the sentence's start to its last voiced moment), its width over that
- * time: Sintel's 58 Latin sentences, 2nd percentile 2.13 a second (the
- * slowest: "Skills." 1.97, "Scales." 2.08, "A dragon." 2.41, single words
- * drawn out); Tomb Raider's 330 Japanese sentences, 2nd percentile 1.60
- * Japanese characters a second, 4.6 in Latin terms at the Japanese reading
- * scale. 2.13 rounded down is the Latin figure; scaled, it is below the
- * Japanese one too, so it trims Japanese later than measured, the safe side.
- * At 2 the trim cuts 6 of the 388 voiced sentences, 2 of them before their
- * voice ends.
+ * time, 2nd percentile:
+ * - Latin, Sintel: 2.12 over 57 sentences (the slowest: "Skills." 1.97,
+ *   "Scales." 2.08, "A dragon." 2.41, single words drawn out), rounded down
+ *   to 2. It rests on 57 sentences of one film: its 2nd percentile is about
+ *   the second slowest, so one more film could move it.
+ * - Japanese, Tomb Raider: 1.61 over 331 sentences (every sentence of the
+ *   Japanese track, Latin text in it counted the Japanese way as the layout
+ *   does), rounded down to 1.6.
+ * - Chinese, Korean: not measured; provisionally the Latin 2 scaled by
+ *   their reading scale, like their reading speed.
+ * At these the trim cuts 14 of the 388 voiced sentences, 5 of them 100 ms
+ * or more before their voice ends.
  */
-const SLOWEST_SPEECH_CPS = 2;
+const SLOWEST_SPEECH_CPS = Object.freeze({ latin: 2, japanese: 1.6, chinese: 2 * 11 / 20, korean: 2 * 11 / 20 });
 /**
  * The time a word said at a place speech resumes (an onset) takes, at the
  * least: the trim keeps the speech span this long past the last onset, so
@@ -515,7 +519,7 @@ const layoutSentence = (input, settings, language, fit) => {
     // Trimmed here, not in the shell: the span is the voice detector's
     // evidence and is stored as heard; how long a text can take to say is a
     // display estimate, and changing it must not need recognition again.
-    const longestSayMs = Math.round(sentence.width(0, sentence.tokens.length) / (SLOWEST_SPEECH_CPS * script.readingScale) * 1000);
+    const longestSayMs = Math.round(sentence.width(0, sentence.tokens.length) / SLOWEST_SPEECH_CPS[scriptName] * 1000);
     const heardEndMs = Math.max(input.endMs, startMs);
     // Speech resuming inside the span is speech: never trimmed before the
     // word said there is (SHORTEST_WORD_MS after the last onset).
