@@ -32,13 +32,12 @@
 //! its own, in any order. (The segmentation and timing rules come from the
 //! `ai-subtitles` branch's recognizer gate, docs/ai-subtitles there.)
 //!
-//! The language: a track tagged with one the model knows has it as a strong
-//! prior on each region (`hear_with_prior`), until regions against it over
-//! more media time than a song overrule the tag (`TAG_OVERRULE_SPAN_MS`).
-//! Another language stands only for a region with words in it (`has_words`,
-//! fillers.rs): the model is surest of the language of a grunt, which then
-//! shows nothing and counts for nothing; a line of fillers alone shows in
-//! no language (`worded`).
+//! The language: a track tagged with one the model knows is heard in it,
+//! every region in one pass (`hear`), until regions against it over more
+//! media time than a song overrule the tag (`TAG_OVERRULE_SPAN_MS`); only the
+//! regions sampled for that trial are heard free as well, and only a sample
+//! with words in it is evidence (`trial_sample`, `has_words`, fillers.rs: the
+//! model is surest of the language of a grunt).
 //! Otherwise it is the model's own: it names one per region, `DETECT_REGIONS`
 //! regions with text vote, and the winner is then forced on every later
 //! region, so a shout or a song cannot flip the track mid-film.
@@ -95,10 +94,10 @@ const DETECT_REGIONS: usize = 5;
 /// build of 0.1.55 before these could save overlapping cues, or a whole
 /// track in an opening song's language). 4: sentences with their speech span
 /// and onsets, laid out by the web (3 saved cues already held for reading
-/// time, without onsets). 5: another language than the track's tag stands
-/// only for a region with words in it (rule 2; 4 saved grunts as "嗯。"),
-/// and a line of fillers alone ("Hmm.", "うん。") shows in no language.
-const SEGMENTATION: u32 = 5;
+/// time, without onsets). 6: a tagged track is heard in its tag's language,
+/// every region (4 saved lines in whatever language the model named, grunts
+/// as "嗯。" and songs in theirs; 5 never shipped).
+const SEGMENTATION: u32 = 6;
 /// A chunk whose decode failed (torrent region not downloaded yet) is retried
 /// after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -174,9 +173,9 @@ struct Inner {
     /// it has one the model knows (see `prior`), else locked by the vote.
     language: Option<String>,
     /// The language the audio track is tagged with, as the model names it:
-    /// a strong prior on each region's language, never a force
-    /// ([`hear_with_prior`]). None: untagged (or a language the model does
-    /// not know), and the vote decides.
+    /// every region is heard in it ([`hear`]) until its trial overrules it.
+    /// None: untagged (or a language the model does not know, or
+    /// overruled), and the vote decides.
     prior: Option<String>,
     /// The track's tag as mpv read it ("eng"), for the log.
     tag: Option<String>,
@@ -294,13 +293,14 @@ impl Inner {
         self.tag = tag.map(str::to_owned);
     }
 
-    /// What one region with text was heard as ([`hear`]), its speech
-    /// starting at `at_ms` of media time: a vote while the track is untagged
-    /// and no language is locked; under a tag, maybe a sample of its trial.
-    /// The trial takes text regions `TAG_TRIAL_STEP_MS` or more apart in
-    /// media time, `TAG_TRIAL_REGIONS` of them; when `TAG_OVERRULED_AT` came
-    /// out in another language (each by the prior's odds, see
-    /// [`hear_with_prior`]), the tag is wrong for this track. Spaced so, the
+    /// What one region with text says of the track's language (the evidence
+    /// [`hear`] gives), its speech starting at `at_ms` of media time: a vote
+    /// while the track is untagged and no language is locked; under a tag, a
+    /// sample of its trial ([`Inner::wants_sample`]). The trial takes text
+    /// regions `TAG_TRIAL_STEP_MS` or more apart in media time,
+    /// `TAG_TRIAL_REGIONS` of them; when `TAG_OVERRULED_AT` came out in
+    /// another language (each by the prior's odds, see [`trial_sample`]),
+    /// the tag is wrong for this track. Spaced so, the
     /// samples against it span more than `TAG_OVERRULE_SPAN_MS`: an opening
     /// song alone cannot overrule a correct tag (review 0.1.55 round 2
     /// P1-1). Then the prior is dropped, said loudly, and the vote decides,
@@ -315,7 +315,7 @@ impl Inner {
         let Some(name) = heard.language.clone().filter(|name| has_words(&heard.text, Some(name))) else {
             return;
         };
-        let spaced = self.sampled_ms.iter().all(|&s| (s - at_ms).abs() >= TAG_TRIAL_STEP_MS);
+        let spaced = self.spaced(at_ms);
         let Some(prior) = self.prior.clone() else {
             if self.overruled.is_some() && self.language.is_none() {
                 if !spaced {
@@ -347,6 +347,19 @@ impl Inner {
         self.overruled = self.prior.take();
         self.language = None;
         self.votes.clear();
+    }
+
+    /// Whether a region at `at_ms` of media time is `TAG_TRIAL_STEP_MS` or
+    /// more from every region sampled so far.
+    fn spaced(&self, at_ms: i64) -> bool {
+        self.sampled_ms.iter().all(|&s| (s - at_ms).abs() >= TAG_TRIAL_STEP_MS)
+    }
+
+    /// Whether the tag's trial wants the region at `at_ms` as a sample (see
+    /// [`Inner::heard`]): the only regions under a tag heard free as well,
+    /// for their evidence ([`trial_sample`]).
+    fn wants_sample(&self, at_ms: i64) -> bool {
+        self.prior.is_some() && self.trial.len() < TAG_TRIAL_REGIONS && self.spaced(at_ms)
     }
 
     /// Counts the language one region was heard in, while none is locked.
@@ -870,7 +883,7 @@ const TAG_OVERRULED_AT: usize = 4;
 const TAG_OVERRULE_SPAN_MS: i64 = 180_000;
 const TAG_TRIAL_STEP_MS: i64 = TAG_OVERRULE_SPAN_MS / (TAG_OVERRULED_AT as i64 - 1);
 
-/// What [`hear_with_prior`] needs of the recognizer (the engine; a fake in
+/// What [`hear`] needs of the recognizer (the engine; a fake in
 /// the tests).
 trait Hearing {
     fn recognize(&mut self, audio: &[f32], language: Option<&str>) -> Result<asr::Heard, String>;
@@ -913,68 +926,62 @@ fn has_words(text: &str, language: Option<&str>) -> bool {
     gives_lines(text) && crate::fillers::words(text, language) >= MIN_WORDS
 }
 
-/// What a region was heard as, with its text only when it holds words
-/// ([`has_words`] in the language it came out in): a line of fillers or
-/// sounds alone ("Hmm.", "うん。", "嗯。") shows nothing in any language and
-/// is no evidence of one. Measured on the two replays: 31 such lines (Sintel
-/// 6, Tomb Raider King 25), none of Sintel's in its official subtitles, 19 of
-/// Tomb's with no official cue near them, 3 not voiced at all in the
-/// dialogue-only reference.
-fn worded(heard: asr::Heard) -> asr::Heard {
-    if heard.text.is_empty() || has_words(&heard.text, heard.language.as_deref()) {
-        return heard;
-    }
-    tracing::debug!("transcribe: a region heard as {:?} holds no words ({:?}): no line", heard.language, heard.text);
-    asr::Heard { text: String::new(), ..heard }
+/// What one region was heard as: `shown`, its lines; `evidence`, what it
+/// says of the track's language (a sample of the tag's trial, or a vote), if
+/// anything ([`Inner::heard`] takes it).
+struct RegionHeard {
+    shown: asr::Heard,
+    evidence: Option<asr::Heard>,
 }
 
-/// One region heard with the track's tagged language as the prior. The model
-/// names the language itself (no extra work when it names the prior, the
-/// usual case). A region without words ([`worded`]) comes out empty in any
-/// language, and when the model named another than the prior that costs no
-/// further decode (rule 2: the model is surest of a grunt's language, and
-/// heard again in the track's it is a grunt there too). One with words in
-/// another language is [`other_language_with_words`]'s. The result is
-/// labelled with the language it came out in ([`Inner::heard`] counts the
-/// ones that stood).
-fn hear_with_prior(engine: &mut impl Hearing, audio: &[f32], prior: &str) -> Result<asr::Heard, String> {
-    let heard = worded(engine.recognize(audio, None)?);
-    let Some(named) = heard.language.clone() else { return Ok(heard) };
-    if named.eq_ignore_ascii_case(prior) || heard.text.is_empty() {
-        return Ok(heard);
-    }
-    other_language_with_words(engine, audio, heard, &named, prior)
-}
-
-/// THE ONE PLACE that decides what a region with words in another language
-/// than the track's (`named`, the free decode `heard`) shows: today it is
-/// scored against the prior on the region in one pass (any name it writes,
-/// ours or not, see `asr::Engine::language_log_odds`) and stands in its own
-/// language by [`other_language_stands`], else it is heard again in the
-/// prior (and shows only if it holds words there). Forcing the track's
-/// language on a sung line can make the model write it in that language
-/// (an anime ending's Japanese lyrics came out as English sentences on an
-/// English track); whether that should replace showing the line in its own
-/// language is being measured, and changes here alone.
-fn other_language_with_words(engine: &mut impl Hearing, audio: &[f32], heard: asr::Heard, named: &str, prior: &str) -> Result<asr::Heard, String> {
-    let log_odds = engine.language_log_odds(audio, named, prior)?;
-    if other_language_stands(log_odds) {
-        tracing::debug!("transcribe: a region stays {named} against the track's {prior} (log-odds {log_odds:.2})");
-        return Ok(heard);
-    }
-    tracing::debug!("transcribe: a region the model named {named} is heard in the track's {prior} (log-odds {log_odds:.2})");
-    engine.recognize(audio, Some(prior)).map(worded)
-}
-
-/// One region heard as the track's state says: under the track's tag (the
-/// prior) while it has one, else in the locked `language`, else free (for
-/// the vote); a wordless one comes out empty ([`worded`]). What was heard
-/// goes to [`Inner::heard`].
-fn hear(engine: &mut impl Hearing, audio: &[f32], language: Option<&str>, prior: Option<&str>) -> Result<asr::Heard, String> {
+/// One region heard as the track's state says. Under a tag (the prior) every
+/// region is heard in the tag's language, in one pass (Michael 2026-12-08:
+/// "lets force the language to the sub source track language"): a song in
+/// another language comes out in the track's, a grunt as "Hmm.". Only a
+/// region the tag's trial wants as a sample (`sample`, see
+/// [`Inner::wants_sample`]) is heard free first, for its evidence
+/// ([`trial_sample`]): a mislabelled track must still be caught. Untagged
+/// (or after an overrule), in the locked `language`, else free for the vote,
+/// and what it shows is its evidence.
+fn hear(engine: &mut impl Hearing, audio: &[f32], language: Option<&str>, prior: Option<&str>, sample: bool) -> Result<RegionHeard, String> {
     match prior {
-        Some(prior) => hear_with_prior(engine, audio, prior),
-        None => engine.recognize(audio, language).map(worded),
+        Some(prior) if sample => trial_sample(engine, audio, prior),
+        Some(prior) => Ok(RegionHeard { shown: engine.recognize(audio, Some(prior))?, evidence: None }),
+        None => {
+            let heard = engine.recognize(audio, language)?;
+            Ok(RegionHeard { evidence: Some(heard.clone()), shown: heard })
+        }
     }
+}
+
+/// A sample of the tag's trial: heard free, and evidence only with words in
+/// it (rule 2, [`has_words`]: the model is surest of a grunt's language).
+/// Named the tag's language, it is evidence for the tag and is shown as it
+/// is (forcing the language it named decodes the same: one pass). Named
+/// another, the two are scored on the region in one pass (any name it
+/// writes, ours or not, see `asr::Engine::language_log_odds`): it is evidence
+/// against the tag only by [`other_language_stands`], else evidence for it,
+/// as heard in the tag's language. Shown, always, as heard in the tag's
+/// language.
+fn trial_sample(engine: &mut impl Hearing, audio: &[f32], prior: &str) -> Result<RegionHeard, String> {
+    let free = engine.recognize(audio, None)?;
+    let named_prior = free.language.as_deref().is_some_and(|named| named.eq_ignore_ascii_case(prior));
+    let Some(named) = free.language.clone().filter(|named| has_words(&free.text, Some(named))) else {
+        tracing::debug!("transcribe: a trial sample holds no words ({:?} {:?}): no evidence", free.language, free.text);
+        let shown = if named_prior { free } else { engine.recognize(audio, Some(prior))? };
+        return Ok(RegionHeard { shown, evidence: None });
+    };
+    if named_prior {
+        return Ok(RegionHeard { evidence: Some(free.clone()), shown: free });
+    }
+    let log_odds = engine.language_log_odds(audio, &named, prior)?;
+    let shown = engine.recognize(audio, Some(prior))?;
+    if other_language_stands(log_odds) {
+        tracing::debug!("transcribe: a trial sample stands {named} against the track's {prior} (log-odds {log_odds:.2})");
+        return Ok(RegionHeard { shown, evidence: Some(free) });
+    }
+    tracing::debug!("transcribe: a trial sample the model named {named} counts for the track's {prior} (log-odds {log_odds:.2})");
+    Ok(RegionHeard { evidence: Some(shown.clone()), shown })
 }
 
 /// Decode one chunk with the audio around its edges, cut it into speech
@@ -1035,19 +1042,21 @@ fn transcribe_chunk(job: &Job, engine: &mut asr::Engine, chunk: u32, stats: &mut
         if job.superseded() {
             return Ok(false);
         }
-        let (language, prior) = {
+        let at_ms = start_ms + bin_ms(region.speech.0);
+        let (language, prior, sample) = {
             let inner = arc.lock().map_err(|_| "transcribe: poisoned")?;
-            (inner.language.clone(), inner.prior.clone())
+            (inner.language.clone(), inner.prior.clone(), inner.wants_sample(at_ms))
         };
         let heard_audio = &span[ms_to_samples(bin_ms(region.audio.0))..ms_to_samples(bin_ms(region.audio.1)).min(span.len())];
         let audio: Vec<f32> = heard_audio.iter().map(|&s| s as f32 / 32768.0).collect();
         voiced_s += audio.len() as f64 / SAMPLE_RATE as f64;
-        let heard = hear(engine, &audio, language.as_deref(), prior.as_deref())?;
-        let at_ms = start_ms + bin_ms(region.speech.0);
-        if job.with_current(|inner| inner.heard(&heard, at_ms))?.is_none() {
-            return Ok(false);
+        let heard = hear(engine, &audio, language.as_deref(), prior.as_deref(), sample)?;
+        if let Some(evidence) = &heard.evidence {
+            if job.with_current(|inner| inner.heard(evidence, at_ms))?.is_none() {
+                return Ok(false);
+            }
         }
-        lines.extend(region_sentences(&heard.text, region, start_ms));
+        lines.extend(region_sentences(&heard.shown.text, region, start_ms));
     }
     let segments = lines;
     let took = t0.elapsed().as_secs_f64();
@@ -1714,83 +1723,106 @@ mod tests {
         }
     }
 
-    /// Michael 2026-12-07: "we need to give priority to the soundtrack
-    /// language, there still might be elements in other languages but less
-    /// likely". A region the model names in the track's language costs
-    /// nothing more; one it names otherwise but hesitates on is heard in the
-    /// track's language; one it is sure of keeps its own.
+    /// Hears one region as the worker does: a sample of the tag's trial when
+    /// the state wants one there, its evidence (if any) to the state; returns
+    /// what it shows.
+    fn hear_in(inner: &mut Inner, engine: &mut impl Hearing, at_ms: i64) -> asr::Heard {
+        let sample = inner.wants_sample(at_ms);
+        let heard = hear(engine, &[0.0; 16], inner.language.as_deref(), inner.prior.as_deref(), sample).unwrap();
+        if let Some(evidence) = &heard.evidence {
+            inner.heard(evidence, at_ms);
+        }
+        heard.shown
+    }
+
+    /// Michael 2026-12-08: "lets force the language to the sub source track
+    /// language". Under a tag every region is shown as heard in the tag's
+    /// language, in ONE pass: no free pass first, whatever the model would
+    /// name (a Japanese song over an English track comes out in English).
     #[test]
-    fn the_tracks_language_is_a_strong_prior_not_a_force() {
+    fn a_tagged_region_is_heard_in_the_tags_language_in_one_pass() {
+        let mut inner = Inner::default();
+        inner.tagged(Some("eng"));
+        // The trial took its sample here: the next region, a second later,
+        // is too near another sample to be one.
+        inner.sampled_ms.push(0);
+        let mut song = Fake::new("Japanese", vec![("Japanese", -0.001), ("English", -8.0)]);
+        let shown = hear_in(&mut inner, &mut song, 1_000);
+        assert_eq!((shown.language.as_deref(), shown.text.as_str()), (Some("English"), "words in English"));
+        assert_eq!(song.calls, ["recognize Some(\"English\")"]);
+        // Once the trial is full, never a free pass again.
+        let mut inner = Inner::default();
+        inner.tagged(Some("eng"));
+        inner.trial = vec!["English".into(); TAG_TRIAL_REGIONS];
+        let mut song = Fake::new("Japanese", vec![("Japanese", -0.001), ("English", -8.0)]);
+        hear_in(&mut inner, &mut song, 10 * TAG_TRIAL_STEP_MS);
+        assert_eq!(song.calls, ["recognize Some(\"English\")"]);
+    }
+
+    /// A sample of the tag's trial is heard free too, for its evidence: the
+    /// model's own language when it is sure of it over the tag
+    /// ([`other_language_stands`]), the tag's when it hesitates; scored for
+    /// both languages in one pass (review 0.1.55 P2-2). What it shows is
+    /// still the tag's language. A region the model names in the tag's
+    /// language costs no second pass (forcing the language it named decodes
+    /// the same).
+    #[test]
+    fn a_trial_sample_is_evidence_and_still_shows_the_tags_language() {
+        let sample = |engine: &mut Fake| hear(engine, &[0.0; 16], Some("English"), Some("English"), true).unwrap();
         let mut agrees = Fake::new("English", vec![]);
-        let heard = hear_with_prior(&mut agrees, &[0.0; 16], "English").unwrap();
-        assert_eq!(heard.text, "words in English");
+        let heard = sample(&mut agrees);
+        assert_eq!((heard.shown.text.as_str(), heard.evidence.unwrap().language.as_deref()), ("words in English", Some("English")));
         assert_eq!(agrees.calls, ["recognize None"]);
 
-        // The model says Japanese at odds e^1.5 (about 4.5 to 1): under the
-        // prior's 100, so the region is heard in English.
+        // Japanese at odds e^1.5 (about 4.5 to 1): under the prior's 100,
+        // evidence for the tag.
         let mut hesitates = Fake::new("Japanese", vec![("Japanese", -0.2), ("English", -1.7)]);
-        let heard = hear_with_prior(&mut hesitates, &[0.0; 16], "English").unwrap();
-        assert_eq!((heard.language.as_deref(), heard.text.as_str()), (Some("English"), "words in English"));
+        let heard = sample(&mut hesitates);
+        assert_eq!(heard.evidence.unwrap().language.as_deref(), Some("English"));
+        assert_eq!(heard.shown.text, "words in English");
         assert_eq!(hesitates.calls, ["recognize None", "score Japanese English", "recognize Some(\"English\")"]);
 
-        // Sure of Japanese (odds e^8): a Japanese song on an English track
-        // stays Japanese.
+        // Sure of Japanese (odds e^8): evidence against the tag, shown in
+        // English all the same.
         let mut sure = Fake::new("Japanese", vec![("Japanese", -0.001), ("English", -8.0)]);
-        let heard = hear_with_prior(&mut sure, &[0.0; 16], "English").unwrap();
-        assert_eq!(heard.text, "words in Japanese");
-        assert_eq!(sure.calls.len(), 2, "no second decode");
+        let heard = sample(&mut sure);
+        assert_eq!(heard.evidence.unwrap().language.as_deref(), Some("Japanese"));
+        assert_eq!((heard.shown.language.as_deref(), heard.shown.text.as_str()), (Some("English"), "words in English"));
 
         assert!(other_language_stands(TAG_PRIOR_ODDS.ln() as f32 + 0.01));
         assert!(!other_language_stands(TAG_PRIOR_ODDS.ln() as f32 - 0.01));
     }
 
-    /// Review 0.1.55 P2-2: a region the model names against the tag is
-    /// scored for both languages in ONE pass of the model over it, not one
-    /// pass (a full encoder run) per language.
-    #[test]
-    fn both_languages_are_scored_in_one_pass() {
-        let mut hesitates = Fake::new("Japanese", vec![("Japanese", -0.2), ("English", -1.7)]);
-        hear_with_prior(&mut hesitates, &[0.0; 16], "English").unwrap();
-        let scores = hesitates.calls.iter().filter(|c| c.starts_with("score")).count();
-        assert_eq!(scores, 1, "{:?}", hesitates.calls);
-    }
-
     /// Rule 2 (Michael 2026-12-08: "we know when the model is too sure and
-    /// we should handle it on our own"): another language than the track's
-    /// stands only for a region with words in it. The model is surest of a
-    /// grunt: on Sintel (English, tagged English) it named "嗯。" Chinese at
-    /// log-odds up to 7.96, past the prior's ln 100 = 4.61. Such a region
-    /// shows nothing, at no further decode (heard again in the track's
-    /// language, all 27 wordless regions named against the track in the two
-    /// replays came out wordless there too: "Hmm.", "ふん。"). A sung line
-    /// with words still stands in its language.
+    /// we should handle it on our own"), now for the evidence alone: a
+    /// wordless region is never evidence for or against the tag. The model
+    /// is surest of a grunt: on Sintel (English, tagged English) it named
+    /// "嗯。" Chinese at log-odds up to 7.96, past the prior's ln 100 = 4.61.
+    /// Such a sample is not scored, counts for nothing, and is shown as heard
+    /// in the tag's language ("Hmm.").
     #[test]
-    fn a_wordless_region_never_stands_in_another_language() {
-        let sure_chinese = || vec![("Chinese", -0.0003), ("English", -7.96)];
+    fn a_wordless_sample_is_no_evidence() {
         for grunt in ["嗯。", "啊哈。", "嗯嗯！", "啊，呃。"] {
-            let mut engine = Fake::new("Chinese", sure_chinese()).writing("Chinese", grunt).writing("English", "Hmm.");
-            let heard = hear_with_prior(&mut engine, &[0.0; 16], "English").unwrap();
-            assert_eq!(heard.text, "", "{grunt:?} stood");
-            assert_eq!(engine.calls, ["recognize None"], "{grunt:?}: no further decode");
+            let mut engine = Fake::new("Chinese", vec![("Chinese", -0.0003), ("English", -7.96)]).writing("Chinese", grunt).writing("English", "Hmm.");
+            let heard = hear(&mut engine, &[0.0; 16], Some("English"), Some("English"), true).unwrap();
+            assert!(heard.evidence.is_none(), "{grunt:?} is evidence");
+            assert_eq!(heard.shown.text, "Hmm.", "{grunt:?}");
+            assert_eq!(engine.calls, ["recognize None", "recognize Some(\"English\")"], "{grunt:?}: not scored");
         }
-        let mut song = Fake::new("Japanese", vec![("Japanese", -0.001), ("English", -8.0)]).writing("Japanese", "家でこっそり踊ろう。");
-        let heard = hear_with_prior(&mut song, &[0.0; 16], "English").unwrap();
-        assert_eq!((heard.language.as_deref(), heard.text.as_str()), (Some("Japanese"), "家でこっそり踊ろう。"));
     }
 
-    /// Rule 2: a wordless region is no evidence against the tag. An English
-    /// film whose grunts the model is sure are Chinese, one every 20 s for
-    /// three overrule spans, keeps its tag and fills no trial slot, whether
-    /// the region comes through `hear` or its raw text reaches `heard`.
+    /// Rule 2: grunts never overrule a tag. An English film whose grunts the
+    /// model is sure are Chinese, one every 20 s for three overrule spans,
+    /// keeps its tag and fills no trial slot, whether the region comes
+    /// through the worker's way of hearing or its raw text reaches `heard`.
     #[test]
     fn fillers_never_overrule_a_tag() {
         let mut inner = Inner::default();
         inner.tagged(Some("eng"));
         let mut at = 0;
         while at < 3 * TAG_OVERRULE_SPAN_MS {
-            let mut grunt = Fake::new("Chinese", vec![("Chinese", -0.0003), ("English", -7.96)]).writing("Chinese", "嗯。");
-            let heard = hear(&mut grunt, &[0.0; 16], inner.language.as_deref(), inner.prior.as_deref()).unwrap();
-            inner.heard(&heard, at);
+            let mut grunt = Fake::new("Chinese", vec![("Chinese", -0.0003), ("English", -7.96)]).writing("Chinese", "嗯。").writing("English", "Hmm.");
+            hear_in(&mut inner, &mut grunt, at);
             inner.heard(&asr::Heard { language: Some("Chinese".into()), text: "嗯。".into() }, at + 10_000);
             at += 20_000;
         }
@@ -1798,27 +1830,44 @@ mod tests {
         assert!(inner.trial.is_empty(), "trial {:?}", inner.trial);
     }
 
-    /// A wordless line shows nothing in the track's language either, nor on
-    /// an untagged track (before its language locks or after). The two
-    /// replays showed 31 lines with no word (Sintel 6, Tomb Raider King 25:
-    /// "Hmm.", "Ah.", "うん。", "あ。", "嗯。"): the official subtitles carry
-    /// none of Sintel's and have no cue near 19 of Tomb's, and 3 are not
-    /// voiced at all in the dialogue-only reference. A line with a word in
-    /// it stays whole, its filler too.
+    /// A mislabelled track is still caught through the worker's way of
+    /// hearing: a Japanese film tagged English, a line every 6 s, is
+    /// overruled once the samples against the tag span
+    /// `TAG_OVERRULE_SPAN_MS`, showing English until then, and then heard
+    /// free, so its lines come out in Japanese.
     #[test]
-    fn a_wordless_line_shows_nothing_in_any_language() {
-        let mut agrees = Fake::new("English", vec![]).writing("English", "Hmm.");
-        assert_eq!(hear_with_prior(&mut agrees, &[0.0; 16], "English").unwrap().text, "");
-        // Named Cantonese with a word (呃 is "to cheat" there), held in the
-        // track's Japanese by the prior, where it is a grunt (Tomb, 1068 s).
-        let mut reheard = Fake::new("Cantonese", vec![("Cantonese", -0.17), ("Japanese", -1.88)]).writing("Cantonese", "呃。").writing("Japanese", "あ");
-        assert_eq!(hear_with_prior(&mut reheard, &[0.0; 16], "Japanese").unwrap().text, "");
-        let mut free = Fake::new("Japanese", vec![]).writing("Japanese", "うんうん。");
-        assert_eq!(hear(&mut free, &[0.0; 16], None, None).unwrap().text, "", "untagged, before the lock");
+    fn a_mislabelled_track_is_still_overruled() {
+        let mut inner = Inner::default();
+        inner.tagged(Some("eng"));
+        let mut at = 0;
+        while inner.prior.is_some() {
+            assert!(at <= TAG_OVERRULE_SPAN_MS + TAG_TRIAL_STEP_MS, "not overruled by {at} ms");
+            let mut film = Fake::new("Japanese", vec![("Japanese", -0.001), ("English", -8.0)]);
+            let shown = hear_in(&mut inner, &mut film, at);
+            assert_eq!(shown.language.as_deref(), Some("English"), "shown in the tag's language while it holds");
+            at += 6_000;
+        }
+        assert!(at > TAG_OVERRULE_SPAN_MS, "overruled at {at} ms, before the span");
+        let mut film = Fake::new("Japanese", vec![]);
+        assert_eq!(hear_in(&mut inner, &mut film, at).language.as_deref(), Some("Japanese"));
+    }
+
+    /// A filler line shows in the track's language (Michael 2026-12-08, he
+    /// likes the "Hmm." lines; whether the viewer sees them is their setting,
+    /// laid out on the web), and on an untagged track as before. It is never
+    /// evidence: a wordless region does not vote.
+    #[test]
+    fn a_filler_line_shows_but_does_not_vote() {
+        let mut tagged = Fake::new("English", vec![]).writing("English", "Hmm.");
+        assert_eq!(hear(&mut tagged, &[0.0; 16], Some("English"), Some("English"), false).unwrap().shown.text, "Hmm.");
+        let mut untagged = Inner::default();
+        for i in 0..DETECT_REGIONS as i64 {
+            let mut grunt = Fake::new("Chinese", vec![]).writing("Chinese", "嗯。");
+            assert_eq!(hear_in(&mut untagged, &mut grunt, i * 1_000).text, "嗯。");
+        }
+        assert_eq!(untagged.language, None, "grunts are not votes");
         let mut locked = Fake::new("Chinese", vec![]).writing("English", "Um.");
-        assert_eq!(hear(&mut locked, &[0.0; 16], Some("English"), None).unwrap().text, "", "locked");
-        let mut line = Fake::new("English", vec![]).writing("English", "Oh dear.");
-        assert_eq!(hear(&mut line, &[0.0; 16], None, Some("English")).unwrap().text, "Oh dear.");
+        assert_eq!(hear(&mut locked, &[0.0; 16], Some("English"), None, false).unwrap().shown.text, "Um.", "locked");
     }
 
     fn said(language: &str) -> asr::Heard {
@@ -2311,12 +2360,17 @@ mod tests {
                 let (a, b) = r.audio;
                 let region: Vec<f32> = span[ms_to_samples(bin_ms(a))..ms_to_samples(bin_ms(b)).min(span.len())].iter().map(|&s| s as f32 / 32768.0).collect();
                 voiced += region.len() as f64 / SAMPLE_RATE as f64;
-                let heard = hear(&mut engine, &region, inner.language.clone().as_deref(), inner.prior.clone().as_deref()).unwrap();
+                let at_ms = start_ms + bin_ms(r.speech.0);
+                let sample = inner.wants_sample(at_ms);
+                let heard = hear(&mut engine, &region, inner.language.clone().as_deref(), inner.prior.clone().as_deref(), sample).unwrap();
                 let before = (inner.prior.clone(), inner.language.clone());
-                inner.heard(&heard, start_ms + bin_ms(r.speech.0));
-                if (inner.prior.clone(), inner.language.clone()) != before {
-                    eprintln!("STATE at {:.2}s: prior {:?} language {:?} overruled {:?}", (start_ms + bin_ms(r.speech.0)) as f64 / 1000.0, inner.prior, inner.language, inner.overruled);
+                if let Some(evidence) = &heard.evidence {
+                    inner.heard(evidence, at_ms);
                 }
+                if (inner.prior.clone(), inner.language.clone()) != before {
+                    eprintln!("STATE at {:.2}s: prior {:?} language {:?} overruled {:?}", at_ms as f64 / 1000.0, inner.prior, inner.language, inner.overruled);
+                }
+                let heard = heard.shown;
                 eprintln!("region {:.2}-{:.2}s {:?}: {}", (start_ms + bin_ms(a)) as f64 / 1000.0, (start_ms + bin_ms(b)) as f64 / 1000.0, heard.language, heard.text);
                 lines.extend(region_sentences(&heard.text, &r, start_ms));
             }
@@ -2349,7 +2403,7 @@ mod tests {
     /// THE PRIOR'S MEASUREMENT on a real GPU (ignored, through gpu-go): per
     /// clip (one utterance, one region), the language the model names on its
     /// own, its log-probability for the clip's true language, the named one
-    /// and the prior, and what [`hear_with_prior`] decides. One TSV row per
+    /// and the prior, and the evidence [`trial_sample`] takes. One TSV row per
     /// clip to `$RILLIO_LANG_OUT`.
     ///   RILLIO_MODELS_DIR=<component-v1> RILLIO_LANG_CLIPS=<path TAB true language per line>
     ///   RILLIO_LANG_PRIOR=English RILLIO_LANG_OUT=<out.tsv>
@@ -2376,10 +2430,10 @@ mod tests {
             let scores = engine.language_logprobs(&audio, &names).unwrap();
             let score = |language: &str| names.iter().position(|n| *n == language).map_or(f32::NAN, |i| scores[i]);
             let (lp_true, lp_named, lp_prior) = (score(truth), score(&named), score(&prior));
-            // What hear_with_prior decides on: the pair's log-odds (equal
+            // What a trial sample decides on: the pair's log-odds (equal
             // to lp_named - lp_prior when the names part at once).
             let pair = if named.is_empty() { f32::NAN } else { engine.language_log_odds(&audio, &named, &prior).unwrap() };
-            let decided = hear_with_prior(&mut engine, &audio, &prior).unwrap();
+            let decided = trial_sample(&mut engine, &audio, &prior).unwrap().evidence.unwrap_or_default();
             let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
             let row = format!(
                 "{name}\t{truth}\t{named}\t{lp_true:.3}\t{lp_named:.3}\t{lp_prior:.3}\t{}\t{}\t{pair:.3}",
