@@ -19,11 +19,14 @@
 // - a cue's lines: one if it fits, else two, broken by the same grammar
 //   first and then by shape (bottom-heavy, never one or two words alone on
 //   top);
-// - a cue starts with its speech and ends at the earliest of its speech end
-//   + 500 ms, its reading time at the viewer's speed + 500 ms (at least 1 s),
-//   7 s, and the next cue's start minus two frames; at least 1 s when the
-//   next cue allows; a gap under 500 ms to the next cue is closed to two
-//   frames.
+// - a cue starts with its speech and ends at the latest of its speech end
+//   + 500 ms, its start + its reading time at the viewer's speed, and its
+//   start + 1 s; but no later than its speech end + 1.5 s and its start +
+//   7 s, and the next cue's start minus two frames; a gap under 500 ms to
+//   the next cue is closed to two frames (standards-research.md 5.1
+//   Lead-out, 5.2 Step 4). The parts of one sentence so cover its speech.
+// - a speech span far longer than its text could take to say (music the
+//   voice detector kept) is trimmed to the slowest speech first.
 //
 // TIMING INSIDE A SENTENCE IS AN ESTIMATE until word-level timing exists:
 // the recognizer gives none, so a part of a sentence is timed by its share
@@ -53,8 +56,19 @@ const MIN_CUE_MS = 1000;
 const SHORTEST_PART_MS = 833;
 /** Out-time after the speech ends (Netflix: at least half a second). */
 const LEAD_OUT_MS = 500;
-/** Added to the reading time. */
-const READING_PAD_MS = 500;
+/** The longest a line hangs past its speech, to be read or to reach the minimum (BBC: at most 1.5 s). */
+const LONGEST_HANG_MS = 1500;
+/**
+ * The slowest a sentence is said, in Latin characters a second (other
+ * scripts scaled like their reading speed): conversational English runs
+ * about 15 (150 words a minute at about 6 characters a word with its
+ * space), and a third of that is slower than any real delivery. A speech
+ * span longer than its text takes at this rate holds something else the
+ * voice detector kept (music, noise): the sentence's speech is taken to end
+ * there. An estimate, like all timing inside a span, until word-level
+ * timing exists.
+ */
+const SLOWEST_SPEECH_CPS = 5;
 /** A gap to the next cue shorter than this is closed to the minimum gap (Netflix). */
 const CHAIN_UNDER_MS = 500;
 /** The minimum gap is two frames; 24 fps (83 ms) when the frame rate is unknown. */
@@ -362,7 +376,11 @@ const layoutSentence = (input, settings, rules) => {
     const sentence = prepare(input.text, rules, script.cjk);
     if (sentence.tokens.length === 0) return [];
     const startMs = input.startMs;
-    const endMs = Math.max(input.endMs, startMs);
+    // Trimmed here, not in the shell: the span is the voice detector's
+    // evidence and is stored as heard; how long a text can take to say is a
+    // display estimate, and changing it must not need recognition again.
+    const longestSayMs = Math.round(sentence.width(0, sentence.tokens.length) / (SLOWEST_SPEECH_CPS * script.readingScale) * 1000);
+    const endMs = Math.min(Math.max(input.endMs, startMs), startMs + longestSayMs);
     const parts = splitSentence(sentence, endMs - startMs, limits);
     const total = sentence.chars[sentence.tokens.length] || 1;
     const shares = parts.map((part) => startMs + Math.round((endMs - startMs) * sentence.chars[part.from] / total));
@@ -381,6 +399,20 @@ const layoutSentence = (input, settings, rules) => {
     snapped.forEach((onset, k) => {
         if (onset !== null) starts[k] = onset;
     });
+    // A snap that leaves a part (the one before it, or its own) more than
+    // 7 s of speech is undone: that part could not stay up for all of it,
+    // and the sentence would show a blank. The shares themselves keep every
+    // part within 7 s (splitSentence), so undoing converges.
+    const spanOf = (k) => (k + 1 < starts.length ? starts[k + 1] : endMs) - starts[k];
+    for (let changed = true; changed;) {
+        changed = false;
+        for (let k = 1; k < starts.length; k += 1) {
+            if (starts[k] !== shares[k] && (spanOf(k - 1) > MAX_CUE_MS || spanOf(k) > MAX_CUE_MS)) {
+                starts[k] = shares[k];
+                changed = true;
+            }
+        }
+    }
     // Strictly in order, even for a span far shorter than its text.
     for (let k = 1; k < starts.length; k += 1) starts[k] = Math.max(starts[k], starts[k - 1] + 1);
     return parts.map((part, k) => {
@@ -430,13 +462,16 @@ const layoutTrack = (sentences, settings, options = {}) => {
     return parts.map((part, k) => {
         const start = part.startMs;
         const readingMs = Math.round(part.width / part.cps * 1000);
-        let end = Math.min(part.speechEndMs + LEAD_OUT_MS, start + Math.max(readingMs + READING_PAD_MS, MIN_CUE_MS));
-        end = Math.min(Math.max(end, start + MIN_CUE_MS), start + MAX_CUE_MS);
+        // Up for its speech and 500 ms more, longer to be read and to make
+        // 1 s, but no more than 1.5 s past the speech nor 7 s in all.
+        let end = Math.max(part.speechEndMs + LEAD_OUT_MS, start + readingMs, start + MIN_CUE_MS);
+        end = Math.min(end, part.speechEndMs + LONGEST_HANG_MS, start + MAX_CUE_MS);
         const next = parts[k + 1];
         if (next) {
             const latest = next.startMs - gapMs;
-            // Closer than CHAIN_UNDER_MS (or overlapping): end the minimum
-            // gap before it.
+            // Past the next one's start, or closer than CHAIN_UNDER_MS: end
+            // the minimum gap before it. The parts of one sentence end where
+            // the next part starts, so they cover the speech with no blank.
             if (latest - end < CHAIN_UNDER_MS) end = Math.min(latest, start + MAX_CUE_MS);
             // The next one starts within the gap: touch it, never overlap.
             if (end <= start) end = Math.max(next.startMs, start + 1);

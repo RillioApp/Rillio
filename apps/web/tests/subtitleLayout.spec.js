@@ -96,8 +96,8 @@ describe('subtitle layout: Michael\'s two sentences', () => {
             const good = /[,.]$/.test(cue.text) || english.conjunctions.has(next) || english.prepositions.has(next);
             expect(good ? 'ok' : `"${cue.text}" | "${cues[index + 1].text}"`).toBe('ok');
         }
-        // The last cue leaves with the speech (+500 ms at most).
-        expect(cues[cues.length - 1].endMs).toBeLessThanOrEqual(35000 + 500);
+        // The cues cover the speech and the last leaves 0.5 to 1.5 s after it.
+        expectCovers(cues, 35000);
     });
 });
 
@@ -186,25 +186,75 @@ describe('subtitle layout: CJK', () => {
     });
 });
 
+// Speech said at `cps` characters a second from 0: the span it takes.
+const spoken = (text, cps) => sentence(0, Math.round([...text].length / cps * 1000), text);
+
+// The parts of one sentence cover its speech: each ends the minimum gap
+// before the next starts (no blank inside the sentence), and the last stays
+// at least 500 ms past the speech.
+const expectCovers = (cues, speechEndMs) => {
+    for (let i = 0; i + 1 < cues.length; i += 1) expect(cues[i].endMs).toBe(cues[i + 1].startMs - GAP_MS);
+    expect(cues[cues.length - 1].endMs).toBeGreaterThanOrEqual(speechEndMs + 500);
+    expect(cues[cues.length - 1].endMs).toBeLessThanOrEqual(speechEndMs + 1500);
+};
+
 describe('subtitle layout: durations', () => {
-    it('a 5-character line in an 11 s music-filled region is up 1 s, not 11', () => {
+    it('a 5-character line in an 11 s music-filled region is up while it could be said, not 11 s', () => {
+        // The region's span is far longer than "Yeah." takes to say (5
+        // characters at the slowest speech, 5 a second: 1 s), so its speech
+        // is taken to end 1 s in, and the line leaves 500 ms after that.
         const cues = lay([sentence(10000, 21400, 'Yeah.')]);
-        expect(cues).toEqual([{ startMs: 10000, endMs: 10000 + MIN_CUE_MS, text: 'Yeah.' }]);
+        expect(cues).toEqual([{ startMs: 10000, endMs: 11500, text: 'Yeah.' }]);
     });
 
-    it('holds a line for its reading time plus 500 ms, but not past its speech by more than 500 ms', () => {
+    it('stays until 500 ms after the speech, longer to be read, at most 1.5 s past the speech', () => {
         const text = 'The last train back leaves at a quarter past nine.'; // 50 characters
-        // Said over 6 s: the reading time ends it, not the speech.
         // Two lines: 49 characters read, the space that became the line
         // break is not one.
-        const [standard] = lay([sentence(0, 6000, text)]);
-        expect(widthOf(standard.text, false)).toBe(49);
-        expect(standard.endMs).toBe(Math.round(49 / READING_SPEEDS.standard * 1000) + 500);
-        const [slow] = lay([sentence(0, 6000, text)], { readingSpeed: 'slow' });
-        expect(slow.endMs).toBe(Math.round(49 / READING_SPEEDS.slow * 1000) + 500);
-        // Fast speech: the lead-out caps it.
-        const [fast] = lay([sentence(0, 2000, text)]);
-        expect(fast.endMs).toBe(2500);
+        // Said over 6 s: 500 ms past the speech, it has long been read.
+        const [slowSpeech] = lay([sentence(0, 6000, text)]);
+        expect(widthOf(slowSpeech.text, false)).toBe(49);
+        expect(slowSpeech.endMs).toBe(6500);
+        // Said in 2 s: up for its reading time (49 at 17 a second).
+        const [standard] = lay([sentence(0, 2000, text)]);
+        expect(standard.endMs).toBe(Math.round(49 / READING_SPEEDS.standard * 1000));
+        // Read slowly (49 at 13 a second, 3769 ms): held to 1.5 s past the speech.
+        const [slow] = lay([sentence(0, 2000, text)], { readingSpeed: 'slow' });
+        expect(slow.endMs).toBe(3500);
+    });
+
+    it('a 21-character Mandarin sentence said over 4.7 s stays for all of it', () => {
+        const cues = lay([spoken('我们明天早上八点在火车站见面然后一起去北京', 4.5)], {}, { language: 'zh' });
+        expectCovers(cues, 4667);
+    });
+
+    it('a 98-character sentence said slowly leaves no blank inside it and does not end early', () => {
+        const cues = lay([spoken(MICHAEL_ROW, 10)]);
+        expect(cues.length).toBeGreaterThan(1);
+        expectCovers(cues, 9800);
+    });
+
+    it('a Japanese sentence leaves no blank between its two cues', () => {
+        const text = 'あの時はどうしても言えなかったけど、本当はずっと君のことを待っていたんだ。';
+        const cues = lay([spoken(text, 6)], {}, { language: 'ja' });
+        expect(cues.length).toBe(2);
+        expectCovers(cues, Math.round([...text].length / 6 * 1000));
+    });
+
+    it('never moves a part to a speech onset that would leave a part over 7 s and a blank after it', () => {
+        // Said over 13 s: two parts, the second's share near 6.5 s; an
+        // onset at 8.5 s would make the first part 8.5 s long.
+        const text = 'We crossed the river before the sun came up, and nobody saw us leave the village behind.';
+        const cues = lay([sentence(0, 13000, text, [8500])]);
+        expect(cues.length).toBe(2);
+        expectCovers(cues, 13000);
+    });
+
+    it('a line said fast stays longer for a slow reader', () => {
+        const text = 'I told you not to come back here again, and you came anyway, Sam.';
+        const end = (readingSpeed) => lay([spoken(text, 20)], { readingSpeed }).pop().endMs;
+        expect(end('slow')).toBeGreaterThan(end('standard'));
+        expect(end('standard')).toBeGreaterThan(end('fast'));
     });
 
     it('stops a line the minimum gap before the next one', () => {
@@ -213,12 +263,12 @@ describe('subtitle layout: durations', () => {
     });
 
     it('closes a gap under 500 ms to the minimum gap, keeps a longer one', () => {
-        // The first line's own end: 12 characters at 17 per second, 706 ms,
-        // plus 500. The next starting 394 ms after that is chained.
+        // The first line's own end: its speech end plus 500 (1500). The next
+        // starting 100 ms after that is chained.
         const chained = lay([sentence(0, 1000, 'Wait for me.'), sentence(1600, 3000, 'Fine.')]);
         expect(chained[0].endMs).toBe(1600 - GAP_MS);
         const apart = lay([sentence(0, 1000, 'Wait for me.'), sentence(2600, 3500, 'Fine.')]);
-        expect(apart[0].endMs).toBe(1206);
+        expect(apart[0].endMs).toBe(1500);
     });
 
     it('uses two frames of the video as the gap when the frame rate is known', () => {
@@ -346,7 +396,8 @@ describe('subtitle layout: the viewer\'s settings', () => {
     });
 
     it('a slower reading speed holds lines longer', () => {
-        const cues = (readingSpeed) => lay([sentence(0, 6000, 'The last train back leaves at a quarter past nine.')], { readingSpeed });
+        // Said in 2 s: the reading time, not the speech, decides.
+        const cues = (readingSpeed) => lay([sentence(0, 2000, 'The last train back leaves at a quarter past nine.')], { readingSpeed });
         expect(cues('slow')[0].endMs).toBeGreaterThan(cues('standard')[0].endMs);
         expect(cues('standard')[0].endMs).toBeGreaterThan(cues('fast')[0].endMs);
     });
