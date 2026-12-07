@@ -286,11 +286,34 @@ describe('subtitle layout: durations', () => {
         expect(cues[0].endMs).toBe(2700 - 80);
     });
 
-    it('holds a short line 1 s when the next allows, and never into the next line', () => {
+    it('holds a short line 1 s when the next allows, and shows it with the next when that comes too soon', () => {
+        // "Eh." could be up only 517 ms before "Oh.": the two share a cue
+        // (BBC 3.8: two short sentences in one cue), up until 500 ms after
+        // "Oh." is said.
         const cues = lay([sentence(0, 300, 'Eh.'), sentence(600, 900, 'Oh.'), sentence(5000, 5300, 'Ah.')]);
-        expect(cues[0].endMs).toBe(600 - GAP_MS);
-        expect(cues[1].endMs).toBe(600 + MIN_CUE_MS);
-        expect(cues[2].endMs).toBe(5000 + MIN_CUE_MS);
+        expect(cues).toEqual([
+            { startMs: 0, endMs: 1400, text: 'Eh. Oh.' },
+            { startMs: 5000, endMs: 5000 + MIN_CUE_MS, text: 'Ah.' },
+        ]);
+    });
+
+    it('never shows a cue under 833 ms when a neighbour can take its words', () => {
+        const dense = lay([sentence(0, 100, 'A.'), sentence(120, 200, 'B.'), sentence(150, 300, 'C.')]);
+        expect(dense.map((cue) => cue.text)).toEqual(['A. B. C.']);
+        expect(dense[0].endMs - dense[0].startMs).toBeGreaterThanOrEqual(SHORTEST_PART_MS);
+        const same = lay([sentence(1000, 2000, 'Alpha.'), sentence(1000, 3000, 'Beta.')]);
+        expect(same.length).toBe(1);
+        expect(same[0].endMs - same[0].startMs).toBeGreaterThanOrEqual(SHORTEST_PART_MS);
+    });
+
+    it('keeps a short cue when no neighbour can take its words within the limits: the words win', () => {
+        const first = 'We crossed the river before the sun came up, and nobody saw us.'; // 64
+        const second = 'They left the village behind them and never once looked back at it.'; // 69
+        const cues = lay([sentence(0, 400, first), sentence(500, 4500, second)]);
+        expectOrdered(cues);
+        expectSameWords(cues, `${first} ${second}`);
+        expect(cues[0].text.replace(/\n/g, ' ')).toBe(first);
+        expect(cues[0].endMs - cues[0].startMs).toBeLessThan(SHORTEST_PART_MS);
     });
 
     it('never keeps a cue up past 7 s, and splits a slowly spoken sentence so its parts fit', () => {

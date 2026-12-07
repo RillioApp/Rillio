@@ -429,8 +429,29 @@ const layoutSentence = (input, settings, rules) => {
             text,
             width: widthOf(text, script.cjk),
             cps,
+            // For a merge with a neighbour (mergeParts).
+            plain: sentence.join(part.from, part.to),
+            limits,
         };
     });
+};
+
+/** Two texts as one: a space between them unless both sides are written without one. */
+const joinText = (a, b) => (SOLO.test([...a].pop()) && SOLO.test([...b][0]) ? a + b : `${a} ${b}`);
+
+/**
+ * Parts `a` and `b` (in that order) as one cue, or null when that cue
+ * would not fit the lines or 7 s of speech.
+ */
+const mergeParts = (a, b, rules) => {
+    if (a.limits.cjk !== b.limits.cjk) return null;
+    if (b.speechEndMs - a.startMs > MAX_CUE_MS) return null;
+    const plain = joinText(a.plain, b.plain);
+    const sentence = prepare(plain, rules, a.limits.cjk);
+    const broken = breakLines(sentence, 0, sentence.tokens.length, a.limits);
+    if (broken === null) return null;
+    const text = broken.lines.join('\n');
+    return { ...a, speechEndMs: b.speechEndMs, text, width: widthOf(text, a.limits.cjk), plain };
 };
 
 /**
@@ -465,6 +486,36 @@ const layoutTrack = (sentences, settings, options = {}) => {
         const startMs = Math.max(parts[k].startMs, parts[k - 1].startMs + 1);
         parts[k] = { ...parts[k], startMs, speechEndMs: Math.max(parts[k].speechEndMs, startMs) };
     }
+    // A cue that could be up less than the 833 ms floor (the next one comes
+    // too soon) shares a cue with the next, or else the one before, when the
+    // merged cue still fits the lines and 7 s of speech (standards-research
+    // 5.2 Step 4.5; BBC 3.8: two short sentences in one cue). When neither
+    // fits, the short cue stays: the recognized words win over the floor,
+    // since dropping or cutting text is worse than a brief cue.
+    for (let k = 0; k < parts.length;) {
+        // A cue's time depends only on the next one's start.
+        const [cue] = timeParts(parts.slice(k, k + 2), gapMs);
+        if (cue.endMs - cue.startMs >= SHORTEST_PART_MS) {
+            k += 1;
+            continue;
+        }
+        const withNext = k + 1 < parts.length ? mergeParts(parts[k], parts[k + 1], rules) : null;
+        const withPrevious = withNext === null && k > 0 ? mergeParts(parts[k - 1], parts[k], rules) : null;
+        if (withNext !== null) {
+            // Looked at again: the merged cue may still be short.
+            parts.splice(k, 2, withNext);
+        } else if (withPrevious !== null) {
+            parts.splice(k - 1, 2, withPrevious);
+            k -= 1;
+        } else {
+            k += 1;
+        }
+    }
+    return timeParts(parts, gapMs);
+};
+
+/** The parts' cues in video time (the out-time rule in the header). */
+const timeParts = (parts, gapMs) => {
     return parts.map((part, k) => {
         const start = part.startMs;
         const readingMs = Math.round(part.width / part.cps * 1000);
