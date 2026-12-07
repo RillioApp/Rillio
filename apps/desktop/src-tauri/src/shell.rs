@@ -2264,13 +2264,25 @@ mod tests {
             "w": 3440, "h": 1440, "par": 1.0, "aspect": 3440.0 / 1440.0,
             "ml": 440, "mr": 440, "mt": 0, "mb": 0,
         });
-        assert_eq!(video_rect_from_osd_dimensions(&dims).unwrap(), video(440.0, 0.0, 2560.0, 1440.0));
+        // The rect also carries the bars it was cut from ([left, right, top,
+        // bottom]), which the panel blur's fade is scaled by.
+        let with_bars = |rect: VideoRect, bars: [f64; 4]| VideoRect { bars, ..rect };
+        assert_eq!(
+            video_rect_from_osd_dimensions(&dims).unwrap(),
+            with_bars(video(440.0, 0.0, 2560.0, 1440.0), [440.0, 440.0, 0.0, 0.0])
+        );
         // 2.39:1 in a 1600x900 window: bars top and bottom, 115px each.
         let dims = serde_json::json!({ "w": 1600, "h": 900, "ml": 0, "mr": 0, "mt": 115, "mb": 115 });
-        assert_eq!(video_rect_from_osd_dimensions(&dims).unwrap(), video(0.0, 115.0, 1600.0, 670.0));
+        assert_eq!(
+            video_rect_from_osd_dimensions(&dims).unwrap(),
+            with_bars(video(0.0, 115.0, 1600.0, 670.0), [0.0, 0.0, 115.0, 115.0])
+        );
         // Uneven bars at an odd size (16:9 maximized on a 3440x1380 work area).
         let dims = serde_json::json!({ "w": 3440, "h": 1380, "ml": 493, "mr": 494, "mt": 0, "mb": 0 });
-        assert_eq!(video_rect_from_osd_dimensions(&dims).unwrap(), video(493.0, 0.0, 2453.0, 1380.0));
+        assert_eq!(
+            video_rect_from_osd_dimensions(&dims).unwrap(),
+            with_bars(video(493.0, 0.0, 2453.0, 1380.0), [493.0, 494.0, 0.0, 0.0])
+        );
         // No bars: the video rect is the window.
         let dims = serde_json::json!({ "w": 1601, "h": 901, "ml": 0, "mr": 0, "mt": 0, "mb": 0 });
         assert_eq!(video_rect_from_osd_dimensions(&dims).unwrap(), video(0.0, 0.0, 1601.0, 901.0));
