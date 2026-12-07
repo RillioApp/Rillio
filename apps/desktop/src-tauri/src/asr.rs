@@ -276,29 +276,45 @@ impl Engine {
         }
     }
 
-    /// The model's log-probability that this region's language is `language`
-    /// (a model language name): how likely it is to say "language <name>"
-    /// before the text, from one teacher-forced pass over the prompt with
-    /// "language" already said (the model's own first token) and the name and
-    /// the text tag forced. Comparable between languages for the same audio.
-    pub fn language_logprob(&mut self, wav16k: &[f32], language: &str) -> Result<f32, String> {
+    /// The model's log-probability of naming each of `languages` (model
+    /// language names) as this region's language, all from ONE pass of the
+    /// model over the region (encoder and prefill, `prefill_logits`) however
+    /// many names: the distribution over the token after "language" (the
+    /// model's own first word), read at each name's first token. Each of the
+    /// model's 30 names begins with a token of its own (checked with the
+    /// tokenizer, 2026-12-07: 28 are one token, Macedonian and Cantonese two),
+    /// so that token is the choice of language; what follows it (a name's
+    /// second token, the text tag) is the output format, near-certain once
+    /// the name has begun. Two names sharing a first token are an error: this
+    /// score could not tell them apart. Comparable between languages for the
+    /// same audio. (It replaced a teacher-forced pass per language, each
+    /// re-running the encoder: review 0.1.55 P2-2.)
+    pub fn language_logprobs(&mut self, wav16k: &[f32], languages: &[&str]) -> Result<Vec<f32>, String> {
         use qwen3_asr::Recognizer as _;
         let model = self.model.as_mut().ok_or("asr: the engine was released")?;
-        let forced = model
-            .tokenizer()
-            .encode(&format!(" {language}<asr_text>"))
-            .map_err(|e| format!("asr: tokenizing the language name {language}: {e:#}"))?;
+        let mut firsts: Vec<u32> = Vec::with_capacity(languages.len());
+        for (i, language) in languages.iter().enumerate() {
+            let ids = model
+                .tokenizer()
+                .encode(&format!(" {language}"))
+                .map_err(|e| format!("asr: tokenizing the language name {language}: {e:#}"))?;
+            let first = *ids.first().ok_or_else(|| format!("asr: the language name {language:?} has no tokens"))?;
+            if let Some(j) = firsts.iter().position(|&f| f == first).filter(|&j| !languages[j].eq_ignore_ascii_case(language)) {
+                return Err(format!("asr: {} and {language} begin with the same token: one pass cannot score them apart (pair {j}, {i})", languages[j]));
+            }
+            firsts.push(first);
+        }
         let request = qwen3_asr::Request { prefix: "language".into(), ..Default::default() };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.forced_logits(wav16k, &request, &forced)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.prefill_logits(wav16k, &request)));
         let logits = match result {
-            Ok(Ok((logits, _encoder))) => logits,
+            Ok(Ok((_ids, logits))) => logits,
             Ok(Err(e)) => return Err(format!("asr: scoring the language failed: {e:#}")),
             Err(_) => {
                 self.release();
                 return Err("asr: the graphics driver failed while scoring the language".into());
             }
         };
-        sequence_logprob(&logits, &forced)
+        token_logprobs(&logits, &firsts)
     }
 
     /// Drops the model (its buffers and recorded decode step) and asks the
@@ -326,24 +342,21 @@ impl Drop for Engine {
     }
 }
 
-/// The log-probability of the tokens `forced` under teacher-forced logits:
-/// row i (of `forced.len() + 1`, each a vocabulary's worth) predicts
-/// `forced[i]`.
-fn sequence_logprob(logits: &[f32], forced: &[u32]) -> Result<f32, String> {
-    let rows = forced.len() + 1;
-    if forced.is_empty() || logits.len() % rows != 0 {
-        return Err(format!("asr: {} logits are not {rows} rows", logits.len()));
+/// The log-probability of each of `tokens` under one row of logits (a
+/// vocabulary's worth): the row's log-softmax at each.
+fn token_logprobs(row: &[f32], tokens: &[u32]) -> Result<Vec<f32>, String> {
+    if row.is_empty() {
+        return Err("asr: no logits".into());
     }
-    let vocab = logits.len() / rows;
-    let mut sum = 0.0f64;
-    for (i, &token) in forced.iter().enumerate() {
-        let row = &logits[i * vocab..(i + 1) * vocab];
-        let target = *row.get(token as usize).ok_or_else(|| format!("asr: token {token} is past the vocabulary of {vocab}"))?;
-        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let norm = row.iter().map(|&x| ((x - max) as f64).exp()).sum::<f64>().ln() + max as f64;
-        sum += target as f64 - norm;
-    }
-    Ok(sum as f32)
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let norm = row.iter().map(|&x| ((x - max) as f64).exp()).sum::<f64>().ln() + max as f64;
+    tokens
+        .iter()
+        .map(|&token| {
+            let logit = *row.get(token as usize).ok_or_else(|| format!("asr: token {token} is past the vocabulary of {}", row.len()))?;
+            Ok((logit as f64 - norm) as f32)
+        })
+        .collect()
 }
 
 /// The ISO 639-1 code (639-3 for Cantonese) of a model language name, what
@@ -490,18 +503,78 @@ mod tests {
         }
     }
 
-    /// The forced tokens' log-probability: each row's log-softmax at its token.
+    /// Each token's log-probability: the row's log-softmax at it.
     #[test]
-    fn a_forced_sequence_scores_its_tokens() {
-        // Two rows predict the two forced tokens; the third (after the last)
-        // is not part of the score.
+    fn a_row_scores_each_token() {
         let ln = |x: f64| x.ln();
-        let logits = [0.0, 0.0, 0.0, 0.0, ln(3.0) as f32, 0.0, 9.0, 9.0, 9.0];
-        let lp = sequence_logprob(&logits, &[2, 1]).unwrap();
-        let expected = ln(1.0 / 3.0) + ln(3.0 / 5.0);
-        assert!((lp as f64 - expected).abs() < 1e-5, "{lp} vs {expected}");
-        assert!(sequence_logprob(&logits, &[2, 7]).is_err(), "a token past the vocabulary");
-        assert!(sequence_logprob(&logits[..8], &[2, 1]).is_err(), "rows that do not divide");
+        let row = [0.0, ln(3.0) as f32, 0.0];
+        let lps = token_logprobs(&row, &[1, 2]).unwrap();
+        let expected = [ln(3.0 / 5.0), ln(1.0 / 5.0)];
+        for (lp, want) in lps.iter().zip(expected) {
+            assert!((*lp as f64 - want).abs() < 1e-5, "{lp} vs {want}");
+        }
+        assert!(token_logprobs(&row, &[3]).is_err(), "a token past the vocabulary");
+        assert!(token_logprobs(&[], &[0]).is_err(), "no logits");
+    }
+
+    /// THE SCORING COST on a real GPU (ignored, through gpu-go), review
+    /// 0.1.55 P2-2: per clip, interleaved so a shared card's load falls on
+    /// both alike, the two teacher-forced passes the prior used to cost (one
+    /// per language, " Name<asr_text>" forced, each re-running the encoder)
+    /// against one `language_logprobs`, for Japanese against English; and
+    /// both ways' log-odds. One TSV row per clip to `$RILLIO_LANG_OUT`.
+    ///   RILLIO_MODELS_DIR=<component-v1> RILLIO_LANG_CLIPS=<path TAB language per line>
+    ///   RILLIO_LANG_OUT=<out.tsv> cargo test --lib asr::tests::scoring_cost_on_real_clips -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn scoring_cost_on_real_clips() {
+        use qwen3_asr::Recognizer as _;
+        use std::time::Instant;
+        let list = std::fs::read_to_string(std::env::var("RILLIO_LANG_CLIPS").expect("RILLIO_LANG_CLIPS")).unwrap();
+        let manifest = Manifest::embedded();
+        let root = model_root(&std::env::temp_dir(), &manifest);
+        assert!(root.dev, "set {MODELS_DIR_ENV}");
+        verify(&manifest, &root.path).unwrap();
+        let mut engine = Engine::load(&pick_adapter(&adapters()).unwrap(), &root.path).unwrap();
+        let forced_pass = |engine: &mut Engine, audio: &[f32], language: &str| -> f32 {
+            let model = engine.model.as_mut().unwrap();
+            let forced = model.tokenizer().encode(&format!(" {language}<asr_text>")).unwrap();
+            let request = qwen3_asr::Request { prefix: "language".into(), ..Default::default() };
+            let (logits, _) = model.forced_logits(audio, &request, &forced).unwrap();
+            let vocab = logits.len() / (forced.len() + 1);
+            forced.iter().enumerate().map(|(i, &t)| token_logprobs(&logits[i * vocab..(i + 1) * vocab], &[t]).unwrap()[0]).sum()
+        };
+        let mut rows = vec!["clip\ttrue\tforced_ms\tone_pass_ms\tforced_logodds\tone_pass_logodds".to_owned()];
+        for (n, line) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let (path, truth) = line.split_once('\t').expect("path TAB language");
+            let audio = qwen3_asr_gpu::load_wav16k(std::path::Path::new(path)).unwrap();
+            let forced = |engine: &mut Engine| {
+                let t = Instant::now();
+                let ja = forced_pass(engine, &audio, "Japanese");
+                let en = forced_pass(engine, &audio, "English");
+                (t.elapsed().as_secs_f64() * 1000.0, ja - en)
+            };
+            let one_pass = |engine: &mut Engine| {
+                let t = Instant::now();
+                let s = engine.language_logprobs(&audio, &["Japanese", "English"]).unwrap();
+                (t.elapsed().as_secs_f64() * 1000.0, s[0] - s[1])
+            };
+            // Alternate which goes first, so neither always meets a warm or a busy card.
+            let ((forced_ms, forced_odds), (one_ms, one_odds)) = if n % 2 == 0 {
+                let f = forced(&mut engine);
+                (f, one_pass(&mut engine))
+            } else {
+                let o = one_pass(&mut engine);
+                (forced(&mut engine), o)
+            };
+            let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+            let row = format!("{name}\t{truth}\t{forced_ms:.1}\t{one_ms:.1}\t{forced_odds:.3}\t{one_odds:.3}");
+            eprintln!("{row}");
+            rows.push(row);
+        }
+        if let Ok(out) = std::env::var("RILLIO_LANG_OUT") {
+            std::fs::write(out, rows.join("\n") + "\n").unwrap();
+        }
     }
 
     // ---- install ---------------------------------------------------------
