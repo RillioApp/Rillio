@@ -263,6 +263,8 @@ Input per speech region: text, region start and end (unpadded onset and offset),
 | Max lines | 1 or 2 | 2 | One-line mode is a common viewer preference for less image cover; more than 2 is not supported by any source for 16:9. |
 | Font size and vertical position | existing `sub-scale`, `sub-pos` | as today | Already exposed. |
 
+**Rillio ships Standard (17 cps) as the default reading speed, not the Fast (20) recommended above.** Netflix's 20 is its English figure; its other languages and Prime Video use 17, and the AI track is in whatever language the film speaks. Timing inside a sentence is an estimate until word-level timing exists (5.2), so a cue that starts later than its words needs the extra reading time most. Fast stays one choice away in Settings for viewers who read quickly.
+
 Fixed (not in settings): min and max duration, min gap and chaining, lead-in and lead-out offsets, line-break rules and shape preference, CPS counting method. These are consistent across sources (or are internal quality rules), and exposing them would only let viewers make timing worse.
 
 ### 5.4 Rendering rule
