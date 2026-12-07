@@ -177,21 +177,16 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
             }
         }
     }, [props.selectedSubtitlesTrackId, props.selectedExtraSubtitlesTrackId, props.subtitlesSize, props.extraSubtitlesSize, props.onSubtitlesSizeChanged, props.onExtraSubtitlesSizeChanged]);
-    const onSubtitlesOffsetChanged = useCallback((value: number) => {
-        if (typeof props.selectedSubtitlesTrackId === 'string') {
-            if (props.subtitlesOffset !== null && !isNaN(props.subtitlesOffset)) {
-                if (typeof props.onSubtitlesOffsetChanged === 'function') {
-                    props.onSubtitlesOffsetChanged(value);
-                }
-            }
-        } else if (typeof props.selectedExtraSubtitlesTrackId === 'string') {
-            if (props.extraSubtitlesOffset !== null && !isNaN(props.extraSubtitlesOffset)) {
-                if (typeof props.onExtraSubtitlesOffsetChanged === 'function') {
-                    props.onExtraSubtitlesOffsetChanged(value);
-                }
-            }
+    // The viewer's own offset (useSubtitles), one for both renderers: while
+    // the controls are up the applied offset is lifted over them, so showing
+    // that one would show (and step from) a number the viewer never set.
+    const subtitlesTrackSelected = typeof props.selectedSubtitlesTrackId === 'string' || typeof props.selectedExtraSubtitlesTrackId === 'string';
+    const subtitlesPosition: number | null = subtitlesTrackSelected && typeof props.subtitlesPosition === 'number' && !isNaN(props.subtitlesPosition) ? props.subtitlesPosition : null;
+    const onSubtitlesPositionChanged = useCallback((value: number) => {
+        if (subtitlesPosition !== null && typeof props.onSubtitlesPositionChanged === 'function') {
+            props.onSubtitlesPositionChanged(value);
         }
-    }, [props.selectedSubtitlesTrackId, props.selectedExtraSubtitlesTrackId, props.subtitlesOffset, props.extraSubtitlesOffset, props.onSubtitlesOffsetChanged, props.onExtraSubtitlesOffsetChanged]);
+    }, [subtitlesPosition, props.onSubtitlesPositionChanged]);
     return (
         <div ref={ref} className={cn('flex h-[25rem] flex-row', props.className)} onMouseDown={onMouseDown}>
             <SnapshotBackdrop />
@@ -347,13 +342,13 @@ const SubtitlesMenu = memo(forwardRef<HTMLDivElement, any>(function SubtitlesMen
                     <Stepper
                         className={'px-6 pb-4'}
                         label={'PLAYER_SUBTITLES_VERTICAL_POSITION'}
-                        value={props.selectedSubtitlesTrackId ? props.subtitlesOffset : props.selectedExtraSubtitlesTrackId ? props.extraSubtitlesOffset : null}
+                        value={subtitlesPosition}
                         unit={'%'}
                         step={1}
                         min={0}
                         max={100}
-                        disabled={Boolean((props.selectedSubtitlesTrackId && props.subtitlesOffset === null) || (props.selectedExtraSubtitlesTrackId && props.extraSubtitlesOffset === null))}
-                        onChange={onSubtitlesOffsetChanged}
+                        disabled={subtitlesTrackSelected && subtitlesPosition === null}
+                        onChange={onSubtitlesPositionChanged}
                     />
                 </div>
             </div>

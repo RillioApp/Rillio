@@ -279,12 +279,13 @@ const Player = () => {
         closeMenus,
         closeSubtitlesMenu,
         toggleSubtitlesMenu,
-        // Lift the subtitles clear of the control bar while the chrome is up;
-        // they drop back to the user's own offset when it fades. Suspended only
-        // while the SUBTITLES menu is open (its offset slider must show and move
-        // the REAL value, not the lifted one) - other panels (side drawer,
-        // audio, ...) keep the lift, or opening them visibly shifts the subs.
-        liftOffset: !overlayHidden && !subtitlesMenuOpen,
+        // The subtitles stay clear of the control bar while the chrome is up
+        // and drop back to the user's own offset when it fades. With the
+        // SUBTITLES menu open they sit at the user's offset measured from the
+        // top of the bar, so its Position control visibly moves them (it
+        // shows the user's own offset, not the applied one). Other panels
+        // (side drawer, audio, ...) keep the plain lift.
+        chrome: overlayHidden ? 'hidden' : subtitlesMenuOpen ? 'editing' : 'shown',
     });
 
     // Seek-bar segments: real chapter marks merged with subtitle silence gaps

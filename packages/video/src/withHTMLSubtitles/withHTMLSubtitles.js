@@ -503,7 +503,11 @@ function withHTMLSubtitles(Video) {
                 }
                 case 'extraSubtitlesOffset': {
                     if (propValue !== null && isFinite(propValue)) {
-                        offset = Math.max(0, Math.min(100, parseInt(propValue, 10)));
+                        // Fractional, like mpv's sub-pos: the player glides the
+                        // offset when its controls come and go, and the lift
+                        // over them is a fraction of the height (parseInt
+                        // stepped the glide and dropped the line by up to 1%).
+                        offset = Math.max(0, Math.min(100, parseFloat(propValue)));
                         forceRender = true;
                         renderSubtitles();
                         onPropChanged('extraSubtitlesOffset');

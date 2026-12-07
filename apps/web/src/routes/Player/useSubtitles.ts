@@ -47,6 +47,10 @@ const { modelMissingBytes, noGpuMessage } = require('./modelMissing');
 const { audioTrackAid, reduceVariants, variantRows, addableTracks, aiChoice, variantForChoice, EMPTY_VARIANTS } = require('./aiVariants');
 type AiVariants = { variants: number[], selected: number | null };
 
+// The offset applied against the player's controls (jest-covered in
+// tests/subtitleOffset.spec.js).
+const { appliedSubtitlesOffset } = require('./subtitleOffset');
+
 const GENERATED_TRACK_ID = 'GENERATED';
 
 const vttTime = (ms: number) => {
@@ -115,7 +119,7 @@ const useSubtitles = ({
     closeMenus,
     closeSubtitlesMenu,
     toggleSubtitlesMenu,
-    liftOffset = false,
+    chrome,
 }: UseSubtitlesArgs): UseSubtitlesResult => {
     const { t } = useTranslation();
     const toast = useToast();
@@ -126,10 +130,12 @@ const useSubtitles = ({
     // The offset the USER means (settings default / their menu tweak / the
     // per-stream restore) - as opposed to what is currently applied, which may
     // be lifted above the control bar while the chrome is visible. Every write
-    // path records intent here so the chrome fading can restore it.
+    // path records intent here so the chrome fading can restore it; the state
+    // copy is what the menu's Position control shows and steps from.
     const intendedOffset = useRef<number | null>(null);
-    const liftOffsetRef = useRef(liftOffset);
-    liftOffsetRef.current = liftOffset;
+    const [subtitlesPosition, setSubtitlesPosition] = useState<number | null>(null);
+    const chromeRef = useRef(chrome);
+    chromeRef.current = chrome;
     // The selected external track's cue intervals, as the renderer parsed
     // them (handed over with extraSubtitlesTrackLoaded): the subtitle half of
     // auto-sync. Keyed by track id so a stale list never syncs a new track;
@@ -217,7 +223,8 @@ const useSubtitles = ({
 
     const applyOffset = useCallback((base: number) => {
         intendedOffset.current = base;
-        writeOffset(liftOffsetRef.current ? Math.max(base, chromeLiftPercent()) : base, false);
+        setSubtitlesPosition(base);
+        writeOffset(appliedSubtitlesOffset(base, chromeLiftPercent(), chromeRef.current), false);
     }, [writeOffset]);
 
     const streamSubtitles = useMemo(() => {
@@ -872,16 +879,16 @@ const useSubtitles = ({
         }
     }, [applyOffset, player.streamState, video.state.stream]);
 
-    // The chrome toggled: re-apply the intended offset, lifted or not, riding a
-    // short easeOut tween so the subtitles glide with the chrome fade instead of
-    // jumping. Falls back to the settings default when nothing has been applied
-    // yet.
+    // The chrome changed (faded, up, subtitles menu opened or closed):
+    // re-apply the intended offset for it, riding a short easeOut tween so the
+    // subtitles glide with the chrome instead of jumping. Falls back to the
+    // settings default when nothing has been applied yet.
     useEffect(() => {
         const base = intendedOffset.current ?? settingsRef.current.subtitlesOffset;
         if (typeof base === 'number') {
-            writeOffset(liftOffset ? Math.max(base, chromeLiftPercent()) : base, true);
+            writeOffset(appliedSubtitlesOffset(base, chromeLiftPercent(), chrome), true);
         }
-    }, [liftOffset, writeOffset]);
+    }, [chrome, writeOffset]);
 
     useEffect(() => () => offsetTween.current?.stop(), []);
 
@@ -1005,19 +1012,19 @@ const useSubtitles = ({
         interfaceLanguage: settings.interfaceLanguage,
         subtitlesTracks: video.state.subtitlesTracks,
         selectedSubtitlesTrackId: video.state.selectedSubtitlesTrackId,
-        subtitlesOffset: video.state.subtitlesOffset,
+        // The viewer's own offset, one for both renderers (useVideo sets
+        // both): the applied one may be lifted over the controls or mid-glide.
+        subtitlesPosition,
         subtitlesSize: video.state.subtitlesSize,
         extraSubtitlesTracks: video.state.extraSubtitlesTracks,
         selectedExtraSubtitlesTrackId: video.state.selectedExtraSubtitlesTrackId,
-        extraSubtitlesOffset: video.state.extraSubtitlesOffset,
         extraSubtitlesDelay: video.state.extraSubtitlesDelay,
         subtitlesDelay: video.state.subtitlesDelay,
         extraSubtitlesSize: video.state.extraSubtitlesSize,
         onSubtitlesTrackSelected: selectEmbeddedTrack,
         onExtraSubtitlesTrackSelected: selectExtraTrack,
-        onSubtitlesOffsetChanged: changeOffset,
+        onSubtitlesPositionChanged: changeOffset,
         onSubtitlesSizeChanged: changeSize,
-        onExtraSubtitlesOffsetChanged: changeOffset,
         onExtraSubtitlesDelayChanged: changeDelay,
         onExtraSubtitlesSizeChanged: changeSize,
         subtitlesAutoSync,
@@ -1047,12 +1054,11 @@ const useSubtitles = ({
         settings.subtitlesLanguage,
         video.state.extraSubtitlesDelay,
         video.state.subtitlesDelay,
-        video.state.extraSubtitlesOffset,
         video.state.extraSubtitlesSize,
         video.state.extraSubtitlesTracks,
         video.state.selectedExtraSubtitlesTrackId,
         video.state.selectedSubtitlesTrackId,
-        video.state.subtitlesOffset,
+        subtitlesPosition,
         video.state.subtitlesSize,
         video.state.subtitlesTracks,
     ]);

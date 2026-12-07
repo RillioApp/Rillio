@@ -95,10 +95,10 @@ export type UseSubtitlesArgs = {
     closeMenus: () => void,
     closeSubtitlesMenu: () => void,
     toggleSubtitlesMenu: () => void,
-    // While true (player chrome visible, no menu open), the applied offset is
-    // lifted above the control bar; the user's intended offset is restored
-    // when it turns false.
-    liftOffset?: boolean,
+    // The player's controls: faded out, up, or up with the subtitles menu
+    // open. The applied offset follows it (subtitleOffset.js): the viewer's
+    // own offset when faded, clear of the controls otherwise.
+    chrome: 'hidden' | 'shown' | 'editing',
 };
 
 export type SubtitlesMenuProps = {
@@ -106,11 +106,12 @@ export type SubtitlesMenuProps = {
     interfaceLanguage: string,
     subtitlesTracks: SubtitleTrack[],
     selectedSubtitlesTrackId: string | null,
-    subtitlesOffset: number | null,
+    // The viewer's own offset (% from the bottom), never the applied one:
+    // that one is lifted over the player's controls while they are up.
+    subtitlesPosition: number | null,
     subtitlesSize: number | null,
     extraSubtitlesTracks: SubtitleTrack[],
     selectedExtraSubtitlesTrackId: string | null,
-    extraSubtitlesOffset: number | null,
     extraSubtitlesDelay: number | null,
     subtitlesDelay: number | null,
     extraSubtitlesSize: number | null,
@@ -131,9 +132,8 @@ export type SubtitlesMenuProps = {
     onAiVariantAdd: (aid: number) => void,
     onSubtitlesTrackSelected: (track: SubtitleTrack | null) => void,
     onExtraSubtitlesTrackSelected: (track: SubtitleTrack | null) => void,
-    onSubtitlesOffsetChanged: (offset: number) => void,
+    onSubtitlesPositionChanged: (offset: number) => void,
     onSubtitlesSizeChanged: (size: number) => void,
-    onExtraSubtitlesOffsetChanged: (offset: number) => void,
     onExtraSubtitlesDelayChanged: (delay: number) => void,
     onExtraSubtitlesSizeChanged: (size: number) => void,
 };
