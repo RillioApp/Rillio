@@ -8,9 +8,12 @@ import { getSubtitleLayout, setSubtitleLayout, type ReadingSpeed, type SubtitleL
 
 const LANGUAGES_NAMES: Record<string, string> = languageNames;
 
-// The AI subtitle line lengths offered, inside the layout's 32-50 (Netflix
-// and Prime Video's 42 in the middle).
-const AI_SUBTITLES_LINE_LENGTHS = [32, 37, 42, 46, 50];
+// The AI subtitle line lengths offered, and the one shown for a stored
+// length that is not offered.
+const { AI_SUBTITLES_LINE_LENGTHS, shownLineLength } = require('./aiSubtitlesLineLengths') as {
+    AI_SUBTITLES_LINE_LENGTHS: readonly number[],
+    shownLineLength: (stored: number) => number,
+};
 
 const usePlayerOptions = (profile: Profile) => {
     const { t } = useTranslation();
@@ -319,7 +322,7 @@ const usePlayerOptions = (profile: Profile) => {
             value: `${length}`,
             label: t('SETTINGS_AI_SUBTITLES_LINE_LENGTH_CHARACTERS', { chars: length }),
         })),
-        value: `${subtitleLayout.lineLength}`,
+        value: `${shownLineLength(subtitleLayout.lineLength)}`,
         onSelect: (value: string) => saveSubtitleLayout('lineLength', parseInt(value, 10)),
     }), [saveSubtitleLayout, subtitleLayout.lineLength, t]);
     const aiSubtitlesLinesSelect = useMemo(() => ({
