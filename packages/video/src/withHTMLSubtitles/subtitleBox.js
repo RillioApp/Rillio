@@ -61,9 +61,31 @@ function textRoom(boxWidth, fontPx) {
     return Math.max(0, boxWidth - 2 * CUE_PADDING_EM * fontPx - ROUNDING_PX);
 }
 
+/**
+ * How many lines the page drew a cue's text on, from its client rects (a
+ * Range over the cue: one rect per run of text per line). A rect starting
+ * at least half a line below the line before starts a new one.
+ * @param {ArrayLike<{ top: number, height: number }>} rects
+ * @returns {number}
+ */
+function renderedLines(rects) {
+    var boxes = Array.prototype.filter.call(rects, function(rect) { return rect.height > 0; });
+    boxes.sort(function(a, b) { return a.top - b.top; });
+    var lines = 0;
+    var line = null;
+    boxes.forEach(function(rect) {
+        if (line === null || rect.top >= line.top + line.height / 2) {
+            lines += 1;
+            line = rect;
+        }
+    });
+    return lines;
+}
+
 module.exports = {
     subtitleBoxWidth: subtitleBoxWidth,
     textRoom: textRoom,
+    renderedLines: renderedLines,
     CUE_PADDING_EM: CUE_PADDING_EM,
     ROUNDING_PX: ROUNDING_PX
 };

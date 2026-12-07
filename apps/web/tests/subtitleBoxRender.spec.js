@@ -11,7 +11,7 @@ jest.mock('../../../packages/video/src/withHTMLSubtitles/subtitlesParser', () =>
     parse: jest.fn(() => Promise.resolve({ times: [0, 5000], cues: [], 0: [], 5000: [] })),
 }));
 jest.mock('../../../packages/video/src/withHTMLSubtitles/subtitlesRenderer', () => ({
-    render: jest.fn(() => [{ style: {} }]),
+    render: jest.fn(() => [{ style: {}, textContent: global.cueText }]),
 }));
 
 const subtitlesRenderer = require('../../../packages/video/src/withHTMLSubtitles/subtitlesRenderer');
@@ -33,9 +33,21 @@ function fakeElement() {
     };
 }
 
+// What the shown cue says and the line boxes the page drew it in (one rect
+// per line here; the browser gives one per text run on a line).
+const lineRects = (count) => Array.from({ length: count }, (_, k) => ({ top: 600 + k * 40, height: 40, width: 300 }));
+
+beforeEach(() => {
+    global.cueText = 'line';
+    global.shownRects = lineRects(1);
+});
+
 beforeAll(() => {
     global.HTMLElement = function HTMLElement() {};
-    global.document = { createElement: fakeElement };
+    global.document = {
+        createElement: fakeElement,
+        createRange: () => ({ selectNodeContents: () => {}, getClientRects: () => global.shownRects }),
+    };
     global.requestAnimationFrame = () => 1;
     global.cancelAnimationFrame = () => {};
     global.window = global.window || global;
@@ -103,6 +115,46 @@ describe('the subtitle box applies to the AI track only', () => {
         });
         expect(cue.style.maxWidth).toBe(`${subtitleBoxWidth({ width: WIDTH, height: HEIGHT }, null, 'contain')}px`);
         expect(cue.style.boxSizing).toBe('border-box');
+    });
+});
+
+// Review round 2: the canvas measure the layout fits lines with was never
+// checked against the page. An AI cue shown on more (or fewer) lines than it
+// was laid out on is reported, loudly.
+describe('an AI cue is shown on the lines it was laid out on', () => {
+    const showAi = (shown) => shownCue(shown, (video) => {
+        video.dispatch({ type: 'command', commandName: 'setGeneratedSubtitles', commandArgs: { text: VTT } });
+        video.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: 'GENERATED' });
+    });
+    let error;
+    beforeEach(() => {
+        error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    });
+    afterEach(() => error.mockRestore());
+
+    it('says nothing when the page draws the laid-out lines', async () => {
+        global.cueText = 'We crossed the river\nbefore the sun came up.';
+        // Two runs of text on the second line: still two lines.
+        global.shownRects = [...lineRects(2), { top: 640, height: 40, width: 20 }];
+        await showAi(player());
+        expect(error).not.toHaveBeenCalled();
+    });
+
+    it('reports a cue the page wrapped into more lines', async () => {
+        global.cueText = 'We crossed the river\nbefore the sun came up.';
+        global.shownRects = lineRects(3);
+        await showAi(player());
+        expect(error).toHaveBeenCalledWith(expect.stringMatching(/laid out on 2 lines is shown on 3/));
+    });
+
+    it('leaves an addon track alone', async () => {
+        global.cueText = 'one line';
+        global.shownRects = lineRects(3);
+        await shownCue(player(), (video) => {
+            video.dispatch({ type: 'command', commandName: 'addExtraSubtitlesTracks', commandArgs: { tracks: [{ id: 'addon', url: 'http://addon/1.vtt', lang: 'eng', label: 'English', origin: 'Addon' }] } });
+            video.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: 'addon' });
+        });
+        expect(error).not.toHaveBeenCalled();
     });
 });
 

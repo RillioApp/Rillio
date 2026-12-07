@@ -285,7 +285,24 @@ function withHTMLSubtitles(Video) {
                 cueNode.style.textShadow = '-0.15rem -0.15rem 0.15rem ' + outlineColor + ', 0px -0.15rem 0.15rem ' + outlineColor + ', 0.15rem -0.15rem 0.15rem ' + outlineColor + ', -0.15rem 0px 0.15rem ' + outlineColor + ', 0.15rem 0px 0.15rem ' + outlineColor + ', -0.15rem 0.15rem 0.15rem ' + outlineColor + ', 0px 0.15rem 0.15rem ' + outlineColor + ', 0.15rem 0.15rem 0.15rem ' + outlineColor;
                 subtitlesElement.appendChild(cueNode);
                 subtitlesElement.appendChild(document.createElement('br'));
+                if (generated) {
+                    checkLaidOutLines(cueNode);
+                }
             });
+        }
+        // The AI track is laid out to the box by a canvas measure
+        // (extraSubtitlesFit); the page must draw each cue on the lines it
+        // was laid out on. When it does not, the measure and the page
+        // disagree (a font, a zoom, a rounding), and that is reported loudly
+        // rather than shown as a third line nobody counted.
+        function checkLaidOutLines(cueNode) {
+            var range = document.createRange();
+            range.selectNodeContents(cueNode);
+            var shown = subtitleBox.renderedLines(range.getClientRects());
+            var laid = cueNode.textContent.split('\n').length;
+            if (shown !== laid) {
+                console.error('withHTMLSubtitles: an AI subtitle laid out on ' + laid + ' lines is shown on ' + shown + ' (fit ' + JSON.stringify(fit) + '): ' + JSON.stringify(cueNode.textContent));
+            }
         }
         function onVideoError(error) {
             events.emit('error', error);
