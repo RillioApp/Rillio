@@ -102,9 +102,8 @@ const DETECT_REGIONS: usize = 5;
 /// is heard in the tag's (4 saved "嗯。" over an English track), and each
 /// sentence says whether it is fillers alone and its language. 7: a locked
 /// language no longer forces words into regions heard as nothing, and the
-/// filler marks changed (唔 with Cantonese, held answers, marks alone), the
-/// bar for another language rose to 7 log-odds, and a region the model
-/// names no language for shows nothing;
+/// filler marks changed (唔 with Cantonese, held answers, marks alone), and
+/// the bar for another language rose to 7 log-odds;
 /// any change to fillers.rs's lists needs a bump like it (5 and 6 never
 /// shipped).
 const SEGMENTATION: u32 = 7;
@@ -979,52 +978,33 @@ struct RegionHeard {
 /// heard as the track's state says. The track's language known, from its
 /// tag (the prior) or locked by the vote (`language`), see [`hear_known`];
 /// a locked language takes no evidence (the vote is over). Neither: free,
-/// and what it shows is its vote. Every free decode is read by
-/// [`hear_free`].
+/// and what it shows is its vote.
 fn hear(engine: &mut impl Hearing, audio: &[f32], language: Option<&str>, prior: Option<&str>, sample: bool, at_ms: i64) -> Result<RegionHeard, String> {
     match (prior, language) {
         (Some(prior), _) => hear_known(engine, audio, prior, sample, at_ms),
         (None, Some(locked)) => hear_known(engine, audio, locked, false, at_ms),
         (None, None) => {
-            let heard = hear_free(engine, audio, at_ms)?;
+            let heard = engine.recognize(audio, None)?;
             Ok(RegionHeard { evidence: Some(heard.clone()), shown: heard })
         }
     }
 }
 
-/// A region heard free, the language the model names for it its own. A
-/// region it names no language for is heard as nothing, whatever it wrote:
-/// "language None" is the model's answer for no speech (NeuraWeave,
-/// E:\ml-tools\aligner\attention-timing-results.md R2.6: its top answer on
-/// 33 of 38 regions with no voice in a Japanese episode, P(None) at a median
-/// of 0.999 there and 0.000 on voiced ones), and forced into a language the
-/// region would come out as words nobody said. The engine reads "language
-/// None" and a decode with no language at all the same (`asr::Heard`: no
-/// language), so both show nothing. The cost, on the replays: one line said,
-/// Tomb Raider's "そんな" at 220.78 s ("Impossible..."), which the model wrote
-/// after naming no language; Sintel had none.
-fn hear_free(engine: &mut impl Hearing, audio: &[f32], at_ms: i64) -> Result<asr::Heard, String> {
-    let heard = engine.recognize(audio, None)?;
-    if heard.language.is_none() && !heard.text.trim().is_empty() {
-        tracing::debug!("transcribe: the region at {:.2} s was named no language: {:?} is not shown", at_ms as f64 / 1000.0, heard.text);
-        return Ok(asr::Heard { language: None, text: String::new() });
-    }
-    Ok(heard)
-}
-
 /// A region of a track whose language is known (`track`: its tag, or the
-/// language the vote locked), heard free first ([`hear_free`]); what the
-/// model names decides what it shows:
-/// - nothing heard, or no language named: nothing. Forced into the track's
-///   language the model writes words nobody said: Sintel's regions heard as
-///   nothing came out "The.", "Music.", "I." (94 of 157), Tomb Raider's 8
-///   of 43 (review round 2 P2-1: a locked language forced them all, on main
-///   too);
+/// language the vote locked), heard free first; what the model names
+/// decides what it shows:
+/// - nothing heard: nothing. Forced into the track's language the model
+///   writes words nobody said: Sintel's regions heard as nothing came out
+///   "The.", "Music.", "I." (94 of 157), Tomb Raider's 8 of 43 (review
+///   round 2 P2-1: a locked language forced them all, on main too);
 /// - the track's language: as heard, one pass (forcing the language it
 ///   named decodes the same);
-/// - another language but no words (a grunt the model is sure is Chinese):
+/// - no language named, or no words (a grunt the model is sure is Chinese):
 ///   heard again in the track's language ("嗯。" -> "Hmm.", Michael
-///   2026-12-08);
+///   2026-12-08). A line written after no name ("language None", or none:
+///   the engine reads both alike, see `asr::Heard`) is speech in the
+///   replays: Tomb Raider's "そんな" at 220.78 s, "Impossible...", the one
+///   such region of 512, forced "そんな。" (review round 4 P2);
 /// - another language with words: scored against the track's (one pass, any
 ///   name it writes, see `asr::Engine::language_log_odds`); when the model
 ///   hesitates ([`other_language_stands`]) heard in the track's language,
@@ -1042,19 +1022,19 @@ fn hear_free(engine: &mut impl Hearing, audio: &[f32], at_ms: i64) -> Result<asr
 /// when the model hesitates, against it when it is sure.
 fn hear_known(engine: &mut impl Hearing, audio: &[f32], track: &str, sample: bool, at_ms: i64) -> Result<RegionHeard, String> {
     let at_s = at_ms as f64 / 1000.0;
-    let free = hear_free(engine, audio, at_ms)?;
-    let Some(named) = free.language.clone().filter(|_| gives_lines(&free.text)) else {
+    let free = engine.recognize(audio, None)?;
+    if !gives_lines(&free.text) {
         return Ok(RegionHeard { shown: free, evidence: None });
-    };
-    if named.eq_ignore_ascii_case(track) {
+    }
+    if free.language.as_deref().is_some_and(|named| named.eq_ignore_ascii_case(track)) {
         let evidence = (sample && has_words(&free.text, &[track])).then(|| free.clone());
         return Ok(RegionHeard { shown: free, evidence });
     }
-    if !has_words(&free.text, &[named.as_str(), track]) {
+    let Some(named) = free.language.clone().filter(|named| has_words(&free.text, &[named, track])) else {
         let shown = engine.recognize(audio, Some(track))?;
-        tracing::debug!("transcribe: the region at {at_s:.2} s heard as {:?} in {named} has no words: heard in the track's {track} as {:?}", free.text, shown.text);
+        tracing::debug!("transcribe: the region at {at_s:.2} s heard as {:?} in {:?} has no words or no language: heard in the track's {track} as {:?}", free.text, free.language, shown.text);
         return Ok(RegionHeard { shown, evidence: None });
-    }
+    };
     let log_odds = engine.language_log_odds(audio, &named, track)?;
     if !other_language_stands(log_odds) {
         tracing::debug!("transcribe: the region at {at_s:.2} s the model named {named} is heard in the track's {track} (log-odds {log_odds:.2})");
@@ -1874,23 +1854,24 @@ mod tests {
         assert_eq!(grunt.calls, ["recognize None", "recognize Some(\"English\")"]);
     }
 
-    /// The model's own answer for no speech is "language None" (NeuraWeave
-    /// R2.6: its top answer on 33 of 38 no-voice regions of a Japanese
-    /// episode, P(None) at a median 0.999 there, 0.000 on voiced ones). Such
-    /// a region shows nothing, under a tag, a locked language or neither,
-    /// whatever text it wrote after the None, and is never heard again nor
-    /// evidence. (The engine cannot tell "language None" from a decode that
-    /// named no language at all: both come as no language, see
-    /// [`asr::Heard`].)
+    /// A line the model wrote while naming no language (Tomb Raider's
+    /// "そんな" at 220.78 s, said "Impossible...": the only such region of 512
+    /// in the two replays, real speech) is heard in the track's language,
+    /// under a tag or a locked language, and is no evidence; before a vote,
+    /// as heard. (Review round 4 P2: showing it as nothing lost that line and
+    /// removed nothing; a region heard as nothing is already nothing.)
     #[test]
-    fn a_region_the_model_names_no_language_shows_nothing() {
-        for (language, prior, sample) in [(Some("Japanese"), Some("Japanese"), true), (Some("Japanese"), None, false), (None, None, false)] {
+    fn an_unnamed_line_is_heard_in_the_tracks_language() {
+        for (language, prior, sample) in [(Some("Japanese"), Some("Japanese"), true), (Some("Japanese"), None, false)] {
             let mut unnamed = Fake::new("", vec![]).writing("", "そんな").writing("Japanese", "そんな。");
             let heard = hear(&mut unnamed, &[0.0; 16], language, prior, sample, 220_780).unwrap();
-            assert_eq!((heard.shown.language.as_deref(), heard.shown.text.as_str()), (None, ""), "{language:?} {prior:?}");
-            assert!(heard.evidence.as_ref().is_none_or(|e| e.text.is_empty()), "{language:?} {prior:?}");
-            assert_eq!(unnamed.calls, ["recognize None"], "{language:?} {prior:?}");
+            assert_eq!((heard.shown.language.as_deref(), heard.shown.text.as_str()), (Some("Japanese"), "そんな。"), "{language:?} {prior:?}");
+            assert!(heard.evidence.is_none(), "{language:?} {prior:?}");
+            assert_eq!(unnamed.calls, ["recognize None", "recognize Some(\"Japanese\")"], "{language:?} {prior:?}");
         }
+        let mut unnamed = Fake::new("", vec![]).writing("", "そんな");
+        let heard = hear(&mut unnamed, &[0.0; 16], None, None, false, 220_780).unwrap();
+        assert_eq!((heard.shown.language.as_deref(), heard.shown.text.as_str()), (None, "そんな"), "before a vote");
     }
 
     /// Rule 2, and Michael 2026-12-08 on lines in another language: "lets

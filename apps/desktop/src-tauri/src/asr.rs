@@ -226,9 +226,9 @@ pub fn remove_whisper_leftovers(app_data_dir: &Path) -> usize {
 #[derive(Debug, Clone, Default)]
 pub struct Heard {
     /// The model's language name ("English"), when it named one. None both
-    /// for its own "language None" (its answer for no speech) and for a
-    /// decode that named no language at all: `qwen3_asr::text::parse_output`
-    /// reads the two the same, and keeps any text written after either.
+    /// for "language None" and for a decode that named no language at all:
+    /// `qwen3_asr::text::parse_output` reads the two the same, and keeps any
+    /// text written after either.
     pub language: Option<String>,
     pub text: String,
 }
