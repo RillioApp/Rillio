@@ -22,6 +22,7 @@ const {
     sharedRun,
     episodeEvidence,
     episodeCacheMeta,
+    episodeNeedsRecord,
     removeAction,
     removeMenuItem,
     withoutDownloads,
@@ -771,6 +772,22 @@ describe('the player\'s next-episode preload on the drawer\'s row', () => {
         // A movie-like id (the video is the title): no videoId, no episode.
         const movie = episodeCacheMeta({ metaItem: null, metaId: SHOW, type: 'movie', video: { id: SHOW }, metaTransportUrl: null, streamTransportUrl: null, fileIdx: null });
         expect(movie).toMatchObject({ name: '', poster: null, videoId: null, season: null, episode: null });
+    });
+
+    it('a pack\'s record keeps the episode played from it: a preload of another episode writes none (review round 2 P2-1)', () => {
+        // The pack was played at E04 (its record says so); preloading E05 of
+        // the same pack must not rewrite it, or the Cached page's Play and
+        // "Find another source" open E05, an episode nobody watched.
+        const entries = [{ infoHash: PACK, pinned: true, state: 'live', meta: showMeta }];
+        expect(episodeNeedsRecord(entries, PACK.toUpperCase(), SHOW)).toBe(false);
+        // The record still names E04's file, and E04 stays found by it.
+        const offers = episodeCacheOffers({ entries, filesByHash: { [PACK]: packFiles() }, metaId: SHOW, videos, evidence: {}, page });
+        expect(offers[`${SHOW}:1:4`].best).toMatchObject({ infoHash: PACK, fileIdx: 3 });
+        // A torrent with no record of this title gets one: new, or recorded
+        // as another title.
+        expect(episodeNeedsRecord(entries, SINGLE, SHOW)).toBe(true);
+        expect(episodeNeedsRecord([{ infoHash: SINGLE, meta: { ...showMeta, metaId: 'tt0000001' } }], SINGLE, SHOW)).toBe(true);
+        expect(episodeNeedsRecord([{ infoHash: SINGLE, meta: null }], SINGLE, SHOW)).toBe(true);
     });
 
     it('evidence: the episode\'s own torrent stream, the list\'s run and the player\'s run; never a failed run', () => {

@@ -467,6 +467,20 @@ const episodeCacheMeta = ({ metaItem, metaId, type, video, metaTransportUrl, str
 };
 
 /**
+ * Whether a preload writes its record (episodeCacheMeta) on the torrent:
+ * only when the torrent has no record of this title yet. A record of this
+ * title is the episode PLAYED from it (the player's eager write) or the first
+ * one preloaded; a season pack preloaded for another episode keeps it, or the
+ * Cached page's Play and "Find another source" would open an episode nobody
+ * watched. entries: the /cache/list rows, read just before writing.
+ */
+const episodeNeedsRecord = (entries, infoHash, metaId) => {
+    const hash = String(infoHash).toLowerCase();
+    return !(Array.isArray(entries) ? entries : []).some((entry) => entry && typeof entry.infoHash === 'string' &&
+        entry.infoHash.toLowerCase() === hash && entry.meta && entry.meta.metaId === metaId);
+};
+
+/**
  * Remove from device for a row, the Cached page's delete (useCacheRemove:
  * POST /cache/delete, the whole download) of every download holding the
  * episode, so the row is back to nothing after it.
@@ -568,6 +582,7 @@ module.exports = {
     sharedRun,
     episodeEvidence,
     episodeCacheMeta,
+    episodeNeedsRecord,
     removeAction,
     removeMenuItem,
     withoutDownloads,

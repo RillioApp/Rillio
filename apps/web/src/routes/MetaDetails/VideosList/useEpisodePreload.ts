@@ -27,7 +27,8 @@ import { useProfile, useToast } from 'rillio/common';
 import useCacheDownload from 'rillio/common/useCacheDownload';
 import useCacheRemove from 'rillio/common/useCacheRemove';
 import { serverFetch } from 'rillio/common/serverFetch';
-import { saveCacheMeta, type CacheMeta } from 'rillio/common/cacheMetadata';
+import type { CacheMeta } from 'rillio/common/cacheMetadata';
+import recordPreload from './recordPreload';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
 import { wantedStreamLanguage } from 'rillio/common/wantedStreamLanguage';
 import { getAutoPickPreference } from 'rillio/common/autoPickPrefs';
@@ -350,10 +351,9 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
 
     // Downloads the chosen stream through the player's preload path (POST
     // /cache/download pins it), says so, and records which episode it is.
-    // `via` says how it was chosen; `saveMeta` is false for a copy already
-    // here that the cache has a record of.
-    const download = ({ video, label, stream, via, saveMeta }: {
-        video: EpisodeVideo, label: string, stream: any, via: 'own' | 'binge' | 'ranking' | 'onDevice', saveMeta: boolean,
+    // `via` says how it was chosen.
+    const download = ({ video, label, stream, via }: {
+        video: EpisodeVideo, label: string, stream: any, via: 'own' | 'binge' | 'ranking' | 'onDevice',
     }) => {
         if (serverUrl === null || metaId === null || type === null) throw new Error('useEpisodePreload: download without a server or a title');
         const infoHash = String(stream.infoHash).toLowerCase();
@@ -394,11 +394,12 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
                     message: how !== undefined ? t(how) : undefined,
                     timeout: PRELOAD_NOTICE_MS,
                 });
-                if (!saveMeta) return;
                 // Which title and episode this torrent is, as the
                 // player's eager write records it on play
                 // (useCacheMetadata): the Cached page names it, and
-                // this row finds it again after a reload.
+                // this row finds it again after a reload. Only when the
+                // torrent has no record of this title (a pack keeps the
+                // episode played from it: recordPreload).
                 const meta: CacheMeta = episodeCacheMeta({
                     metaItem,
                     metaId,
@@ -410,7 +411,7 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
                     streamTransportUrl: typeof stream.addonTransportUrl === 'string' ? stream.addonTransportUrl : metaTransportUrl,
                     fileIdx,
                 });
-                saveCacheMeta(serverUrl, infoHash, meta)
+                recordPreload(serverUrl, infoHash, meta)
                     .catch((error) => console.error('useEpisodePreload: saving the cache metadata failed; the row finds the file by its stream this session only', error));
             })
             .catch((error: Error) => {
@@ -448,13 +449,11 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
         chooseSources.current.set(video.id, chooseSource);
         if (plan.pin !== undefined && offer !== null) {
             // The copy already here: kept, nothing else downloaded.
-            const recorded = cacheRef.current.entries.some((entry) => entry.infoHash.toLowerCase() === offer.infoHash.toLowerCase() && entry.meta !== undefined && entry.meta !== null);
             download({
                 video,
                 label,
                 stream: { infoHash: plan.pin.infoHash, fileIdx: plan.pin.fileIdx, behaviorHints: { filename: offer.name } },
                 via: 'onDevice',
-                saveMeta: !recorded,
             });
             return;
         }
@@ -520,7 +519,7 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
                     return;
                 }
                 if (result.via === undefined) throw new Error('useEpisodePreload: a chosen stream without how it was chosen');
-                download({ video, label, stream: result.stream, via: result.via, saveMeta: true });
+                download({ video, label, stream: result.stream, via: result.via });
             })
             .catch((error: unknown) => {
                 console.error(`useEpisodePreload: Preload of ${video.id} failed`, error);

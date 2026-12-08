@@ -8,7 +8,7 @@ import useToast from 'rillio/common/Toast/useToast';
 import useProfile from 'rillio/common/useProfile';
 import { serverFetch } from 'rillio/common/serverFetch';
 import { getPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
-import { saveCacheMeta } from 'rillio/common/cacheMetadata';
+import recordPreload from 'rillio/routes/MetaDetails/VideosList/recordPreload';
 
 // The offer behind the toast (jest-covered in tests/preloadOffer.spec.js).
 const { offerPreload, isActive } = require('./preloadOffer');
@@ -393,8 +393,10 @@ const useNextEpisodePreload = ({ player, video }: UseNextEpisodePreloadArgs) => 
                 // Which title and episode this torrent is, as the episode
                 // list's Preload records it: the series page and the Cached
                 // page find the episode's file by it, whatever its file name.
+                // Only when the torrent has no record of this title: a pack
+                // keeps the episode played from it (recordPreload).
                 if (serverUrl === null || recordFor.metaId === null || recordFor.type === null || recordFor.video.id === null) return;
-                saveCacheMeta(serverUrl, infoHash.toLowerCase(), episodeCacheMeta({ ...recordFor, fileIdx }))
+                recordPreload(serverUrl, infoHash.toLowerCase(), episodeCacheMeta({ ...recordFor, fileIdx }))
                     .catch((error) => console.error('useNextEpisodePreload: saving the cache metadata failed; other pages find the episode only by its file name', error));
             })
             .catch((error: Error) => {
