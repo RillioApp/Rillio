@@ -102,7 +102,8 @@ const DETECT_REGIONS: usize = 5;
 /// is heard in the tag's (4 saved "嗯。" over an English track), and each
 /// sentence says whether it is fillers alone and its language. 7: a locked
 /// language no longer forces words into regions heard as nothing, and the
-/// filler marks changed (唔 with Cantonese, held answers, marks alone), and
+/// filler marks changed (唔 with Cantonese, held answers, answers of parts
+/// only when joined, marks alone), and
 /// the bar for another language rose to 7 log-odds;
 /// any change to fillers.rs's lists needs a bump like it (5 and 6 never
 /// shipped).
@@ -2279,6 +2280,15 @@ mod tests {
             assert_eq!(words(text, &[language]), 1, "{text:?} in {language}");
         }
         assert_eq!(words("えええ。", &["Japanese"]), 0);
+        // Review round 4 P3: an answer of parts is one only joined by a
+        // hyphen or written as one word; the same sounds apart are
+        // hesitations.
+        for text in ["Uh, uh.", "Uh. Huh?", "Mm, hmm.", "Uh uh", "Uh huh."] {
+            assert_eq!(words(text, &["English"]), 0, "{text:?}");
+        }
+        for text in ["Uhhuh.", "Uh\u{2010}huh.", "Oh, uh-huh."] {
+            assert_eq!(words(text, &["English"]), 1, "{text:?}");
+        }
     }
 
     /// Review of rule 2, P2-2 and P3: small kana read as their full size, a

@@ -55,7 +55,9 @@ const FILLERS: &[(&str, &str)] = &[
 
 /// Answers that sound like fillers but say yes, no or so-so: always words
 /// (review of rule 2 P2-1), a hyphen between the parts of one ("uh-huh" is
-/// the tokens "uh" "huh"). Matched as written ([`as_answer`]): a held
+/// the tokens "uh" "huh"). The parts make the answer only joined by a hyphen
+/// in the text, or written as one word ("uhhuh"); apart they are
+/// hesitations ("Uh, uh.", "Uh. Huh?", review round 4 P3). Matched as written ([`as_answer`]): a held
 /// letter is the same answer in Latin and Cyrillic ("Mm-hmmm", "Угуу"),
 /// never in kana ("ええ" is yes where "えええ" is "え" held, a gasp). 응 and
 /// うん stay fillers: Michael named both as such (rule 2: "嗯, うん, 응").
@@ -85,18 +87,27 @@ pub fn words(text: &str, languages: &[&str]) -> usize {
     let words_here: Vec<String> = if cantonese { CANTONESE_WORDS.iter().map(|w| normalize(w)).collect() } else { Vec::new() };
     let fillers: Vec<String> = languages.iter().flat_map(|language| list(FILLERS, language)).map(|f| normalize(&f)).filter(|f| !words_here.contains(f)).collect();
     let han_fillers: Vec<String> = fillers.iter().cloned().chain(list(FILLERS, "Chinese").iter().map(|f| normalize(f))).filter(|f| !words_here.contains(f)).collect();
-    let answers: Vec<Vec<String>> = languages.iter().flat_map(|language| list(ANSWERS, language)).map(|a| a.split('-').map(as_answer).collect()).collect();
+    // Each answer as its parts, and as one word ("uhhuh").
+    let answers: Vec<(Vec<String>, String)> = languages
+        .iter()
+        .flat_map(|language| list(ANSWERS, language))
+        .map(|a| (a.split('-').map(as_answer).collect(), as_answer(&a.replace('-', ""))))
+        .collect();
     let tokens = tokens(&text.nfkc().collect::<String>());
     let mut count = 0;
     let mut i = 0;
     while i < tokens.len() {
-        let answer = answers.iter().find(|parts| tokens.len() - i >= parts.len() && parts.iter().zip(&tokens[i..]).all(|(part, token)| *part == as_answer(token)));
-        if let Some(parts) = answer {
+        let answer = answers.iter().find(|(parts, whole)| {
+            let hyphenated = tokens.len() - i >= parts.len()
+                && parts.iter().zip(&tokens[i..]).enumerate().all(|(k, (part, token))| *part == as_answer(&token.text) && (k == 0 || token.hyphened));
+            hyphenated || *whole == as_answer(&tokens[i].text)
+        });
+        if let Some((parts, whole)) = answer {
             count += 1;
-            i += parts.len();
+            i += if *whole == as_answer(&tokens[i].text) { 1 } else { parts.len() };
             continue;
         }
-        let token = &tokens[i];
+        let token = tokens[i].text.as_str();
         i += 1;
         let all_han = token.chars().all(han);
         if is_filler(&normalize(token), if all_han { &han_fillers } else { &fillers }, all_han) {
@@ -110,26 +121,44 @@ pub fn words(text: &str, languages: &[&str]) -> usize {
     count
 }
 
+/// One token of a text, and whether a lone hyphen joins it to the one
+/// before ("uh-huh": "huh" is), which is what makes the parts of an answer
+/// one ("Uh, uh." and "Uh. Huh?" are hesitations, review round 4 P3).
+struct Token {
+    text: String,
+    hyphened: bool,
+}
+
 /// The text's tokens: runs of letters and digits, an apostrophe between two
 /// letters kept inside ("don't" is one word). Everything else (spaces,
 /// punctuation, symbols, "♪") separates.
-fn tokens(text: &str) -> Vec<String> {
+fn tokens(text: &str) -> Vec<Token> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
+    // What separates the token being read from the one before.
+    let mut between = String::new();
+    let mut hyphened = false;
     for (i, &c) in chars.iter().enumerate() {
         let inner_apostrophe = matches!(c, '\'' | '\u{2019}')
             && i > 0
             && chars[i - 1].is_alphabetic()
             && chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
         if c.is_alphanumeric() || inner_apostrophe {
+            if current.is_empty() {
+                hyphened = !out.is_empty() && matches!(between.as_str(), "-" | "\u{2010}" | "\u{2011}");
+                between.clear();
+            }
             current.push(c);
-        } else if !current.is_empty() {
-            out.push(std::mem::take(&mut current));
+        } else {
+            if !current.is_empty() {
+                out.push(Token { text: std::mem::take(&mut current), hyphened });
+            }
+            between.push(c);
         }
     }
     if !current.is_empty() {
-        out.push(current);
+        out.push(Token { text: current, hyphened });
     }
     out
 }
