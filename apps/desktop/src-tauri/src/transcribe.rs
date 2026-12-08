@@ -319,7 +319,8 @@ impl Inner {
     /// sample of its trial ([`Inner::wants_sample`]). The trial takes text
     /// regions `TAG_TRIAL_STEP_MS` or more apart in media time,
     /// `TAG_TRIAL_REGIONS` of them; when `TAG_OVERRULED_AT` came out in
-    /// another language (each by the prior's odds, see [`hear_known`]),
+    /// another language (each past [`OTHER_LANGUAGE_LOG_ODDS`], see
+    /// [`hear_known`]),
     /// the tag is wrong for this track. Spaced so, the
     /// samples against it span more than `TAG_OVERRULE_SPAN_MS`: an opening
     /// song alone cannot overrule a correct tag (review 0.1.55 round 2
@@ -856,34 +857,49 @@ struct Stats {
     decodes: DecodeWatch,
 }
 
-/// How much likelier than the track's tagged language another one must be,
-/// by the model's own reckoning for one region, to be what the region is
-/// heard in. The tag is a strong prior, not a force: a song or a line in
-/// another language still comes out in that language when the model is sure
-/// of it, while a region it hesitates on (an English line it half-hears as
-/// Japanese) is heard in the track's language. Measured on Common Voice
-/// clips under an English prior (STATUS.md, ai-subs-track-truth): 54 Japanese
-/// clips the model named Japanese at odds of at least e^6.56 (about 700) over
-/// English, median e^12.3, so 100 leaves real speech in another language
-/// alone with room to spare; 60 English clips: none named Japanese. Those
-/// odds were of the teacher-forced " Name<asr_text>"; the one-pass score of
-/// the name's first token (`asr::Engine::language_logprobs`, and
-/// `language_log_odds`, which reads the same row) gives the same log-odds
-/// within 0.001 on all 55 clips named other than English, and the same
-/// decision on all 115 (review 0.1.55 P2-2, measured 2026-12-07).
-const TAG_PRIOR_ODDS: f64 = 100.0;
+/// How much likelier than the track's language (its tag, or the one the
+/// vote locked) another one must be, by the model's own reckoning for one
+/// region, as log-odds (`asr::Engine::language_log_odds`, one pass), for
+/// the region to be heard in it. The track's language is a strong prior,
+/// not a force: a song or a line in another language still comes out in
+/// that language when the model is sure of it, while a region it hesitates
+/// on (an English line it half-hears as Japanese) is heard in the track's.
+///
+/// 7 is the measured gap between the model's wrong languages and its
+/// genuine ones (NeuraWeave, E:\ml-tools\aligner\attention-timing-results.md
+/// R2.6, on this pipeline's own regions of both replays and 480 Common Voice
+/// clips): its language sureness is saturated, a wrong language on a region
+/// with no voice reaches at most +7.8 (90th percentile +6.4), a genuine
+/// other language sits at a median of +15.6 (10th percentile +10.1); its
+/// nearest measured arm, 7.1, lets 1 of 78 wrong switches through and holds
+/// 13 of 480 genuine ones (2.7%) in the track's language. The former bar,
+/// odds of 100 (ln 4.61), let 28 of 78 through. On the replays (E:\ml-tools\rillio-rule2,
+/// threshold.txt), 7 against ln 100: on Tomb Raider (Japanese) "开。" at
+/// 6.23 (said: "Follow me."), "난초" at 4.78, "Yeah." at 4.61 and the
+/// opening song misheard as Korean at 5.65 are heard in Japanese, and no
+/// line said in another language is lost (two mishearings, "아, 그래 나게."
+/// at 8.53 and "에? 소래와." at 8.71, still stand); Sintel (English) has no
+/// line with words that stands at either. On Common Voice under an English
+/// prior (STATUS.md, ai-subs-track-truth; cv_threshold.txt there): English
+/// clips standing against it 1 of 60 at both, Japanese clips standing 51 of
+/// 55 (54 at ln 100; their log-odds over English: least 6.55, 10th
+/// percentile 7.43, median 12.30). The one-pass score gives the same
+/// log-odds as the teacher-forced " Name<asr_text>" within 0.001 on all 55
+/// clips named other than English (review 0.1.55 P2-2, 2026-12-07).
+const OTHER_LANGUAGE_LOG_ODDS: f64 = 7.0;
 
 /// A tag's trial ([`Inner::heard`]): `TAG_TRIAL_REGIONS` text regions heard
 /// under it, sampled `TAG_TRIAL_STEP_MS` or more apart in media time, of
 /// which `TAG_OVERRULED_AT` standing in another language drop it. Measured
-/// per region on Common Voice under an English prior (STATUS.md,
-/// ai-subs-track-truth): 1 English clip of 60 stood against it (named
-/// Russian), 54 Japanese of 55 stood. A correctly tagged track is dropped by
-/// chance with 4 of 5 at p = 1/60 about 4 in 10^7 (at the 95% upper bound of
-/// that rate, p = 0.09, 3 in 10^4; 3 of 5 there: 6 in 10^3), while a
-/// Japanese track tagged English (p = 54/55) is caught at 0.996. Noisier
-/// audio stands less often (the odds threshold holds a hesitant region in
-/// the tag): at p = 0.8, 4 of 5 still catches 0.74.
+/// per region on Common Voice under an English prior at
+/// [`OTHER_LANGUAGE_LOG_ODDS`] (STATUS.md, ai-subs-track-truth;
+/// E:\ml-tools\rillio-rule2\cv_threshold.txt): 1 English clip of 60 stood
+/// against it (named Russian), 51 Japanese of 55 stood. A correctly tagged
+/// track is dropped by chance with 4 of 5 at p = 1/60 about 4 in 10^7 (at
+/// the 95% upper bound of that rate, p = 0.09, 3 in 10^4; 3 of 5 there: 6
+/// in 10^3), while a Japanese track tagged English (p = 51/55) is caught at
+/// 0.95. Noisier audio stands less often (the odds threshold holds a
+/// hesitant region in the tag): at p = 0.8, 4 of 5 still catches 0.74.
 const TAG_TRIAL_REGIONS: usize = 5;
 const TAG_OVERRULED_AT: usize = 4;
 /// How much media time the evidence against a tag must span before it
@@ -926,9 +942,9 @@ impl Hearing for asr::Engine {
 
 /// Whether a region the model named another language stays in it against
 /// the track's prior: the model's log-odds for it over the prior (the same
-/// region) must beat [`TAG_PRIOR_ODDS`].
+/// region) must beat [`OTHER_LANGUAGE_LOG_ODDS`].
 fn other_language_stands(log_odds: f32) -> bool {
-    log_odds as f64 > TAG_PRIOR_ODDS.ln()
+    log_odds as f64 > OTHER_LANGUAGE_LOG_ODDS
 }
 
 /// The fewest words ([`crate::fillers::words`]: what is left of a text after
@@ -1868,8 +1884,8 @@ mod tests {
     #[test]
     fn a_trial_sample_is_evidence_and_shows_what_any_region_would() {
         let sample = |engine: &mut Fake| hear(engine, &[0.0; 16], Some("English"), Some("English"), true, 0).unwrap();
-        // Japanese at odds e^1.5 (about 4.5 to 1): under the prior's 100,
-        // evidence for the tag.
+        // Japanese at odds e^1.5 (about 4.5 to 1): under the bar, evidence
+        // for the tag.
         let mut hesitates = Fake::new("Japanese", HESITANT_JAPANESE.to_vec());
         let heard = sample(&mut hesitates);
         assert_eq!(heard.evidence.unwrap().language.as_deref(), Some("English"));
@@ -1879,15 +1895,34 @@ mod tests {
         let heard = sample(&mut sure);
         assert_eq!(heard.evidence.unwrap().language.as_deref(), Some("Japanese"));
         assert_eq!(heard.shown.text, "words in Japanese");
-        assert!(other_language_stands(TAG_PRIOR_ODDS.ln() as f32 + 0.01));
-        assert!(!other_language_stands(TAG_PRIOR_ODDS.ln() as f32 - 0.01));
+        assert!(other_language_stands(OTHER_LANGUAGE_LOG_ODDS as f32 + 0.01));
+        assert!(!other_language_stands(OTHER_LANGUAGE_LOG_ODDS as f32 - 0.01));
+    }
+
+    /// The bar another language must clear is the measured gap between the
+    /// model's wrong languages and its genuine ones (NeuraWeave R2.6), not
+    /// odds of 100 (ln 4.61), which let mishearings stand. The Tomb Raider
+    /// replay's (log-odds over Japanese, the track's): "开。" at 6.23 (said:
+    /// "Follow me."), "난초" at 4.78, "Yeah." at 4.61 and a song misheard as
+    /// Korean at 5.65 are heard in the track's language; real speech in
+    /// another language sits at a median of 15.6 and stands.
+    #[test]
+    fn the_bar_for_another_language_is_the_measured_gap() {
+        for misheard in [6.23_f32, 4.78, 4.606, 5.65] {
+            assert!(!other_language_stands(misheard), "{misheard} stands");
+        }
+        assert!(other_language_stands(15.6));
+        let mut kai = Fake::new("Chinese", vec![("Chinese", -0.002), ("Japanese", -6.232)]).writing("Chinese", "开。").writing("Japanese", "こい。");
+        let heard = hear(&mut kai, &[0.0; 16], Some("Japanese"), Some("Japanese"), false, 634_920).unwrap();
+        assert_eq!((heard.shown.language.as_deref(), heard.shown.text.as_str()), (Some("Japanese"), "こい。"));
     }
 
     /// Rule 2 (Michael 2026-12-08: "we know when the model is too sure and
     /// we should handle it on our own"), now for the evidence alone: a
     /// wordless region is never evidence for or against the tag. The model
     /// is surest of a grunt: on Sintel (English, tagged English) it named
-    /// "嗯。" Chinese at log-odds up to 7.96, past the prior's ln 100 = 4.61.
+    /// "嗯。" Chinese at log-odds up to 7.96, past the bar for another language
+    /// ([`OTHER_LANGUAGE_LOG_ODDS`], 7).
     /// Such a sample is not scored, counts for nothing, and is shown as heard
     /// in the tag's language ("Hmm.").
     #[test]
