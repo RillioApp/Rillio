@@ -157,7 +157,9 @@ const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ 
                 aria-describedby={undefined}
                 // Layout only: SheetContent already carries the house glass material
                 // (bg-card + border-line + shadow-elevated + the glass blur token).
-                className={'z-[1] w-full max-w-[35rem] gap-0 overflow-y-auto p-4 pt-[calc(1rem+var(--safe-area-inset-top))] max-sm:max-w-full'}
+                // Width: --player-drawer-width, which the prompt region clears
+                // to stay visible beside the open drawer (PromptStack).
+                className={'z-[1] w-full max-w-(--player-drawer-width) gap-0 overflow-y-auto p-4 pt-[calc(1rem+var(--safe-area-inset-top))] max-sm:max-w-full'}
             >
                 <SnapshotBackdrop />
                 <ShaderBlurRect />

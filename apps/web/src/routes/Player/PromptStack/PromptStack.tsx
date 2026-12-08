@@ -19,8 +19,10 @@
  *  - The column sits above the control bar while the chrome shows and settles
  *    down when it hides, the same way for every prompt. Entering and leaving
  *    prompts animate, and the rest slide to their new places (motion layout).
- *  - While a corner menu or the episode drawer is open the region steps out
- *    of the way (hidden, inert) and the toast countdowns wait.
+ *  - Where it sits comes from promptPlacement.js: while a corner menu is open
+ *    the region steps out of the way (hidden, inert) and the toast countdowns
+ *    wait; while the episode drawer is open it moves left of the drawer and
+ *    stays live, so the drawer's own actions are answered while it is open.
  *  - Every control is a plain focusable button with a tabindex, so Tab and
  *    the gamepad's spatial navigation (which looks for [tabindex]) reach it.
  */
@@ -58,6 +60,11 @@ const RAISED_BOTTOM = 'bottom-(--player-chrome-clearance)';
 // The column's top limit: below the player's nav bar row (back arrow and
 // title, 2rem inset plus its 3rem row), so a prompt never covers the title.
 const TOP_LIMIT = 'top-20';
+// Its right edge: 4rem in from the window's in its corner; beside the open
+// episode drawer, the drawer's width (--player-drawer-width) plus a 2rem gap.
+// Either way it keeps 4rem from the left edge.
+const IN_CORNER = 'right-16 max-w-[calc(100%-8rem)]';
+const BESIDE_DRAWER = 'right-[calc(var(--player-drawer-width)+2rem)] max-w-[calc(100%-var(--player-drawer-width)-6rem)]';
 
 type StackApi = {
     register: (key: string) => void;
@@ -73,8 +80,8 @@ type ToastEntry = { toast: SinkToast; seq: number; countdown: any; held: boolean
 type Props = {
     // The player chrome (control bar) is showing.
     raised: boolean;
-    // A corner menu or the episode drawer is open.
-    hidden: boolean;
+    // Where the region sits (promptPlacement.js).
+    placement: 'corner' | 'besideDrawer' | 'hidden';
     // The pointer rests on the region: the player keeps its chrome up so the
     // column does not drop out from under the pointer.
     onHoldChange: (holding: boolean) => void;
@@ -87,7 +94,8 @@ const INERT = { inert: '' } as {};
 
 const ITEM_TRANSITION ={ duration: DURATION.base, ease: EASE.smooth };
 
-const PromptStack = ({ raised, hidden, onHoldChange, children }: Props) => {
+const PromptStack = ({ raised, placement, onHoldChange, children }: Props) => {
+    const hidden = placement === 'hidden';
     const seq = React.useRef(0);
     const [slots, setSlots] = React.useState<SlotEntry[]>([]);
     const [elements, setElements] = React.useState<Record<string, HTMLElement | undefined>>({});
@@ -242,11 +250,18 @@ const PromptStack = ({ raised, hidden, onHoldChange, children }: Props) => {
                     data-prompt-stack={''}
                     // inert: hidden prompts take no focus and no clicks.
                     {...(hidden ? INERT : {})}
+                    // A press on a prompt beside the open drawer leaves the
+                    // drawer open (Player's container mousedown closes it
+                    // otherwise): the prompt answers what was done in it.
+                    onMouseDown={(event) => {
+                        (event.nativeEvent as any).promptRegionPress = true;
+                    }}
                     className={cn(
-                        'pointer-events-none absolute right-16 z-0 flex max-w-[calc(100%-8rem)] flex-col items-end justify-end',
+                        'pointer-events-none absolute z-0 flex flex-col items-end justify-end',
+                        placement === 'besideDrawer' ? BESIDE_DRAWER : IN_CORNER,
                         TOP_LIMIT,
                         GAP,
-                        'transition-[bottom,opacity] duration-200 ease-(--ease-smooth)',
+                        'transition-[bottom,right,opacity] duration-200 ease-(--ease-smooth)',
                         raised ? RAISED_BOTTOM : RESTING_BOTTOM,
                         hidden && 'opacity-0',
                     )}
