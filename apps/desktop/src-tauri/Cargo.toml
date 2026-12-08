@@ -69,9 +69,6 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-util", "sync",
 # library (no model file) built by cc at compile time - the detector ffsubsync
 # defaults to. Nothing else here does DSP.
 webrtc-vad = "0.4"
-# NFKC for AI subtitles' filler matching (src/fillers.rs): halfwidth "ｳﾝ" and
-# fullwidth "Ｈｍｍ" read as the fillers they spell.
-unicode-normalization = "0.1.24"
 
 # Desktop-only Tauri plugins. None exist on Android: single-instance is
 # desktop-only; the updater is replaced by the app store; deep links use a
@@ -115,6 +112,10 @@ futures-util = "0.3"
 # Verifies every downloaded model file against its pinned sha256
 # (src/download.rs). Already in the tree via the torrent engine.
 sha2 = "0.10"
+# NFKC for AI subtitles' filler matching (src/fillers.rs, desktop-only like
+# the recognizer): halfwidth "ｳﾝ" and fullwidth "Ｈｍｍ" read as the fillers
+# they spell.
+unicode-normalization = "0.1.24"
 
 # The recognizer's host side (mel features, tokenizer, the decode loop that
 # launches the GPU work) is numeric Rust: unoptimised it would make a dev
