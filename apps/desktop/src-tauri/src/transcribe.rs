@@ -1019,7 +1019,12 @@ fn hear(engine: &mut impl Hearing, audio: &[f32], language: Option<&str>, prior:
 /// - nothing heard: nothing. Forced into the track's language the model
 ///   writes words nobody said: Sintel's regions heard as nothing came out
 ///   "The.", "Music.", "I." (94 of 157), Tomb Raider's 8 of 43 (review
-///   round 2 P2-1: a locked language forced them all, on main too);
+///   round 2 P2-1: a locked language forced them all, on main too). The
+///   price: a region heard as nothing whose forced decode holds real words
+///   loses them, on a tagged track and, since a locked language is heard
+///   the same way, on an untagged one once the vote locks (it used to force
+///   them): "Don't run." at 45.64 s of Sintel, "はい。" at 558.57 s of Tomb
+///   Raider (E:\ml-tools\rillio-rule2\risk\summary.txt);
 /// - the track's language: as heard, one pass (forcing the language it
 ///   named decodes the same);
 /// - no language named, or no words (a grunt the model is sure is Chinese):
