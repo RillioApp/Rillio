@@ -179,6 +179,19 @@ pub struct TranscribeState {
     run: Arc<Mutex<()>>,
 }
 
+/// How a prior is tried (see [`Inner::heard`]).
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorTrial {
+    /// A tag's: its first `TAG_TRIAL_REGIONS` samples, on every run.
+    #[default]
+    Tag,
+    /// A vote's not confirmed yet: weighed on its last `TAG_TRIAL_REGIONS`
+    /// samples until they confirm or overrule it.
+    Vote,
+    /// A vote its trial confirmed: tried no more, also when resumed.
+    Confirmed,
+}
+
 #[derive(Default)]
 struct Inner {
     /// The stream and audio track being transcribed; a different one resets
@@ -201,10 +214,8 @@ struct Inner {
     /// ([`hear_known`]) until its trial overrules it. None: no tag the
     /// model knows and no vote yet, or overruled, and the vote decides.
     prior: Option<String>,
-    /// The prior is a vote its trial has not confirmed yet: until it is, it
-    /// is weighed on its last `TAG_TRIAL_REGIONS` samples (see
-    /// [`Inner::heard`]); a tag's prior and a confirmed vote's are not.
-    unconfirmed: bool,
+    /// How the prior is tried (see [`Inner::heard`]).
+    prior_trial: PriorTrial,
     /// The track's tag as mpv read it ("eng"), for the log.
     tag: Option<String>,
     /// The language each text region sampled for the tag's trial came out in
@@ -321,7 +332,7 @@ impl Inner {
         let was_tagged = self.tag.as_deref().and_then(asr::language_of_tag).is_some();
         if prior.is_some() || was_tagged {
             self.prior = prior;
-            self.unconfirmed = false;
+            self.prior_trial = PriorTrial::Tag;
         }
         self.tag = tag.map(str::to_owned);
     }
@@ -381,17 +392,16 @@ impl Inner {
             self.vote(name);
             return;
         };
-        let full = self.trial.len() >= TAG_TRIAL_REGIONS;
-        if (full && !self.unconfirmed) || !spaced {
+        if !self.trial_open() || !spaced {
             return;
         }
         self.sampled_ms.push(at_ms);
-        if full {
+        if self.trial.len() >= TAG_TRIAL_REGIONS {
             self.trial.remove(0);
         }
         self.trial.push(name);
         let against = self.trial.iter().filter(|l| !l.eq_ignore_ascii_case(&prior)).count();
-        if self.unconfirmed && self.trial.len() - against >= TAG_OVERRULED_AT {
+        if self.prior_trial == PriorTrial::Vote && self.trial.len() - against >= TAG_OVERRULED_AT {
             tracing::info!(
                 "transcribe: the voted language {prior} is confirmed by {} of the last {} text regions sampled {} s or more apart up to {:.0} s ({:?}): its trial ends",
                 self.trial.len() - against,
@@ -400,7 +410,7 @@ impl Inner {
                 at_ms as f64 / 1000.0,
                 self.trial,
             );
-            self.unconfirmed = false;
+            self.prior_trial = PriorTrial::Confirmed;
             return;
         }
         if against < TAG_OVERRULED_AT {
@@ -418,7 +428,7 @@ impl Inner {
         // An overruled tag stays the one a later decode's tag cannot bring
         // back, also when a vote after it is overruled in turn.
         let dropped = self.prior.take();
-        self.unconfirmed = false;
+        self.prior_trial = PriorTrial::Tag;
         if self.overruled.is_none() {
             self.overruled = dropped;
         }
@@ -437,7 +447,18 @@ impl Inner {
     /// ([`hear_known`]). A tag's trial takes five; a vote's runs until it is
     /// confirmed or overruled.
     fn wants_sample(&self, at_ms: i64) -> bool {
-        self.prior.is_some() && (self.unconfirmed || self.trial.len() < TAG_TRIAL_REGIONS) && self.spaced(at_ms)
+        self.prior.is_some() && self.trial_open() && self.spaced(at_ms)
+    }
+
+    /// Whether the prior's trial takes another sample: a tag's its first
+    /// `TAG_TRIAL_REGIONS`, an unconfirmed vote's always (the oldest then
+    /// drops out), a confirmed vote's none.
+    fn trial_open(&self) -> bool {
+        match self.prior_trial {
+            PriorTrial::Tag => self.trial.len() < TAG_TRIAL_REGIONS,
+            PriorTrial::Vote => true,
+            PriorTrial::Confirmed => false,
+        }
     }
 
     /// Counts the language one region was heard in, while none is locked.
@@ -463,7 +484,7 @@ impl Inner {
         }
         self.language = best.cloned();
         self.prior = self.language.clone();
-        self.unconfirmed = true;
+        self.prior_trial = PriorTrial::Vote;
         self.trial.clear();
         tracing::info!("transcribe: spoken language {:?} from {:?}, the prior on trial", self.language, self.votes);
     }
@@ -1282,8 +1303,19 @@ struct Cache {
     /// The tag's language when its trial overruled it (see `Inner`).
     #[serde(default)]
     overruled: Option<String>,
+    /// Whether `language`, when the vote's, was not confirmed yet (see
+    /// `PriorTrial`). Missing (saved before it was kept): not confirmed, its
+    /// trial runs again.
+    #[serde(default = "not_confirmed")]
+    unconfirmed: bool,
     end_chunk: Option<u32>,
     chunks: BTreeMap<u32, Vec<Sentence>>,
+}
+
+/// A saved transcript that does not say whether its voted language was
+/// confirmed: it was not.
+fn not_confirmed() -> bool {
+    true
 }
 
 impl Cache {
@@ -1313,6 +1345,7 @@ impl Inner {
             segmentation: SEGMENTATION,
             language: self.language.clone(),
             overruled: self.overruled.clone(),
+            unconfirmed: self.prior_trial != PriorTrial::Confirmed,
             end_chunk: self.end_chunk,
             chunks: self.done.clone(),
         };
@@ -1323,10 +1356,13 @@ impl Inner {
     fn restore(&mut self, cache: Cache) {
         self.done = cache.chunks;
         self.language = cache.language;
-        // The saved language is on trial again, as a tag is on every run: a
-        // vote's (a tag's own, the decode's tag then says so, `tagged`).
+        let unconfirmed = cache.unconfirmed;
+        // The saved language is the prior again, as a vote's (a tag's own:
+        // the decode's tag then says so, `tagged`), confirmed if it was when
+        // saved (review round 7 P3-1: else a resume into a long scene in
+        // another language could drop a correct lock).
         self.prior = self.language.clone();
-        self.unconfirmed = self.prior.is_some();
+        self.prior_trial = if unconfirmed { PriorTrial::Vote } else { PriorTrial::Confirmed };
         self.overruled = cache.overruled;
         self.end_chunk = cache.end_chunk;
         self.saved_at = Some(Instant::now());
@@ -2257,6 +2293,34 @@ mod tests {
         }
     }
 
+    /// Review round 7 P3-1: a confirmed vote is saved as confirmed, so a
+    /// transcript resumed straight into a 7-minute French scene keeps its
+    /// English; one saved before this was kept resumes unconfirmed.
+    #[test]
+    fn a_resumed_vote_stays_confirmed() {
+        let mut inner = Inner { key: Some(key("http://127.0.0.1:1/film.mkv", 2)), ..Inner::default() };
+        let mut at = 0;
+        while inner.prior_trial != PriorTrial::Confirmed {
+            assert!(at < 10 * 60_000, "English not confirmed by {at} ms");
+            inner.heard(&said("English"), at);
+            at += 5_000;
+        }
+        let (_, cache) = inner.snapshot(&Manifest::embedded()).unwrap();
+        let json = serde_json::to_value(&cache).unwrap();
+        let mut resumed = Inner::default();
+        resumed.restore(serde_json::from_value(json.clone()).unwrap());
+        for t in (at..at + 7 * 60_000).step_by(5_000) {
+            resumed.tagged(None);
+            resumed.heard(&said("French"), t);
+            assert_eq!(resumed.language.as_deref(), Some("English"), "at {t} ms after the resume");
+        }
+        let mut older = json;
+        older.as_object_mut().unwrap().remove("unconfirmed").expect("saved");
+        let mut resumed = Inner::default();
+        resumed.restore(serde_json::from_value(older).unwrap());
+        assert_eq!(resumed.prior_trial, PriorTrial::Vote, "saved before it was kept: not confirmed");
+    }
+
     /// Review round 2 P3: the language each sentence is sent with is the
     /// very code the track is labelled with, for the same model language
     /// (the web compares the two as they are).
@@ -2752,6 +2816,7 @@ mod tests {
             segmentation: SEGMENTATION,
             language: Some("Italian".into()),
             overruled: None,
+            unconfirmed: true,
             end_chunk: None,
             chunks: BTreeMap::new(),
         }
