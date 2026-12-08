@@ -25,6 +25,7 @@ const {
     episodeNeedsRecord,
     removeAction,
     removeMenuItem,
+    removeConfirm,
     withoutDownloads,
     ADDON_REQUEST_TIMEOUT_MS,
 } = require('../src/routes/MetaDetails/VideosList/episodePreload');
@@ -848,6 +849,19 @@ describe('removeAction: Remove from device', () => {
         expect(removeMenuItem({ infoHashes: [PACK], others: 3 })).toEqual({ key: 'REMOVE_FROM_DEVICE_WITH_OTHERS', params: { count: 3 } });
         expect(removeMenuItem({ refuse: 'playing' })).toEqual({ key: 'REMOVE_FROM_DEVICE', params: {} });
         expect(removeMenuItem(null)).toBe(null);
+    });
+
+    it('asks first only when the removal takes more than this episode, naming how many go (review round 2 P2-2)', () => {
+        // One episode: one click, as on the Cached page.
+        expect(removeConfirm({ infoHashes: [SINGLE], others: 0 })).toBe(null);
+        // A pack: "Remove 3 episodes in this download?"
+        expect(removeConfirm({ infoHashes: [PACK], others: 2 })).toEqual({ key: 'REMOVE_CONFIRM_TITLE', params: { count: 3 } });
+        // A refusal is a toast, never a question.
+        expect(removeConfirm({ refuse: 'playing' })).toBe(null);
+        expect(removeConfirm(null)).toBe(null);
+        const en = require('../../../packages/translations/en-US.json');
+        expect(en.REMOVE_CONFIRM_TITLE.replace('{{count}}', '3')).toBe('Remove 3 episodes in this download?');
+        for (const key of ['REMOVE_CONFIRM_MESSAGE', 'REMOVE_CONFIRM_ACTION', 'BUTTON_CANCEL']) expect(typeof en[key]).toBe('string');
     });
 
     it('after removal the listing has no copy, and the row is back to nothing', () => {

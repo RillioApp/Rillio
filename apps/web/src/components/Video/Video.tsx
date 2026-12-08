@@ -21,6 +21,7 @@ import { Film, Eye, Download, HardDrive, Archive } from 'lucide-react';
 import { cn } from 'rillio/components/ui/cn';
 import { Button } from 'rillio/components/ui/button';
 import { Tooltip } from 'rillio/components/ui/tooltip';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from 'rillio/components/ui/dialog';
 import Image from 'rillio/components/Image';
 import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
 import PreloadRing, { type PreloadDetailsPlacement } from 'rillio/routes/Player/ControlBar/PreloadRing';
@@ -93,6 +94,8 @@ const Video: VideoType = ({
     const rowRef = useRef<HTMLElement>(null);
     // Media details (the stream info window) for the row's cached file.
     const [detailsOpen, setDetailsOpen] = useState(false);
+    // The question before removing a whole pack (null: none open).
+    const [removeAsk, setRemoveAsk] = useState<{ title: string, message: string, action: string } | null>(null);
 
     const blurThumbnail = !!(profile.settings.hideSpoilers && season && episode && !watched);
 
@@ -327,8 +330,14 @@ const Video: VideoType = ({
                     {
                         // The Cached page's delete, for an episode on this
                         // device (it says what else goes with a pack).
+                        // A removal that takes more than this episode (a
+                        // pack) asks first; one episode goes in one click.
                         preload?.remove ?
-                            <ContextMenuItem className="px-6 py-4 font-medium text-fg" data-episode-remove="" onSelect={preload.remove.run}>
+                            <ContextMenuItem
+                                className="px-6 py-4 font-medium text-fg"
+                                data-episode-remove=""
+                                onSelect={preload.remove.confirm !== null ? () => setRemoveAsk(preload.remove?.confirm ?? null) : preload.remove.run}
+                            >
                                 {preload.remove.label}
                             </ContextMenuItem>
                             :
@@ -376,6 +385,30 @@ const Video: VideoType = ({
                     :
                     null
             }
+            {/* Remove from device of a whole pack: the app's confirm (the kit Dialog). */}
+            <Dialog open={removeAsk !== null} onOpenChange={(open) => { if (!open) setRemoveAsk(null); }}>
+                <DialogContent className="max-w-md gap-6" data-episode-remove-confirm="">
+                    <DialogHeader>
+                        <DialogTitle>{removeAsk?.title}</DialogTitle>
+                        <DialogDescription>{removeAsk?.message}</DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button variant="ghost" className="bg-surface-hover text-fg hover:brightness-110" onClick={() => setRemoveAsk(null)}>
+                            {t('BUTTON_CANCEL')}
+                        </Button>
+                        <Button
+                            className="bg-danger text-fg hover:brightness-110"
+                            onClick={() => {
+                                setRemoveAsk(null);
+                                // What the row offers now (a poll may have changed it).
+                                preload?.remove?.run();
+                            }}
+                        >
+                            {removeAsk?.action}
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
         </div>
     );
 };

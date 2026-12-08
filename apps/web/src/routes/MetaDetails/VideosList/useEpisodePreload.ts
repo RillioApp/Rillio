@@ -42,7 +42,7 @@ import { POLL_MS } from '../StreamsList/useCachedStreams';
 const {
     resolvePreloadSource, listedStream, watchingFor, episodeOnDevice, entriesToList, watchRanker,
     episodeCacheOffers, rowState, menuItem, canStartPreload, detailsFile,
-    preloadPlan, sharedRun, episodeEvidence, episodeCacheMeta, removeAction, removeMenuItem, withoutDownloads,
+    preloadPlan, sharedRun, episodeEvidence, episodeCacheMeta, removeAction, removeMenuItem, removeConfirm, withoutDownloads,
 } = require('./episodePreload');
 const { tiedEntries } = require('../StreamsList/cachedEpisodeMatch');
 const { pollSequential } = require('../StreamsList/pollSequential') as {
@@ -104,8 +104,14 @@ export type EpisodePreloadRow = {
     // to read (or no prober here).
     details: { stream: any, play: (() => void) | null } | null,
     // Remove from device (the Cached page's delete), null when there is
-    // nothing of the episode here.
-    remove: { label: string, run: () => void } | null,
+    // nothing of the episode here. `confirm`: the question asked before `run`
+    // when the removal takes more than this episode (episodePreload
+    // removeConfirm); null: one click.
+    remove: {
+        label: string,
+        confirm: { title: string, message: string, action: string } | null,
+        run: () => void,
+    } | null,
 };
 
 // The stream last played in the title, the player's rule's anchor
@@ -611,6 +617,7 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
             playing,
         });
         const removeItem = removeMenuItem(removal);
+        const removeAsk = removeConfirm(removal);
         const label = run?.label ?? labelOf(video);
         const progress: PreloadProgress | null = state.kind === 'running' || state.kind === 'failed' ?
             {
@@ -643,7 +650,14 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
             start: (chooseSource) => start(video, chooseSource),
             details,
             remove: removal !== null && removeItem !== null ?
-                { label: String(t(removeItem.key, removeItem.params)), run: () => remove(video, removal) }
+                {
+                    label: String(t(removeItem.key, removeItem.params)),
+                    confirm: removeAsk !== null ?
+                        { title: String(t(removeAsk.key, removeAsk.params)), message: String(t('REMOVE_CONFIRM_MESSAGE')), action: String(t('REMOVE_CONFIRM_ACTION')) }
+                        :
+                        null,
+                    run: () => remove(video, removal),
+                }
                 :
                 null,
         };

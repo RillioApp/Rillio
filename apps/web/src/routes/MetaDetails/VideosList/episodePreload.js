@@ -518,6 +518,16 @@ const removeMenuItem = (action) => {
 };
 
 /**
+ * Whether Remove from device asks first: only when it takes more than this
+ * episode (a season pack goes as one download), naming how many episodes go;
+ * one episode is one click, as on the Cached page. null: no question.
+ */
+const removeConfirm = (action) => (action !== null && typeof action.others === 'number' && action.others > 0 ?
+    { key: 'REMOVE_CONFIRM_TITLE', params: { count: action.others + 1 } }
+    :
+    null);
+
+/**
  * The cache listing without the removed downloads: shown at once (as the
  * Cached page hides a deleted row), until the next poll says what is there.
  */
@@ -585,6 +595,7 @@ module.exports = {
     episodeNeedsRecord,
     removeAction,
     removeMenuItem,
+    removeConfirm,
     withoutDownloads,
     menuItem,
     detailsFile,
