@@ -575,6 +575,87 @@ describe('Watch plays the copy Preload kept', () => {
         expect(keptOnDevice(onDeviceWith(true))({ infoHash: web6.infoHash, fileIdx: 7 })).toBe(false);
     });
 
+    // Review round 5 P2: a stream with no fileIdx plays whatever the engine
+    // picks (`/{ih}/-1`: the largest media file), and the kept offer's file
+    // was not always this title's. It is the kept copy only when the offer's
+    // file is provably this title's AND it is the file the engine plays.
+    describe('a stream that names no file is the kept copy only when that is provably what plays', () => {
+        const T = torrentio.transportUrl;
+        const pick = (streams, cached) => autoPickStream({
+            streams, lang: 'eng', colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
+            onDevice: onDeviceShare(cached), kept: keptOnDevice(cached),
+        });
+
+        it('a collection pack kept for movie A is not movie B\'s kept copy (its offer file is only the torrent\'s selection)', () => {
+            const PACK = 'c'.repeat(40);
+            const entries = [{ infoHash: PACK, pinned: true, state: 'live', fileIdx: 0, downloaded: 4 * GB, total: 4 * GB, name: 'Trilogy',
+                meta: { metaId: 'ttA', type: 'movie', name: 'Movie A', videoId: null, fileIdx: 0 } }];
+            const filesByHash = { [PACK]: [
+                { index: 0, path: 'Trilogy/Movie.A.2001.1080p.mkv', length: 4 * GB, downloaded: 4 * GB, selected: true, video: true },
+                { index: 1, path: 'Trilogy/Movie.B.2003.1080p.mkv', length: 4 * GB, downloaded: 0, selected: false, video: true },
+            ] };
+            const streams = [
+                { infoHash: PACK, name: 'T\n720p', description: 'Trilogy.720p.FRENCH 💾 12 GB 👤 5', behaviorHints: { filename: 'Movie.B.2003.720p.mkv' } },
+                { infoHash: '9'.repeat(40), fileIdx: 0, name: 'T\n1080p', description: 'Movie.B.2003.1080p.WEB 💾 2 GB 👤 900' },
+            ].map((s) => listedStream(s, T));
+            const cached = matchCachedEpisode({ entries, filesByHash, metaId: 'ttB', videoId: 'ttB', addonStreams: streams,
+                page: { type: 'movie', name: 'Movie B', metaTransportUrl: null } });
+            expect(keptOnDevice(cached)(streams[0])).toBe(false);
+            expect(pick(streams, cached).entry.stream.infoHash).toBe('9'.repeat(40));
+        });
+
+        it('a movie torrent recorded for this movie, whose movie is what the engine plays, is the kept copy', () => {
+            const ONE = 'd'.repeat(40);
+            const entries = [{ infoHash: ONE, pinned: true, state: 'live', fileIdx: 1, downloaded: 2 * GB, total: 2 * GB, name: 'Movie.B',
+                meta: { metaId: 'ttB', type: 'movie', name: 'Movie B', videoId: null, fileIdx: 1 } }];
+            const filesByHash = { [ONE]: [
+                { index: 0, path: 'Movie.B/sample.mkv', length: 50 * MB, downloaded: 0, selected: false, video: true },
+                { index: 1, path: 'Movie.B/Movie.B.2003.720p.FRENCH.mkv', length: 2 * GB, downloaded: 2 * GB, selected: true, video: true },
+            ] };
+            const streams = [
+                { infoHash: ONE, name: 'T\n720p', description: 'Movie.B.720p.FRENCH 💾 2 GB 👤 5' },
+                { infoHash: '9'.repeat(40), fileIdx: 0, name: 'T\n1080p', description: 'Movie.B.2003.1080p.WEB 💾 2 GB 👤 900' },
+            ].map((s) => listedStream(s, T));
+            const cached = matchCachedEpisode({ entries, filesByHash, metaId: 'ttB', videoId: 'ttB', addonStreams: streams,
+                page: { type: 'movie', name: 'Movie B', metaTransportUrl: null } });
+            expect(keptOnDevice(cached)(streams[0])).toBe(true);
+            expect(pick(streams, cached).entry.stream.infoHash).toBe(ONE);
+        });
+
+        const SP = 'a'.repeat(40);
+        const seriesCached = (e3Length, streams) => matchCachedEpisode({
+            entries: [{ infoHash: SP, pinned: true, state: 'live', meta: { metaId: SHOW, type: 'series', name: 'Show', videoId: `${SHOW}:1:1`, season: 1, episode: 1, fileIdx: 0 } }],
+            filesByHash: { [SP]: [
+                { index: 0, path: 'S/Show.S01E01.mkv', length: GB, downloaded: GB, selected: true, video: true },
+                { index: 1, path: 'S/Show.S01E02.mkv', length: 3 * GB, downloaded: 0, selected: false, video: true },
+                { index: 2, path: 'S/Show.S01E03.mkv', length: e3Length, downloaded: e3Length, selected: false, video: true },
+            ] },
+            metaId: SHOW, videoId: `${SHOW}:1:3`, season: 1, episode: 3, addonStreams: streams, page: showPage,
+        });
+        const e3Streams = (extra = {}) => [
+            { infoHash: SP, name: 'T\n720p', description: 'Show.S01.720p 💾 5 GB 👤 5', ...extra },
+            { infoHash: '8'.repeat(40), fileIdx: 0, name: 'T\n1080p', description: 'Show.S01E03.1080p.WEB 💾 2 GB 👤 900' },
+        ].map((s) => listedStream(s, T));
+
+        it('a pack whose E03 is complete is not E03\'s kept copy when the engine would play the larger E02', () => {
+            const streams = e3Streams();
+            const cached = seriesCached(GB, streams);
+            expect(cached.map((offer) => offer.fileIdx)).toEqual([2]);
+            expect(keptOnDevice(cached)(streams[0])).toBe(false);
+            expect(pick(streams, cached).entry.stream.infoHash).toBe('8'.repeat(40));
+        });
+
+        it('the same pack is E03\'s kept copy when E03 is the file the engine plays', () => {
+            const streams = e3Streams();
+            expect(keptOnDevice(seriesCached(4 * GB, streams))(streams[0])).toBe(true);
+        });
+
+        it('a fileMustInclude stream plays the first matching file, which the offers cannot prove: not credited', () => {
+            const streams = e3Streams({ fileMustInclude: ['S01E03'] });
+            expect(keptOnDevice(seriesCached(4 * GB, streams))(streams[0])).toBe(false);
+        });
+    });
+
     it('the cached offers say whether their torrent is kept', () => {
         expect(onDeviceWith(true)[0].pinned).toBe(true);
         expect(onDeviceWith(false)[0].pinned).toBe(false);

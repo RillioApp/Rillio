@@ -31,6 +31,9 @@ export type CachedStream = {
     total: number,
     // Its torrent is kept (pinned: a Preload, Keep on the Cached page).
     pinned: boolean,
+    // A stream of the torrent that names no file provably plays this file
+    // (cachedEpisodeMatch: this title's file, and the engine's guess).
+    playsWithoutIndex: boolean,
     state: string,
     // Aimed at the viewed episode; builds the full player deep link.
     meta?: CacheMeta,

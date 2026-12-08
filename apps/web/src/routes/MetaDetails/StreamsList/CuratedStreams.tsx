@@ -431,7 +431,7 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
     const cachedRef = React.useRef(cached);
     cachedRef.current = cached;
     const cachedKey = React.useMemo(() => cached
-        .map((file) => `${file.infoHash}:${String(file.fileIdx)}:${file.downloaded}:${file.total}:${String(file.pinned)}`)
+        .map((file) => `${file.infoHash}:${String(file.fileIdx)}:${file.downloaded}:${file.total}:${String(file.pinned)}:${String(file.playsWithoutIndex)}`)
         .join('|'), [cached]);
     // cachedKey stands in for cached (read through the ref).
     const onDevice = React.useMemo(() => onDeviceShare(cachedRef.current), [cachedKey]);

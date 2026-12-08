@@ -131,6 +131,22 @@ const pageMeta = (view, streams, fileIdx) => {
     };
 };
 
+// The file the engine plays for a stream of the torrent that names no file
+// (no fileIdx, no fileMustInclude: the player asks for `/{infoHash}/-1`): its
+// GuessFileIdx, the largest media file, the last of equal ones (the streaming
+// server's torrent::guess_file_idx, MEDIA_EXT_RE and Rust's max_by_key).
+// null when the torrent has no media file or no listing.
+const MEDIA_EXT = /\.(mkv|avi|mp4|wmv|vp8|mov|mpg|ts|m3u8|webm|flac|mp3|wav|wma|aac|ogg)$/i;
+const engineGuessIndex = (files) => {
+    if (!Array.isArray(files)) return null;
+    let best = null;
+    for (const file of files) {
+        if (typeof file.path !== 'string' || !MEDIA_EXT.test(file.path)) continue;
+        if (best === null || file.length >= best.length) best = file;
+    }
+    return best === null ? null : best.index;
+};
+
 const movieOffer = (entry, files, view) => {
     const { metaId, videoId, addonStreams } = view;
     const streams = streamsFor(addonStreams, entry.infoHash);
@@ -138,9 +154,13 @@ const movieOffer = (entry, files, view) => {
         (entry.meta.videoId === null || entry.meta.videoId === undefined || entry.meta.videoId === videoId) ?
         entry.meta : undefined;
     const fromStream = streams.find((stream) => typeof stream.fileIdx === 'number');
+    const fromRecord = ownMeta !== undefined && typeof ownMeta.fileIdx === 'number';
     const fileIdx = fromStream ? fromStream.fileIdx :
-        ownMeta !== undefined && typeof ownMeta.fileIdx === 'number' ? ownMeta.fileIdx :
+        fromRecord ? ownMeta.fileIdx :
             typeof entry.fileIdx === 'number' ? entry.fileIdx : undefined;
+    // This movie's file by a stream or this movie's own record; the
+    // torrent's selection (entry.fileIdx) can be another movie's in a pack.
+    const provable = Boolean(fromStream) || fromRecord;
     // That file's own bytes when the listing has it; the selection's
     // otherwise (a single-movie torrent, where they are the same thing).
     const file = Array.isArray(files) && fileIdx !== undefined ? files.find((candidate) => candidate.index === fileIdx) : undefined;
@@ -153,6 +173,7 @@ const movieOffer = (entry, files, view) => {
         // Without a file listing, the torrent's selection is the movie.
         selected: file ? file.selected === true : true,
         pinned: entry.pinned === true,
+        playsWithoutIndex: provable && file !== undefined && engineGuessIndex(files) === fileIdx,
         state: entry.state,
         meta: ownMeta ?? pageMeta(view, streams, fileIdx),
         playHref: fileIdx === undefined ? null : hrefFor(streams, fileIdx),
@@ -188,6 +209,10 @@ const episodeOffer = (entry, files, view) => {
         total: file.length,
         selected: file.selected === true,
         pinned: entry.pinned === true,
+        // The episode's file is proven (a stream's index, this episode's own
+        // record, its SxxEyy name); a stream naming no file plays it only
+        // when it is the engine's guess.
+        playsWithoutIndex: engineGuessIndex(files) === file.index,
         state: entry.state,
         // Re-aimed at the viewed episode, so the player deep link opens this
         // episode (and its library progress), not the one first recorded.
@@ -216,10 +241,13 @@ const episodeOffer = (entry, files, view) => {
  * this title.
  *
  * Returns { infoHash, name, fileIdx, downloaded, total, selected, pinned,
- * state, meta, playHref } per offer: fileIdx is the file to play,
+ * playsWithoutIndex, state, meta, playHref } per offer: fileIdx is the file to play,
  * downloaded/total are that file's (the torrent's selection for a movie),
  * selected whether the engine is fetching it, pinned whether the torrent is
- * kept (a Preload, Keep on the Cached page), meta builds the player deep link,
+ * kept (a Preload, Keep on the Cached page), playsWithoutIndex whether a
+ * stream of the torrent that names no file provably plays this title's file
+ * (the file is this title's by a stream, its own record or, for an episode,
+ * its name, AND it is the engine's guess), meta builds the player deep link,
  * and playHref, when set, is an addon's own deep link for exactly that file.
  */
 const matchCachedEpisode = ({ entries, filesByHash, metaId, videoId, season, episode, addonStreams, page }) => {
