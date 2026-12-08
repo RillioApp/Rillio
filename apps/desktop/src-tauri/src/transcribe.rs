@@ -201,6 +201,9 @@ struct Inner {
     /// ([`hear_known`]) until its trial overrules it. None: no tag the
     /// model knows and no vote yet, or overruled, and the vote decides.
     prior: Option<String>,
+    /// The prior is the vote's, not the tag's: its trial never ends, it is
+    /// weighed on its last `TAG_TRIAL_REGIONS` samples (see [`Inner::heard`]).
+    voted: bool,
     /// The track's tag as mpv read it ("eng"), for the log.
     tag: Option<String>,
     /// The language each text region sampled for the tag's trial came out in
@@ -317,6 +320,7 @@ impl Inner {
         let was_tagged = self.tag.as_deref().and_then(asr::language_of_tag).is_some();
         if prior.is_some() || was_tagged {
             self.prior = prior;
+            self.voted = false;
         }
         self.tag = tag.map(str::to_owned);
     }
@@ -336,6 +340,16 @@ impl Inner {
     /// from samples spaced the same way after the trial's: what is left of a
     /// long stretch that overruled the tag is not the vote. The transcript
     /// is labelled with what the vote locks, not the tag.
+    ///
+    /// A language the vote locked is on trial for as long as the track runs,
+    /// weighed on its last `TAG_TRIAL_REGIONS` samples (review round 5 P2):
+    /// the stretch that locked a wrong vote (a 2-minute opening in another
+    /// language) fills the first samples for it, and a trial of the first
+    /// five alone would then keep it for the film. Its samples are spaced the
+    /// same, so `TAG_OVERRULED_AT` against it among five in a row still span
+    /// `TAG_OVERRULE_SPAN_MS`: a song alone cannot overrule it either. A
+    /// tag's trial stays its first five samples: a correct tag is not
+    /// weighed again on every stretch of another language in the film.
     fn heard(&mut self, heard: &asr::Heard, at_ms: i64) {
         // Only a region with words in a language it names is evidence: an
         // unnamed "♪" filled trial slots that never counted against the tag
@@ -358,10 +372,14 @@ impl Inner {
             self.vote(name);
             return;
         };
-        if self.trial.len() >= TAG_TRIAL_REGIONS || !spaced {
+        let full = self.trial.len() >= TAG_TRIAL_REGIONS;
+        if (full && !self.voted) || !spaced {
             return;
         }
         self.sampled_ms.push(at_ms);
+        if full {
+            self.trial.remove(0);
+        }
         self.trial.push(name);
         let against = self.trial.iter().filter(|l| !l.eq_ignore_ascii_case(&prior)).count();
         if against < TAG_OVERRULED_AT {
@@ -379,6 +397,7 @@ impl Inner {
         // An overruled tag stays the one a later decode's tag cannot bring
         // back, also when a vote after it is overruled in turn.
         let dropped = self.prior.take();
+        self.voted = false;
         if self.overruled.is_none() {
             self.overruled = dropped;
         }
@@ -392,16 +411,16 @@ impl Inner {
         self.sampled_ms.iter().all(|&s| (s - at_ms).abs() >= TAG_TRIAL_STEP_MS)
     }
 
-    /// Whether the tag's trial wants the region at `at_ms` as a sample (see
-    /// [`Inner::heard`]): the only regions under a tag that are evidence
-    /// ([`hear_known`]).
+    /// Whether the prior's trial wants the region at `at_ms` as a sample (see
+    /// [`Inner::heard`]): the only regions under a prior that are evidence
+    /// ([`hear_known`]). A tag's trial takes five; a vote's never ends.
     fn wants_sample(&self, at_ms: i64) -> bool {
-        self.prior.is_some() && self.trial.len() < TAG_TRIAL_REGIONS && self.spaced(at_ms)
+        self.prior.is_some() && (self.voted || self.trial.len() < TAG_TRIAL_REGIONS) && self.spaced(at_ms)
     }
 
     /// Counts the language one region was heard in, while none is locked.
     /// After `DETECT_REGIONS` votes the most named locks (the first named on
-    /// a tie) and is the prior, on the same trial as a tag's
+    /// a tie) and is the prior, on a trial like a tag's that never ends
     /// ([`Inner::heard`]): sampled after the vote's samples, overruled only
     /// by regions against it spanning `TAG_OVERRULE_SPAN_MS`.
     fn vote(&mut self, name: String) {
@@ -421,6 +440,7 @@ impl Inner {
         }
         self.language = best.cloned();
         self.prior = self.language.clone();
+        self.voted = true;
         self.trial.clear();
         tracing::info!("transcribe: spoken language {:?} from {:?}, the prior on trial", self.language, self.votes);
     }
@@ -1280,8 +1300,10 @@ impl Inner {
     fn restore(&mut self, cache: Cache) {
         self.done = cache.chunks;
         self.language = cache.language;
-        // The saved language is on trial again, as a tag is on every run.
+        // The saved language is on trial again, as a tag is on every run: a
+        // vote's (a tag's own, the decode's tag then says so, `tagged`).
         self.prior = self.language.clone();
+        self.voted = self.prior.is_some();
         self.overruled = cache.overruled;
         self.end_chunk = cache.end_chunk;
         self.saved_at = Some(Instant::now());
@@ -2112,6 +2134,68 @@ mod tests {
             at += 20_000;
         }
         assert_eq!((inner.language.as_deref(), inner.overruled.as_deref()), (Some("English"), Some("Japanese")), "a right vote holds");
+    }
+
+    /// Review round 5 P2: the stretch that locked a wrong vote must not also
+    /// defend it. An untagged English film whose first 120 s are Japanese
+    /// (a long opening song or prologue): the vote locks Japanese within
+    /// seconds and the first trial samples are still Japanese. A trial that
+    /// stops after `TAG_TRIAL_REGIONS` samples held 3 against it and kept
+    /// Japanese for the film; a voted language is weighed on its last
+    /// `TAG_TRIAL_REGIONS` samples, so English overrules it a few minutes
+    /// after it starts, and the vote then locks English.
+    #[test]
+    fn a_long_opening_does_not_keep_a_wrong_vote() {
+        let mut inner = Inner::default();
+        let opening_ms = 120_000;
+        let mut at = 0;
+        while at < opening_ms {
+            inner.heard(&said("Japanese"), at);
+            at += 5_000;
+        }
+        assert_eq!(inner.language.as_deref(), Some("Japanese"), "the opening locks its language");
+        while inner.overruled.is_none() {
+            assert!(at <= opening_ms + TAG_OVERRULE_SPAN_MS + 2 * TAG_TRIAL_STEP_MS, "not overruled by {at} ms");
+            inner.heard(&said("English"), at);
+            at += 5_000;
+        }
+        assert!(at - opening_ms > TAG_OVERRULE_SPAN_MS, "overruled at {at} ms, before English spanned {TAG_OVERRULE_SPAN_MS} ms");
+        while inner.language.is_none() {
+            assert!(at <= opening_ms + 3 * TAG_OVERRULE_SPAN_MS, "no vote by {at} ms");
+            inner.heard(&said("English"), at);
+            at += 5_000;
+        }
+        assert_eq!(inner.language.as_deref(), Some("English"));
+    }
+
+    /// Review round 5 P2: a voted language weighed on its last samples
+    /// cannot flip back and forth faster than its trial and the vote after
+    /// it allow, whatever a bilingual film does: lines in two languages, in
+    /// stretches of any length from 1 to 15 minutes, change the locked
+    /// language at most once every 7 minutes of media (the reviewer's
+    /// estimate; the floor is an overrule, 4 samples a `TAG_TRIAL_STEP_MS`
+    /// apart, then 5 spaced votes). Measured here: none for stretches up to
+    /// 6 minutes, the most with 9-minute ones (19 in 3 hours, one per 9.5
+    /// minutes).
+    #[test]
+    fn a_bilingual_film_does_not_flip_flop_the_vote() {
+        let film_ms: i64 = 3 * 3_600_000;
+        for stretch_ms in (60_000..=900_000).step_by(60_000) {
+            let mut inner = Inner::default();
+            let mut switches = 0;
+            let mut last: Option<String> = None;
+            for at in (0..film_ms).step_by(20_000) {
+                let language = if (at / stretch_ms) % 2 == 0 { "Japanese" } else { "English" };
+                inner.heard(&said(language), at);
+                if let Some(now) = inner.language.clone() {
+                    if last.as_ref().is_some_and(|l| *l != now) {
+                        switches += 1;
+                    }
+                    last = Some(now);
+                }
+            }
+            assert!(switches * 420_000 <= film_ms, "{switches} switches in {} min with stretches of {} s", film_ms / 60_000, stretch_ms / 1000);
+        }
     }
 
     /// Review round 2 P3: the language each sentence is sent with is the
