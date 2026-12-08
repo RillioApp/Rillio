@@ -1,6 +1,6 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-const { promptPlacement, roomBesideDrawerQuery } = require('../src/routes/Player/PromptStack/promptPlacement');
+const { promptPlacement, hasRoomBesideDrawer } = require('../src/routes/Player/PromptStack/promptPlacement');
 
 describe('promptPlacement', () => {
     it('keeps the region in its corner while nothing covers it', () => {
@@ -50,12 +50,32 @@ describe('pressKeepsDrawer', () => {
     });
 });
 
-describe('roomBesideDrawerQuery', () => {
-    it('asks for the drawer, the gap to it, one toast card and the column\'s left inset', () => {
-        expect(roomBesideDrawerQuery('35rem')).toBe('(min-width: calc(35rem + 2rem + 22rem + 4rem))');
+// The room is the drawer, the column's 2rem gap to it, one toast card (22rem)
+// and the column's 4rem left inset: 63rem in the app's OWN rem. Review round
+// 3: a media query's rem is the initial 16px, but the app's root is 14px
+// below 1600px wide (tailwind.css), so a query hid the toasts between 882
+// and 1008px for no reason.
+describe('hasRoomBesideDrawer', () => {
+    it('measures in the app\'s root font size: at 14px the room starts at 882px, not 1008px', () => {
+        const at = (windowWidth) => hasRoomBesideDrawer({ windowWidth, drawerWidth: '35rem', rootFontSize: 14 });
+        expect(at(882)).toBe(true);
+        expect(at(1000)).toBe(true);
+        expect(at(881)).toBe(false);
     });
 
-    it('refuses an empty drawer width (the token is missing from the stylesheet)', () => {
-        expect(() => roomBesideDrawerQuery('')).toThrow(/--player-drawer-width/);
+    it('follows the root font size wherever it is', () => {
+        expect(hasRoomBesideDrawer({ windowWidth: 1007, drawerWidth: '35rem', rootFontSize: 16 })).toBe(false);
+        expect(hasRoomBesideDrawer({ windowWidth: 1008, drawerWidth: '35rem', rootFontSize: 16 })).toBe(true);
+    });
+
+    it('takes a drawer width in px too', () => {
+        expect(hasRoomBesideDrawer({ windowWidth: 892, drawerWidth: '500px', rootFontSize: 14 })).toBe(true);
+        expect(hasRoomBesideDrawer({ windowWidth: 891, drawerWidth: '500px', rootFontSize: 14 })).toBe(false);
+    });
+
+    it('refuses a missing or unreadable drawer width (the token is missing from the stylesheet)', () => {
+        expect(() => hasRoomBesideDrawer({ windowWidth: 1000, drawerWidth: '', rootFontSize: 14 })).toThrow(/--player-drawer-width/);
+        expect(() => hasRoomBesideDrawer({ windowWidth: 1000, drawerWidth: '40vw', rootFontSize: 14 })).toThrow(/--player-drawer-width/);
+        expect(() => hasRoomBesideDrawer({ windowWidth: 1000, drawerWidth: '35rem', rootFontSize: NaN })).toThrow(/root font size/);
     });
 });

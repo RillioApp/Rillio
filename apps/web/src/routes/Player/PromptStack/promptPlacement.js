@@ -26,16 +26,25 @@ const promptPlacement = ({ cornerMenuOpen, drawerOpen, roomBesideDrawer }) => {
     return 'corner';
 };
 
-// The narrowest window with room for the column beside the drawer: the
-// drawer (--player-drawer-width), the column's 2rem gap to it, one toast card
+// Whether the window has room for the column beside the drawer: the drawer
+// (--player-drawer-width), the column's 2rem gap to it, one toast card
 // (22rem, ToastCard) and the column's 4rem inset from the left edge (the same
-// inset it keeps on the right in its corner). Chromium evaluates calc() in a
-// media query, so the drawer width stays the stylesheet's one value.
-const roomBesideDrawerQuery = (drawerWidth) => {
-    if (typeof drawerWidth !== 'string' || drawerWidth.trim().length === 0) {
-        throw new Error('roomBesideDrawerQuery: --player-drawer-width is not set on the document (tailwind.css)');
+// inset it keeps on the right in its corner). Measured in the app's OWN rem
+// (`rootFontSize`, the root element's computed font size), never a media
+// query: a media query's rem is the initial 16px, while the app's root steps
+// between 14px and 18px with the window width (tailwind.css).
+const COLUMN_BESIDE_DRAWER_REM = 2 + 22 + 4;
+
+const hasRoomBesideDrawer = ({ windowWidth, drawerWidth, rootFontSize }) => {
+    if (!(rootFontSize > 0)) {
+        throw new Error(`hasRoomBesideDrawer: the root font size must be a positive number of px, got ${String(rootFontSize)}`);
     }
-    return `(min-width: calc(${drawerWidth.trim()} + 2rem + 22rem + 4rem))`;
+    const match = typeof drawerWidth === 'string' ? /^\s*(\d+(?:\.\d+)?)(rem|px)\s*$/.exec(drawerWidth) : null;
+    if (match === null) {
+        throw new Error(`hasRoomBesideDrawer: --player-drawer-width must be set in rem or px (tailwind.css), got "${String(drawerWidth)}"`);
+    }
+    const drawerPx = Number(match[1]) * (match[2] === 'rem' ? rootFontSize : 1);
+    return windowWidth >= drawerPx + COLUMN_BESIDE_DRAWER_REM * rootFontSize;
 };
 
 // The prompt region's element (PromptStack's column).
@@ -52,4 +61,4 @@ const pressKeepsDrawer = (target) => {
         target.closest(PROMPT_REGION_SELECTOR) !== null;
 };
 
-module.exports = { promptPlacement, roomBesideDrawerQuery, pressKeepsDrawer, PROMPT_REGION_SELECTOR };
+module.exports = { promptPlacement, hasRoomBesideDrawer, pressKeepsDrawer, PROMPT_REGION_SELECTOR };

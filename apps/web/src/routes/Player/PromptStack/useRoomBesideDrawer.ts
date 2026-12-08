@@ -2,28 +2,33 @@
 
 /**
  * Whether the window has room for the prompt region beside the open episode
- * drawer (promptPlacement.js). The drawer's width is read from the stylesheet
- * (--player-drawer-width), so it stays one value; the query follows window
- * resizes.
+ * drawer (promptPlacement.js). Read on every window resize from the document
+ * itself: the drawer width (--player-drawer-width) and the root font size,
+ * which the stylesheet steps with the window width, so a media query (whose
+ * rem is always 16px) cannot answer it.
  */
 
 import { useEffect, useState } from 'react';
 
-const { roomBesideDrawerQuery } = require('./promptPlacement');
+const { hasRoomBesideDrawer } = require('./promptPlacement');
 
-const query = (): string => roomBesideDrawerQuery(
-    getComputedStyle(document.documentElement).getPropertyValue('--player-drawer-width'),
-);
+const measure = (): boolean => {
+    const root = getComputedStyle(document.documentElement);
+    return hasRoomBesideDrawer({
+        windowWidth: window.innerWidth,
+        drawerWidth: root.getPropertyValue('--player-drawer-width'),
+        rootFontSize: parseFloat(root.fontSize),
+    });
+};
 
 const useRoomBesideDrawer = (): boolean => {
-    const [room, setRoom] = useState<boolean>(() => window.matchMedia(query()).matches);
+    const [room, setRoom] = useState<boolean>(measure);
 
     useEffect(() => {
-        const mql = window.matchMedia(query());
-        const onChange = () => setRoom(mql.matches);
-        onChange();
-        mql.addEventListener('change', onChange);
-        return () => mql.removeEventListener('change', onChange);
+        const onResize = () => setRoom(measure());
+        onResize();
+        window.addEventListener('resize', onResize);
+        return () => window.removeEventListener('resize', onResize);
     }, []);
 
     return room;
