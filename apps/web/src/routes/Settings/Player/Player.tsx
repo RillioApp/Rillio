@@ -31,6 +31,8 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
         aiSubtitlesReadingSpeedSelect,
         aiSubtitlesLineLengthSelect,
         aiSubtitlesLinesSelect,
+        aiSubtitlesFillersToggle,
+        aiSubtitlesOtherLanguagesSelect,
         playInBackgroundToggle,
         hardwareDecodingToggle,
         gpuVideoProcessingToggle,
@@ -81,6 +83,16 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
                             <Option label={'SETTINGS_AI_SUBTITLES_LINES'}>
                                 <SettingsSelect
                                     {...aiSubtitlesLinesSelect}
+                                />
+                            </Option>
+                            <Option label={'SETTINGS_AI_SUBTITLES_FILLERS'} description={'SETTINGS_AI_SUBTITLES_FILLERS_DESCRIPTION'}>
+                                <SettingsSwitch
+                                    {...aiSubtitlesFillersToggle}
+                                />
+                            </Option>
+                            <Option label={'SETTINGS_AI_SUBTITLES_OTHER_LANGUAGES'} description={'SETTINGS_AI_SUBTITLES_OTHER_LANGUAGES_DESCRIPTION'}>
+                                <SettingsSelect
+                                    {...aiSubtitlesOtherLanguagesSelect}
                                 />
                             </Option>
                         </>

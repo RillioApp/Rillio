@@ -16,6 +16,8 @@ mod asr;
 #[cfg(not(target_os = "android"))]
 mod download;
 #[cfg(not(target_os = "android"))]
+mod fillers;
+#[cfg(not(target_os = "android"))]
 mod transcribe;
 /// AI subtitles are desktop-only (the GPU recognizer, crates/neuraweave, is
 /// not built for the Android port); the commands exist so the invoke surface

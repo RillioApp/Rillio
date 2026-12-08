@@ -37,8 +37,11 @@ const formatDelaySeconds = (ms: number) => `${ms >= 0 ? '+' : ''}${(ms / 1000).t
 // transcribe.rs). `audioTrack`: the audio track (mpv aid) the transcript is of.
 // `segments` are recognized SENTENCES with their speech span and the onsets
 // inside it (transcribe.rs `Sentence`), not cues: subtitleLayout.js makes
-// the cues, here, under the viewer's settings.
-type GeneratedSentence = { startMs: number, endMs: number, text: string, onsets: number[] };
+// the cues, here, under the viewer's settings. `filler`: fillers alone
+// ("Hmm."), shown only while the viewer's setting says so (fillers.rs).
+// `language`: the ISO code it was heard in (null: none named), compared with
+// the track's `language` by the layout under the viewer's setting.
+type GeneratedSentence = { startMs: number, endMs: number, text: string, onsets: number[], filler: boolean, language: string | null };
 type GenerateEvent =
     | { kind: 'status', url: string, audioTrack: number, state: 'downloading' | 'loading' | 'running' | 'done' | 'idle' | 'error', detail: string | null, progress: number | null }
     | { kind: 'segments', url: string, audioTrack: number, language: string | null, segments: GeneratedSentence[] };
