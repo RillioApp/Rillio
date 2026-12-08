@@ -20,6 +20,7 @@ const {
     watchRanker,
     preloadPlan,
     sharedRun,
+    nextVideoId,
     episodeEvidence,
     episodeCacheMeta,
     episodeNeedsRecord,
@@ -63,6 +64,9 @@ const legacy = {
     transportUrl: 'https://legacy.example/stremio/v1',
     manifest: { id: 'legacy', types: ['series'], resources: ['stream'] },
 };
+
+// The title's videos in the meta's order (the core's next_video walks these).
+const SHOW_VIDEOS = [1, 2, 3, 4, 5, 6, 7].map((n) => ({ id: `${SHOW}:1:${n}`, season: 1, episode: n }));
 
 const episode = (over = {}) => ({ id: E5, season: 1, episode: 5, title: 'The Wolf and the Lion', streams: [], lastStreamInfoHash: null, ...over });
 
@@ -233,7 +237,7 @@ describe('resolvePreloadSource: the meta\'s own streams', () => {
     const addonS = { infoHash: 'f'.repeat(40), fileIdx: 0, name: 'Torrentio\n1080p', description: 'Show.S01E05.1080p 💾 4 GB 👤 900' };
     const resolveMeta = async (video, addons, anchor = null) => {
         const fetchStreams = jest.fn(() => Promise.resolve([listedStream(addonS, torrentio.transportUrl)]));
-        const result = resolvePreloadSource({ video, type: 'series', addons, fetchStreams, rank: ranker(video), metaTransportUrl: META, anchor, bingeMatch: coreBingeMatch });
+        const result = resolvePreloadSource({ video, type: 'series', addons, fetchStreams, rank: ranker(video), metaTransportUrl: META, anchor, bingeMatch: coreBingeMatch, metaVideos: SHOW_VIDEOS });
         await jest.runAllTimersAsync();
         return { result: await result, fetchStreams };
     };
@@ -305,7 +309,7 @@ const resolveFrom = async (video, anchor, answers, addons) => {
         const answer = answers[addon.transportUrl];
         return answer === undefined ? new Promise(() => {}) : Promise.resolve(answer.map((s) => listedStream(s, addon.transportUrl)));
     });
-    const result = resolvePreloadSource({ video, type: 'series', addons, fetchStreams, rank: ranker(video), anchor, bingeMatch: coreBingeMatch });
+    const result = resolvePreloadSource({ video, type: 'series', addons, fetchStreams, rank: ranker(video), anchor, bingeMatch: coreBingeMatch, metaVideos: SHOW_VIDEOS });
     await jest.runAllTimersAsync();
     return { result: await result, fetchStreams };
 };
@@ -382,7 +386,7 @@ describe('resolvePreloadSource: the player\'s rule first (same addon, binge matc
         const failing = jest.fn(() => Promise.reject(new Error('binge_match: the anchor is not a stream')));
         const video = episode();
         const pending = resolvePreloadSource({
-            video, type: 'series', addons: [torrentio], rank: ranker(video), anchor: anchorOf(), bingeMatch: failing,
+            video, type: 'series', addons: [torrentio], rank: ranker(video), anchor: anchorOf(), bingeMatch: failing, metaVideos: SHOW_VIDEOS,
             fetchStreams: (addon) => Promise.resolve([singleStream, packE5].map((s) => listedStream(s, addon.transportUrl))),
         });
         await jest.runAllTimersAsync();
@@ -390,6 +394,38 @@ describe('resolvePreloadSource: the player\'s rule first (same addon, binge matc
         expect(result.via).toBe('ranking');
         expect(error).toHaveBeenCalled();
         error.mockRestore();
+    });
+
+    // Review round 2 P2-3: the player follows the binge group one episode
+    // at a time (next_video of the one playing); an episode further out is
+    // chained from whatever the episodes before it played, so ranking it is
+    // what Watch would do.
+    it('applies only to the episode right after the anchor; further out it ranks', async () => {
+        const E6 = `${SHOW}:1:6`;
+        const answers = { [torrentio.transportUrl]: [singleStream, packE5] };
+        const next = await resolveFrom(episode(), anchorOf(), answers, [torrentio]);
+        expect(next.result.via).toBe('binge');
+        const further = await resolveFrom(episode({ id: E6, episode: 6 }), anchorOf(), answers, [torrentio]);
+        expect(further.result.via).toBe('ranking');
+        expect(further.result.stream.infoHash).toBe(SINGLE);
+        expect(coreBingeMatch).not.toHaveBeenCalled();
+    });
+
+    it('nextVideoId is the core\'s next_video: the next in the meta\'s order, never from a season into the specials', () => {
+        const metaVideos = [
+            { id: 'x:1:1', season: 1, episode: 1 }, { id: 'x:1:2', season: 1, episode: 2 },
+            { id: 'x:0:1', season: 0, episode: 1 }, { id: 'x:2:1', season: 2, episode: 1 },
+        ];
+        expect(nextVideoId(metaVideos, 'x:1:1')).toBe('x:1:2');
+        expect(nextVideoId(metaVideos, 'x:1:2')).toBe(null);
+        expect(nextVideoId(metaVideos, 'x:0:1')).toBe('x:2:1');
+        expect(nextVideoId(metaVideos, 'x:2:1')).toBe(null);
+        expect(nextVideoId(metaVideos, 'missing')).toBe(null);
+    });
+
+    it('an anchor without the meta\'s videos fails loud', async () => {
+        await expect(resolvePreloadSource({ video: episode(), type: 'series', addons: [torrentio], fetchStreams: () => Promise.resolve([]), rank: ranker(episode()), anchor: anchorOf(), bingeMatch: coreBingeMatch }))
+            .rejects.toThrow(/metaVideos/);
     });
 
     it('a season pack: the binge match is the pack being watched, and its file already in the cache shows as cached at once', async () => {

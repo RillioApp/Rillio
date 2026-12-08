@@ -510,7 +510,10 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
             onDeviceOf: (streams: any[]) => episodeOnDevice({ entries: cacheRef.current.entries, filesByHash, metaId, video, streams, page }),
         });
         const bingeMatch = (anchorStream: any, candidates: object[]) => core.transport.bingeMatch(anchorStream, candidates);
-        resolvePreloadSource({ video, type, addons, fetchStreams, rank, anchor, bingeMatch, metaTransportUrl })
+        // The meta's videos in order: the binge rule applies to the episode
+        // right after the anchor only (the player's next_video).
+        const metaVideos: EpisodeVideo[] = Array.isArray(metaItem?.videos) ? metaItem.videos : [];
+        resolvePreloadSource({ video, type, addons, fetchStreams, rank, anchor, bingeMatch, metaTransportUrl, metaVideos })
             .then((result: { stream?: any, failure?: string, via?: 'own' | 'binge' | 'ranking' }) => {
                 if (!current()) return;
                 if (result.failure !== undefined) {

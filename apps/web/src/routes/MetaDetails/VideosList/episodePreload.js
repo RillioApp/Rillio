@@ -159,7 +159,9 @@ const once = (load) => {
  *      next_stream_update): `anchor` is the stream last played in this title
  *      ({ videoId, stream, streamTransportUrl }, core
  *      StreamsBucket.last_played_item; in the player, the stream playing).
- *      Its own episode gets that stream; another episode gets the first
+ *      Its own episode gets that stream; the episode right after it
+ *      (nextVideoId over `metaVideos`, the meta's videos in order: the
+ *      player's next_video) gets the first
  *      stream of the SAME addon (if still installed; the meta addon for the
  *      meta's own streams) that is its binge match, judged by the core
  *      (bingeMatch(anchorStream, candidates) resolves the index or null:
@@ -175,7 +177,10 @@ const once = (load) => {
  * via }, or { failure: 'noAddons' | 'noAnswer' (no addon answered) |
  * 'noSource' }.
  */
-const resolvePreloadSource = ({ video, type, addons, fetchStreams, rank, anchor = null, bingeMatch = null, metaTransportUrl = null }) => {
+const resolvePreloadSource = ({ video, type, addons, fetchStreams, rank, anchor = null, bingeMatch = null, metaTransportUrl = null, metaVideos = null }) => {
+    if (anchor !== null && !Array.isArray(metaVideos)) {
+        return Promise.reject(new Error('resolvePreloadSource: an anchor needs the meta\'s videos (metaVideos) to know which episode is next'));
+    }
     const metaStreams = Array.isArray(video.streams) ? video.streams : [];
     if (metaStreams.length === 1) return Promise.resolve(verdict(metaStreams[0], 'own'));
     if (metaStreams.length === 0 && typeof video.id === 'string' && video.id.startsWith(YOUTUBE_ID_PREFIX)) {
@@ -184,6 +189,10 @@ const resolvePreloadSource = ({ video, type, addons, fetchStreams, rank, anchor 
     if (anchor !== null && anchor.videoId === video.id) {
         return Promise.resolve(verdict(listedStream(anchor.stream, anchor.streamTransportUrl), 'binge'));
     }
+    // The player follows the binge group one episode at a time: only the
+    // episode right after the anchor is its binge match. One further out is
+    // chained from what the episodes between played, unknown here: it ranks.
+    const bingeAnchor = anchor !== null && nextVideoId(metaVideos, anchor.videoId) === video.id ? anchor : null;
     const sources = metaStreams.length > 1 ?
         [{
             transportUrl: metaTransportUrl,
@@ -195,19 +204,34 @@ const resolvePreloadSource = ({ video, type, addons, fetchStreams, rank, anchor 
             answer: once(() => answerOf(fetchStreams, addon)),
         }));
     if (sources.length === 0) return Promise.resolve({ failure: 'noAddons' });
-    const anchorSource = anchor !== null && bingeMatch !== null ?
-        sources.find((source) => source.transportUrl === anchor.streamTransportUrl)
+    const anchorSource = bingeAnchor !== null && bingeMatch !== null ?
+        sources.find((source) => source.transportUrl === bingeAnchor.streamTransportUrl)
         :
         undefined;
     if (anchorSource === undefined) return rankingPick({ video, sources, rank });
     return anchorSource.answer()
-        .then(({ streams }) => Promise.resolve(bingeMatch(anchor.stream, streams.map(coreStream)))
+        .then(({ streams }) => Promise.resolve(bingeMatch(bingeAnchor.stream, streams.map(coreStream)))
             .then((index) => (typeof index === 'number' && streams[index] !== undefined ? verdict(streams[index], 'binge') : null))
             .catch((error) => {
                 console.error('episodePreload: the core could not judge the binge match; ranking instead', error);
                 return null;
             }))
         .then((picked) => picked ?? rankingPick({ video, sources, rank }));
+};
+
+/**
+ * The video the player goes to after `videoId` (core MetaItem::next_video):
+ * the next one in the meta's order, unless that leaves a real season for the
+ * specials (season 0). null when there is none.
+ */
+const nextVideoId = (metaVideos, videoId) => {
+    const videos = Array.isArray(metaVideos) ? metaVideos : [];
+    const at = videos.findIndex((candidate) => candidate && candidate.id === videoId);
+    if (at === -1 || at + 1 >= videos.length) return null;
+    const seasonOf = (candidate) => (typeof candidate.season === 'number' ? candidate.season : 0);
+    const current = videos[at];
+    const next = videos[at + 1];
+    return seasonOf(next) !== 0 || seasonOf(current) === seasonOf(next) ? next.id : null;
 };
 
 // The streams page's auto-pick over every source's answers, joined in
@@ -590,6 +614,7 @@ module.exports = {
     canStartPreload,
     preloadPlan,
     sharedRun,
+    nextVideoId,
     episodeEvidence,
     episodeCacheMeta,
     episodeNeedsRecord,
