@@ -34,7 +34,7 @@ const FILLERS: &[(&str, &str)] = &[
     ("English", "uh um er erm hm mm ah oh eh huh ha hah heh hehe aw ow ugh phew whoa wow sh psst pfft tsk hmph argh ahem"),
     (
         "Japanese",
-        "あ え お う ん うん はあ ふう へえ ほう わあ うわ うわあ は ひ ふ へ ほ ひい きゃ ぎゃ えっと えと あの まあ あはは えへへ うふふ ちっ くっ ぐっ",
+        "あ え お う ん うん はあ ふう へえ ほう わあ うわ うわあ は ひ ふ へ ほ ひい きゃ ぎゃ えっと えと あの まあ あはは えへへ うふふ ちっ くっ ぐっ ふん",
     ),
     ("Chinese", "嗯 啊 哦 噢 喔 呃 额 額 唉 哎 欸 诶 誒 嘿 哈 呵 哼 哇 呀 咦 唔 呣 哟 喲 嘻 呜 嗚"),
     // Not 唔: in Cantonese it is "not".
