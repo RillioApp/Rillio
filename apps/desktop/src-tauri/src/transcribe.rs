@@ -194,10 +194,12 @@ struct Inner {
     /// The spoken language (the model's name for it): the track's tag when
     /// it has one the model knows (see `prior`), else locked by the vote.
     language: Option<String>,
-    /// The language the audio track is tagged with, as the model names it:
-    /// regions are heard in it ([`hear_known`]) until its trial overrules it.
-    /// None: untagged (or a language the model does not know, or
-    /// overruled), and the vote decides.
+    /// The language on trial for the track, as the model names it: the one
+    /// its audio is tagged with, or the one the vote locked (review round 4
+    /// P3: a wrong vote, an opening song's language on an untagged film, is
+    /// undone the way a wrong tag is). Regions are heard in it
+    /// ([`hear_known`]) until its trial overrules it. None: no tag the
+    /// model knows and no vote yet, or overruled, and the vote decides.
     prior: Option<String>,
     /// The track's tag as mpv read it ("eng"), for the log.
     tag: Option<String>,
@@ -208,9 +210,10 @@ struct Inner {
     /// an overrule for the vote: a region is a sample only when it is
     /// `TAG_TRIAL_STEP_MS` or more from each of these.
     sampled_ms: Vec<i64>,
-    /// The tag's language once its trial overruled it: the prior is gone for
-    /// this track and the vote decides (a later decode's tag does not bring
-    /// it back; saved with the transcript).
+    /// The tag's language once its trial overruled it (on an untagged track,
+    /// the first voted language overruled): the prior is gone for this track
+    /// and the vote decides (a later decode's tag does not bring it back;
+    /// saved with the transcript).
     overruled: Option<String>,
     /// The language the model named for each region with text (each sample,
     /// after an overrule), until `DETECT_REGIONS` of them decide.
@@ -298,7 +301,7 @@ impl Inner {
     /// The decoded track's language tag (mpv's `lang`). A tag the model
     /// knows is the prior and the transcript's language, whatever a cached
     /// transcript or the vote said, until its trial overrules it; none
-    /// leaves the vote to decide.
+    /// leaves the vote to decide, and the prior the vote locked stands.
     fn tagged(&mut self, tag: Option<&str>) {
         let prior = tag.and_then(asr::language_of_tag).map(str::to_owned);
         if prior.is_some() && prior == self.overruled {
@@ -311,7 +314,10 @@ impl Inner {
             self.trial.clear();
             self.sampled_ms.clear();
         }
-        self.prior = prior;
+        let was_tagged = self.tag.as_deref().and_then(asr::language_of_tag).is_some();
+        if prior.is_some() || was_tagged {
+            self.prior = prior;
+        }
         self.tag = tag.map(str::to_owned);
     }
 
@@ -363,14 +369,19 @@ impl Inner {
         }
         let (track, url) = self.key.as_ref().map_or((String::from("?"), ""), |k| (k.track.to_string(), k.url.as_str()));
         tracing::warn!(
-            "transcribe: TAG OVERRULED: audio track {track} of {url} is tagged {:?} ({prior}) but {against} of the {} text regions sampled {} s or more apart up to {:.0} s were heard as {:?}; the prior is dropped for this track and the spoken language is voted from here",
+            "transcribe: TAG OVERRULED: audio track {track} of {url} is tagged {:?} (prior {prior}, tagged or voted) but {against} of the {} text regions sampled {} s or more apart up to {:.0} s were heard as {:?}; the prior is dropped for this track and the spoken language is voted from here",
             self.tag,
             self.trial.len(),
             TAG_TRIAL_STEP_MS / 1000,
             at_ms as f64 / 1000.0,
             self.trial,
         );
-        self.overruled = self.prior.take();
+        // An overruled tag stays the one a later decode's tag cannot bring
+        // back, also when a vote after it is overruled in turn.
+        let dropped = self.prior.take();
+        if self.overruled.is_none() {
+            self.overruled = dropped;
+        }
         self.language = None;
         self.votes.clear();
     }
@@ -390,7 +401,9 @@ impl Inner {
 
     /// Counts the language one region was heard in, while none is locked.
     /// After `DETECT_REGIONS` votes the most named locks (the first named on
-    /// a tie).
+    /// a tie) and is the prior, on the same trial as a tag's
+    /// ([`Inner::heard`]): sampled after the vote's samples, overruled only
+    /// by regions against it spanning `TAG_OVERRULE_SPAN_MS`.
     fn vote(&mut self, name: String) {
         if self.language.is_some() {
             return;
@@ -407,7 +420,9 @@ impl Inner {
             }
         }
         self.language = best.cloned();
-        tracing::info!("transcribe: spoken language {:?} from {:?}", self.language, self.votes);
+        self.prior = self.language.clone();
+        self.trial.clear();
+        tracing::info!("transcribe: spoken language {:?} from {:?}, the prior on trial", self.language, self.votes);
     }
 }
 
@@ -976,10 +991,10 @@ struct RegionHeard {
 }
 
 /// One region (its speech starting at `at_ms` of media time, for the log)
-/// heard as the track's state says. The track's language known, from its
-/// tag (the prior) or locked by the vote (`language`), see [`hear_known`];
-/// a locked language takes no evidence (the vote is over). Neither: free,
-/// and what it shows is its vote.
+/// heard as the track's state says. The track's language known, the prior
+/// on trial (its tag, or the vote's lock; `sample`: the trial wants this
+/// region), see [`hear_known`]; a language known without a prior takes no
+/// evidence. Neither: free, and what it shows is its vote.
 fn hear(engine: &mut impl Hearing, audio: &[f32], language: Option<&str>, prior: Option<&str>, sample: bool, at_ms: i64) -> Result<RegionHeard, String> {
     match (prior, language) {
         (Some(prior), _) => hear_known(engine, audio, prior, sample, at_ms),
@@ -1253,6 +1268,8 @@ impl Inner {
     fn restore(&mut self, cache: Cache) {
         self.done = cache.chunks;
         self.language = cache.language;
+        // The saved language is on trial again, as a tag is on every run.
+        self.prior = self.language.clone();
         self.overruled = cache.overruled;
         self.end_chunk = cache.end_chunk;
         self.saved_at = Some(Instant::now());
@@ -2044,6 +2061,47 @@ mod tests {
         assert_eq!(inner.language.as_deref(), Some("English"));
     }
 
+    /// Review round 4 P3: a wrong vote is undone the way a wrong tag is. An
+    /// untagged English film whose opening song locks Japanese (with other
+    /// languages hidden, the whole film would hide) puts the locked language
+    /// on the same trial: English dialogue the model is sure of overrules it
+    /// once the samples against it span `TAG_OVERRULE_SPAN_MS`, and the vote
+    /// then locks English, which holds. The worker reads each decode's tag
+    /// (none) as it goes.
+    #[test]
+    fn a_wrong_vote_is_overruled_like_a_wrong_tag() {
+        let mut inner = Inner::default();
+        for i in 0..DETECT_REGIONS as i64 {
+            inner.tagged(None);
+            hear_in(&mut inner, &mut Fake::new("Japanese", vec![]), i * 4_000);
+        }
+        assert_eq!(inner.language.as_deref(), Some("Japanese"), "the opening song locks its language");
+        let english = || Fake::new("English", vec![("English", -0.001), ("Japanese", -9.0)]);
+        let first = 30_000;
+        let mut at = first;
+        while inner.overruled.is_none() {
+            assert!(at <= first + TAG_OVERRULE_SPAN_MS + TAG_TRIAL_STEP_MS, "not overruled by {at} ms");
+            inner.tagged(None);
+            assert_eq!(hear_in(&mut inner, &mut english(), at).text, "words in English");
+            at += 20_000;
+        }
+        assert!(at - 20_000 - first >= TAG_OVERRULE_SPAN_MS, "overruled at {at} ms, before the span");
+        assert_eq!((inner.overruled.as_deref(), inner.language.as_deref()), (Some("Japanese"), None));
+        while inner.language.is_none() {
+            assert!(at <= first + 4 * TAG_OVERRULE_SPAN_MS, "no vote by {at} ms");
+            inner.tagged(None);
+            hear_in(&mut inner, &mut english(), at);
+            at += 20_000;
+        }
+        assert_eq!(inner.language.as_deref(), Some("English"));
+        for _ in 0..20 {
+            inner.tagged(None);
+            hear_in(&mut inner, &mut english(), at);
+            at += 20_000;
+        }
+        assert_eq!((inner.language.as_deref(), inner.overruled.as_deref()), (Some("English"), Some("Japanese")), "a right vote holds");
+    }
+
     /// Review round 2 P3: the language each sentence is sent with is the
     /// very code the track is labelled with, for the same model language
     /// (the web compares the two as they are).
@@ -2106,12 +2164,13 @@ mod tests {
         });
         assert_eq!(inner.language_code().as_deref(), Some("ja"));
         assert!(locked_at.is_some_and(|t| t < at + 6 * TAG_TRIAL_STEP_MS), "locked at {locked_at:?}");
-        // A transcript saved after the drop resumes without the prior.
+        // A transcript saved after the drop resumes without the tag's prior:
+        // the vote's language is the prior, on a trial of its own.
         let (_, cache) = inner.snapshot(&Manifest::embedded()).unwrap();
         let mut resumed = Inner::default();
         resumed.restore(cache);
         resumed.tagged(Some("eng"));
-        assert_eq!((resumed.prior.as_deref(), resumed.language_code().as_deref()), (None, Some("ja")));
+        assert_eq!((resumed.prior.as_deref(), resumed.language_code().as_deref()), (Some("Japanese"), Some("ja")));
     }
 
     /// Review 2 P1-1: an English dub that opens with a 90 s Japanese song
