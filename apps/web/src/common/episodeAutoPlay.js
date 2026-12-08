@@ -1,12 +1,12 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
-// Picking an episode plays it: every episode entry point (the episode list on
-// the details page and in the player's drawer, the streams view's episode
-// arrows, the player's next-episode fallback) opens the episode's streams
-// route with this flag, and that route plays the recommended stream on its
-// own (StreamsList / CuratedStreams useAutoPick) instead of waiting for a
-// click. The plain streams route, without the flag, is the "Choose source"
-// path and behaves exactly as before.
+// Picking an episode plays it: the episode list (on the details page and in
+// the player's drawer) and the player's next-episode fallback open the
+// episode's streams route with this flag, and that route plays the
+// recommended stream on its own (StreamsList / CuratedStreams useAutoPick)
+// instead of waiting for a click. The plain streams route, without the flag,
+// is the "Choose source" path; the streams view's episode arrows use it too,
+// so stepping through episodes browses and plays nothing.
 
 const AUTO_PLAY_PARAM = 'autoplay';
 
