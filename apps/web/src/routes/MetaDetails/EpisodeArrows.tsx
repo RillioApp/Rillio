@@ -14,9 +14,11 @@
  * in a row above the streams header instead.
  *
  * The neighbours come from adjacentEpisodes (season-then-episode order,
- * specials only from a special); the click plays the target episode through
- * its own metaDetailsStreams deep link with the auto-play flag, exactly as
- * picking it from the episode list does. An end of the list shows no arrow at all; anything but a series
+ * specials only from a special); the click opens the target episode's streams
+ * through its own metaDetailsStreams deep link WITHOUT the auto-play flag:
+ * the arrows browse (an arrow press that started playback read as a bug),
+ * while a pick in the episode list and Watch still play.
+ * An end of the list shows no arrow at all; anything but a series
  * (a movie, a channel, even one whose videos carry numbers) or a series
  * without an episode list renders the children untouched.
  *
@@ -39,7 +41,7 @@ import useRouteFocused from 'rillio/common/useRouteFocused';
 const { adjacentEpisodes } = require('./adjacentEpisodes');
 const { episodeArrowKey } = require('./episodeArrowKey');
 const { default: toPath } = require('rillio-router/toPath');
-const { autoPlayLink, carryHistoryState } = require('rillio/common/episodeAutoPlay');
+const { carryHistoryState } = require('rillio/common/episodeAutoPlay');
 
 type Target = {
     id: string;
@@ -92,10 +94,12 @@ const EpisodeArrows = ({ className, type, videos, videoId, children }: Props) =>
     const hasArrows = previousTarget !== null || nextTarget !== null;
 
     // replace, like the streams view's own back button: stepping through
-    // episodes should not stack one history entry per episode. The step
-    // plays the episode (common/episodeAutoPlay), like a pick in the list.
+    // episodes should not stack one history entry per episode. The step only
+    // shows that episode's streams: the link carries no auto-play flag, so a
+    // pick still waiting on the page being left is dropped too (its request
+    // key needs the flag, autoPick.pickRequestKey).
     const go = React.useCallback((target: { link: string }) => {
-        navigate(toPath(autoPlayLink(target.link)), { replace: true, state: carryHistoryState(location.state) });
+        navigate(toPath(target.link), { replace: true, state: carryHistoryState(location.state) });
     }, [navigate, location.state]);
 
     React.useEffect(() => {
