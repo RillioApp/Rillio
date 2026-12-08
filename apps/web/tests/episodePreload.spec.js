@@ -1016,3 +1016,49 @@ describe('detailsFile: what Media details reads', () => {
         expect(detailsFile({ kind: 'preloaded' }, offer, null)).toEqual({ infoHash: PACK, fileIdx: 4, name: 'Show.S01E05.1080p.mkv' });
     });
 });
+
+// Review round 3: the rules above are tested, the wiring that feeds them was
+// not. The hooks and components are TypeScript that this jest setup does not
+// load (no TS transform, no DOM), so these read their source, as
+// volumeMax.spec.js does for the shell player: they fail when a call site
+// drops the rule.
+describe('the wiring of the kept copy and the preload record', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const src = (file) => fs.readFileSync(path.join(__dirname, '../src', file), 'utf8');
+    // The argument object of the first call of `fn` in `text`.
+    const callArgs = (text, fn) => {
+        const at = text.indexOf(`${fn}(`);
+        if (at < 0) return null;
+        let depth = 0;
+        for (let i = at + fn.length; i < text.length; i++) {
+            if (text[i] === '(') depth++;
+            if (text[i] === ')' && --depth === 0) return text.slice(at + fn.length + 1, i);
+        }
+        return null;
+    };
+
+    it('CuratedStreams gives Watch\'s auto-pick the kept copies of useCachedStreams\' list', () => {
+        const curated = src('routes/MetaDetails/StreamsList/CuratedStreams.tsx');
+        // `kept` is keptOnDevice over the cached offers...
+        expect(curated).toMatch(/const kept = React\.useMemo\(\(\) => keptOnDevice\(cachedRef\.current\), \[cachedKey\]\)/);
+        // ...and goes into the auto-pick call, as `kept`.
+        const args = callArgs(curated, 'autoPickStream');
+        expect(args).not.toBe(null);
+        expect(args).toMatch(/[{,]\s*kept\s*[,}]/);
+        // The cache key changes when a torrent is kept, so `kept` follows it.
+        expect(curated).toMatch(/cachedKey[^;]*pinned/);
+    });
+
+    it('both preload writers record through recordPreload, never saveCacheMeta directly', () => {
+        for (const file of ['routes/MetaDetails/VideosList/useEpisodePreload.ts', 'routes/Player/useNextEpisodePreload.ts']) {
+            const text = src(file);
+            expect([file, /import recordPreload from '[^']*recordPreload'/.test(text)]).toEqual([file, true]);
+            expect([file, /recordPreload\(serverUrl, /.test(text)]).toEqual([file, true]);
+            expect([file, /saveCacheMeta\(/.test(text)]).toEqual([file, false]);
+        }
+        // recordPreload writes only what episodeNeedsRecord allows.
+        const record = src('routes/MetaDetails/VideosList/recordPreload.ts');
+        expect(record).toMatch(/episodeNeedsRecord\(entries, infoHash, meta\.metaId\) \?\s*saveCacheMeta\(/);
+    });
+});
