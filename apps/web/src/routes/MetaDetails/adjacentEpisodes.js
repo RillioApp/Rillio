@@ -30,8 +30,8 @@ const toTarget = (video) => ({
     episode: video.episode,
     title: typeof video.title === 'string' ? video.title : '',
     label: episodeLabel(video),
-    // The episode's streams deep link; EpisodeArrows asks it to play on its
-    // own, exactly as a click in the episode list (Video.tsx) does.
+    // The episode's streams deep link; EpisodeArrows opens it as it is, to
+    // browse (no auto-play flag, unlike a pick in the episode list).
     link: video.deepLinks !== null && typeof video.deepLinks === 'object' && typeof video.deepLinks.metaDetailsStreams === 'string' ?
         video.deepLinks.metaDetailsStreams
         :
