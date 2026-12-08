@@ -415,16 +415,26 @@ const autoPickStream = ({ streams, lang, colourOf, watching, preset, screen, onD
 // Which streams play a copy kept on this device, as autoPickStream's `kept`
 // input: `cached` is useCachedStreams' list (each offer's file bytes and its
 // torrent's `pinned`). Complete and pinned only: a partial file still needs
-// its swarm, and one nobody kept is just left over. A stream matches on its
-// torrent AND its file, as in onDeviceShare.
+// its swarm, and one nobody kept is just left over. A stream that names its
+// file matches on its torrent AND that file, as in onDeviceShare. A stream
+// without fileIdx (the engine picks the file) matches on its torrent: the
+// cached offers are already matched to THIS episode's file (useCachedStreams),
+// so a kept offer of that torrent is the copy it plays.
 const keptOnDevice = (cached) => {
-    const kept = new Set();
+    const keptFiles = new Set();
+    const keptTorrents = new Set();
     for (const file of Array.isArray(cached) ? cached : []) {
         if (typeof file.infoHash !== 'string' || typeof file.fileIdx !== 'number') continue;
-        if (file.pinned === true && file.total > 0 && file.downloaded >= file.total) kept.add(`${file.infoHash.toLowerCase()}:${file.fileIdx}`);
+        if (file.pinned === true && file.total > 0 && file.downloaded >= file.total) {
+            keptFiles.add(`${file.infoHash.toLowerCase()}:${file.fileIdx}`);
+            keptTorrents.add(file.infoHash.toLowerCase());
+        }
     }
-    return (stream) => typeof stream.infoHash === 'string' && typeof stream.fileIdx === 'number' &&
-        kept.has(`${stream.infoHash.toLowerCase()}:${stream.fileIdx}`);
+    return (stream) => {
+        if (typeof stream.infoHash !== 'string') return false;
+        const hash = stream.infoHash.toLowerCase();
+        return typeof stream.fileIdx === 'number' ? keptFiles.has(`${hash}:${stream.fileIdx}`) : keptTorrents.has(hash);
+    };
 };
 
 // How much of each cached FILE is on this device, as the ranking's onDevice

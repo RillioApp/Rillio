@@ -557,6 +557,24 @@ describe('Watch plays the copy Preload kept', () => {
         expect(watch(partial).entry.stream.infoHash).toBe(ranked);
     });
 
+    // Review round 3 P2: many addons leave fileIdx out (the engine picks the
+    // file). The cached offers are already this episode's file, so a stream
+    // of a torrent with a kept offer for this episode is the kept copy.
+    it('a stream without fileIdx plays the kept copy of its torrent for this episode', () => {
+        const noIdx = (stream) => { const { fileIdx, ...rest } = stream; return rest; };
+        const bare = [uhd6, bluray6, web6].map((s) => listedStream(noIdx(s), torrentio.transportUrl));
+        const watchBare = (cached) => autoPickStream({
+            streams: bare, lang: 'eng', colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
+            onDevice: onDeviceShare(cached), kept: keptOnDevice(cached),
+        });
+        expect(watchBare([]).entry.stream.infoHash).not.toBe(web6.infoHash);
+        expect(watchBare(onDeviceWith(true)).entry.stream.infoHash).toBe(web6.infoHash);
+        // Still only a kept, complete copy.
+        expect(watchBare(onDeviceWith(false)).entry.stream.infoHash).not.toBe(web6.infoHash);
+        // A stream that names ANOTHER file of the torrent is not this copy.
+        expect(keptOnDevice(onDeviceWith(true))({ infoHash: web6.infoHash, fileIdx: 7 })).toBe(false);
+    });
+
     it('the cached offers say whether their torrent is kept', () => {
         expect(onDeviceWith(true)[0].pinned).toBe(true);
         expect(onDeviceWith(false)[0].pinned).toBe(false);
