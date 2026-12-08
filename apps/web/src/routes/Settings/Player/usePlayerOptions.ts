@@ -4,7 +4,7 @@ import { useCore } from 'rillio/core';
 import { CONSTANTS, languageNames, useLanguageSorting, usePlatform, useToast } from 'rillio/common';
 import { getPreloadPromptEnabled, setPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
 import { getAutoPickPreference, setAutoPickPreference, type AutoPickPreference } from 'rillio/common/autoPickPrefs';
-import { getSubtitleLayout, setSubtitleLayout, type ReadingSpeed, type SubtitleLayout } from 'rillio/common/subtitleLayoutPrefs';
+import { getSubtitleLayout, setSubtitleLayout, type OtherLanguages, type ReadingSpeed, type SubtitleLayout } from 'rillio/common/subtitleLayoutPrefs';
 
 const LANGUAGES_NAMES: Record<string, string> = languageNames;
 
@@ -337,6 +337,14 @@ const usePlayerOptions = (profile: Profile) => {
         checked: subtitleLayout.showFillers,
         onClick: () => saveSubtitleLayout('showFillers', !subtitleLayout.showFillers),
     }), [saveSubtitleLayout, subtitleLayout.showFillers]);
+    const aiSubtitlesOtherLanguagesSelect = useMemo(() => ({
+        options: [
+            { value: 'show', label: t('SETTINGS_AI_SUBTITLES_OTHER_LANGUAGES_SHOW') },
+            { value: 'hide', label: t('SETTINGS_AI_SUBTITLES_OTHER_LANGUAGES_HIDE') },
+        ],
+        value: subtitleLayout.otherLanguages,
+        onSelect: (value: OtherLanguages) => saveSubtitleLayout('otherLanguages', value),
+    }), [saveSubtitleLayout, subtitleLayout.otherLanguages, t]);
 
     const playInBackgroundToggle = useMemo(() => ({
         checked: profile.settings.playInBackground,
@@ -453,6 +461,7 @@ const usePlayerOptions = (profile: Profile) => {
         aiSubtitlesLineLengthSelect,
         aiSubtitlesLinesSelect,
         aiSubtitlesFillersToggle,
+        aiSubtitlesOtherLanguagesSelect,
         playInBackgroundToggle,
         hardwareDecodingToggle,
         gpuVideoProcessingToggle,

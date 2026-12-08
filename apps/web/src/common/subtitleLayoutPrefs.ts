@@ -1,8 +1,8 @@
 // Copyright (C) 2017-2026 Smart code 203358507
 
 // The viewer's AI subtitle layout: reading speed, line length, how many
-// lines and whether sounds like "hmm" are shown (Settings > Player >
-// Subtitles). Stored like the auto-pick preference
+// lines, whether sounds like "hmm" are shown, and whether lines in another
+// language than the track's are (Settings > Player > Subtitles). Stored like the auto-pick preference
 // (common/autoPickPrefs): per profile, via common/profileStorage, because the
 // core settings schema is fixed in Rust (crates/core) and this is a web-only
 // preference. What each value means, and which values exist, is the layout
@@ -19,15 +19,17 @@
 
 import { getItem, setItem } from 'rillio/common/profileStorage';
 
-const { READING_SPEEDS, LINE_LENGTH, LINE_COUNTS, DEFAULT_LAYOUT } = require('rillio/routes/Player/subtitleLayout') as {
+const { READING_SPEEDS, LINE_LENGTH, LINE_COUNTS, OTHER_LANGUAGES, DEFAULT_LAYOUT } = require('rillio/routes/Player/subtitleLayout') as {
     READING_SPEEDS: Record<string, number>,
     LINE_LENGTH: { min: number, max: number },
     LINE_COUNTS: number[],
+    OTHER_LANGUAGES: OtherLanguages[],
     DEFAULT_LAYOUT: SubtitleLayout,
 };
 
 export type ReadingSpeed = 'slow' | 'standard' | 'fast';
-export type SubtitleLayout = { readingSpeed: ReadingSpeed, lineLength: number, lines: number, showFillers: boolean };
+export type OtherLanguages = 'show' | 'hide';
+export type SubtitleLayout = { readingSpeed: ReadingSpeed, lineLength: number, lines: number, showFillers: boolean, otherLanguages: OtherLanguages };
 type Name = keyof SubtitleLayout;
 
 const KEYS: Record<Name, string> = {
@@ -35,6 +37,7 @@ const KEYS: Record<Name, string> = {
     lineLength: 'rillio.subtitleLayout.lineLength',
     lines: 'rillio.subtitleLayout.lines',
     showFillers: 'rillio.subtitleLayout.showFillers',
+    otherLanguages: 'rillio.subtitleLayout.otherLanguages',
 };
 
 /** Every key this module writes (Clear data removes them with the others). */
@@ -52,6 +55,7 @@ const PARSE: { [N in Name]: (stored: string) => SubtitleLayout[N] | null } = {
         return /^\d+$/.test(stored) && LINE_COUNTS.includes(value) ? value : null;
     },
     showFillers: (stored) => (stored === 'true' ? true : stored === 'false' ? false : null),
+    otherLanguages: (stored) => (OTHER_LANGUAGES.includes(stored as OtherLanguages) ? stored as OtherLanguages : null),
 };
 
 const read = <N extends Name>(name: N): SubtitleLayout[N] => {
@@ -76,6 +80,7 @@ export const getSubtitleLayout = (): SubtitleLayout => ({
     lineLength: read('lineLength'),
     lines: read('lines'),
     showFillers: read('showFillers'),
+    otherLanguages: read('otherLanguages'),
 });
 
 const listeners = new Set<(layout: SubtitleLayout) => void>();
