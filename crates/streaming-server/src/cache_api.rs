@@ -411,6 +411,23 @@ pub(crate) struct DownloadBody {
     file_must_include: Vec<String>,
 }
 
+/// The most `fileMustInclude` patterns one `/cache/download` takes. Each is
+/// tried against every file of the torrent (some as regexes), and a stream
+/// names its episode with one or two; a body past this is refused, never cut.
+pub(crate) const MAX_FILE_MUST_INCLUDE: usize = 16;
+
+/// `Err(reason)` when a body carries more selector patterns than
+/// [`MAX_FILE_MUST_INCLUDE`].
+fn check_file_must_include(file_must_include: &[String]) -> Result<(), String> {
+    if file_must_include.len() > MAX_FILE_MUST_INCLUDE {
+        return Err(format!(
+            "fileMustInclude has {} patterns, at most {MAX_FILE_MUST_INCLUDE} are accepted",
+            file_must_include.len()
+        ));
+    }
+    Ok(())
+}
+
 /// The file a stream names, resolved in the player's order
 /// (stream.rs `resolve_index`, the URL the core builds for a torrent stream:
 /// `/{ih}/{fileIdx or -1}?f=...`): the first file a `fileMustInclude` pattern
@@ -452,6 +469,14 @@ pub(crate) async fn download(
     if !is_valid_infohash(&body.info_hash) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if let Err(reason) = check_file_must_include(&body.file_must_include) {
+        tracing::warn!("cache/download {}: {reason}", body.info_hash);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
     let info_hash = body.info_hash.to_lowercase();
     let resolve = |files: &[crate::types::File]| stream_file(files, body.file_idx, &body.file_must_include);
     // A plain index skips the file-list resolution on a fresh add, as a play does.
@@ -489,7 +514,18 @@ pub(crate) async fn download(
 
 #[cfg(test)]
 mod download_file_tests {
-    use super::{stream_file, DownloadBody};
+    use super::{check_file_must_include, stream_file, DownloadBody, MAX_FILE_MUST_INCLUDE};
+
+    #[test]
+    fn selectors_past_the_cap_are_refused_with_the_reason() {
+        assert_eq!(MAX_FILE_MUST_INCLUDE, 16);
+        let at_cap = vec!["S01E02".to_owned(); MAX_FILE_MUST_INCLUDE];
+        assert!(check_file_must_include(&at_cap).is_ok());
+        assert!(check_file_must_include(&[]).is_ok());
+        let over = vec!["S01E02".to_owned(); MAX_FILE_MUST_INCLUDE + 1];
+        let error = check_file_must_include(&over).unwrap_err();
+        assert!(error.contains("17") && error.contains("16"), "{error}");
+    }
 
     fn file(name: &str, len: u64) -> crate::types::File {
         crate::types::File { name: name.to_owned(), path: name.to_owned(), length: len, offset: 0 }
