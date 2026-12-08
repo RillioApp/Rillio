@@ -941,6 +941,28 @@ describe('removeAction: Remove from device', () => {
         for (const key of ['REMOVE_CONFIRM_MESSAGE', 'REMOVE_CONFIRM_ACTION', 'BUTTON_CANCEL']) expect(typeof en[key]).toBe('string');
     });
 
+    // Review round 3: the dialog said "Remove 3 episodes" and Confirm then ran
+    // whatever the row offered by then. What was agreed to is what runs; a
+    // change in between is asked again.
+    it('Confirm runs only what was asked about; a removal that changed meanwhile is asked again', () => {
+        const { removalAfterAsking } = require('../src/routes/MetaDetails/VideosList/episodePreload');
+        const asked = { infoHashes: [PACK], others: 2 };
+        expect(removalAfterAsking(asked, { infoHashes: [PACK], others: 2 })).toEqual({ kind: 'run' });
+        // Hash case does not make it another download.
+        expect(removalAfterAsking(asked, { infoHashes: [PACK.toUpperCase()], others: 2 })).toEqual({ kind: 'run' });
+        // Another episode got selected in the pack: 4 go now, not 3.
+        expect(removalAfterAsking(asked, { infoHashes: [PACK], others: 3 }))
+            .toEqual({ kind: 'askAgain', confirm: { key: 'REMOVE_CONFIRM_TITLE', params: { count: 4 } } });
+        // A second download of the episode turned up: also asked again.
+        expect(removalAfterAsking(asked, { infoHashes: [PACK, SINGLE], others: 2 }).kind).toBe('askAgain');
+        // Now only this episode goes: one click needs no question, it runs.
+        expect(removalAfterAsking(asked, { infoHashes: [PACK], others: 0 })).toEqual({ kind: 'run' });
+        // Now refused (it started playing, a preload started): run says why in a toast.
+        expect(removalAfterAsking(asked, { refuse: 'preloading' })).toEqual({ kind: 'run' });
+        // Nothing left to remove (the poll found it gone): nothing runs.
+        expect(removalAfterAsking(asked, null)).toEqual({ kind: 'gone' });
+    });
+
     it('after removal the listing has no copy, and the row is back to nothing', () => {
         const entries = [{ infoHash: SINGLE, pinned: false, state: 'live' }];
         const evidence = { [E5]: [{ infoHash: SINGLE, fileIdx: 0 }] };

@@ -554,6 +554,26 @@ const removeConfirm = (action) => (action !== null && typeof action.others === '
     null);
 
 /**
+ * What Confirm in the remove dialog does: `asked` is the removeAction answer
+ * the question was about, `current` the row's answer now (a poll may have
+ * changed it while the dialog was open). The same downloads and the same
+ * count run ({ kind: 'run' }); a removal that now takes more, or other
+ * downloads, is asked again with the new count ({ kind: 'askAgain', confirm });
+ * one that now needs no question (only this episode) runs, and so does a
+ * refusal (run says why in a toast); nothing left to remove is { kind: 'gone' }.
+ */
+const removalAfterAsking = (asked, current) => {
+    if (current === null) return { kind: 'gone' };
+    if ('refuse' in current) return { kind: 'run' };
+    const confirm = removeConfirm(current);
+    if (confirm === null) return { kind: 'run' };
+    const hashes = (action) => [...new Set(action.infoHashes.map((infoHash) => infoHash.toLowerCase()))].sort().join(',');
+    const same = asked !== null && typeof asked === 'object' && Array.isArray(asked.infoHashes) &&
+        asked.others === current.others && hashes(asked) === hashes(current);
+    return same ? { kind: 'run' } : { kind: 'askAgain', confirm };
+};
+
+/**
  * The cache listing without the removed downloads: shown at once (as the
  * Cached page hides a deleted row), until the next poll says what is there.
  */
@@ -623,6 +643,7 @@ module.exports = {
     removeAction,
     removeMenuItem,
     removeConfirm,
+    removalAfterAsking,
     withoutDownloads,
     menuItem,
     detailsFile,

@@ -42,7 +42,7 @@ import { POLL_MS } from '../StreamsList/useCachedStreams';
 const {
     resolvePreloadSource, listedStream, watchingFor, episodeOnDevice, entriesToList, watchRanker,
     episodeCacheOffers, rowState, menuItem, canStartPreload, detailsFile,
-    preloadPlan, sharedRun, episodeEvidence, episodeCacheMeta, removeAction, removeMenuItem, removeConfirm, withoutDownloads,
+    preloadPlan, sharedRun, episodeEvidence, episodeCacheMeta, removeAction, removeMenuItem, removeConfirm, removalAfterAsking, withoutDownloads,
 } = require('./episodePreload');
 const { tiedEntries } = require('../StreamsList/cachedEpisodeMatch');
 const { pollSequential } = require('../StreamsList/pollSequential') as {
@@ -106,13 +106,20 @@ export type EpisodePreloadRow = {
     // Remove from device (the Cached page's delete), null when there is
     // nothing of the episode here. `confirm`: the question asked before `run`
     // when the removal takes more than this episode (episodePreload
-    // removeConfirm); null: one click.
+    // removeConfirm); null: one click. `confirmed(asked)`: the dialog's
+    // Confirm, given the question it showed: runs what was asked about and
+    // returns null, or returns the new question when the removal changed
+    // meanwhile (episodePreload removalAfterAsking).
     remove: {
         label: string,
-        confirm: { title: string, message: string, action: string } | null,
+        confirm: RemoveQuestion | null,
         run: () => void,
+        confirmed: (asked: RemoveQuestion) => RemoveQuestion | null,
     } | null,
 };
+
+// The question Remove from device asks, with the removal it is about.
+export type RemoveQuestion = { title: string, message: string, action: string, about: unknown };
 
 // The stream last played in the title, the player's rule's anchor
 // (episodePreload.resolvePreloadSource): on the details page the core's
@@ -638,6 +645,12 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
             running: runningDownloads,
         });
         const removeItem = removeMenuItem(removal);
+        const question = (confirm: { key: string, params: Record<string, unknown> }): RemoveQuestion => ({
+            title: String(t(confirm.key, confirm.params)),
+            message: String(t('REMOVE_CONFIRM_MESSAGE')),
+            action: String(t('REMOVE_CONFIRM_ACTION')),
+            about: removal,
+        });
         const removeAsk = removeConfirm(removal);
         const label = run?.label ?? labelOf(video);
         const progress: PreloadProgress | null = state.kind === 'running' || state.kind === 'failed' ?
@@ -673,11 +686,14 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
             remove: removal !== null && removeItem !== null ?
                 {
                     label: String(t(removeItem.key, removeItem.params)),
-                    confirm: removeAsk !== null ?
-                        { title: String(t(removeAsk.key, removeAsk.params)), message: String(t('REMOVE_CONFIRM_MESSAGE')), action: String(t('REMOVE_CONFIRM_ACTION')) }
-                        :
-                        null,
+                    confirm: removeAsk !== null ? question(removeAsk) : null,
                     run: () => remove(video, removal),
+                    confirmed: (asked: RemoveQuestion) => {
+                        const next = removalAfterAsking(asked.about, removal);
+                        if (next.kind === 'askAgain') return question(next.confirm);
+                        if (next.kind === 'run') remove(video, removal);
+                        return null;
+                    },
                 }
                 :
                 null,

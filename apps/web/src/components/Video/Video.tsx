@@ -26,7 +26,7 @@ import Image from 'rillio/components/Image';
 import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
 import PreloadRing, { type PreloadDetailsPlacement } from 'rillio/routes/Player/ControlBar/PreloadRing';
 import { StreamInfoModal } from 'rillio/routes/MetaDetails/StreamsList/StreamInfo';
-import type { EpisodePreloadRow } from 'rillio/routes/MetaDetails/VideosList/useEpisodePreload';
+import type { EpisodePreloadRow, RemoveQuestion } from 'rillio/routes/MetaDetails/VideosList/useEpisodePreload';
 import {
     ContextMenu,
     ContextMenuTrigger,
@@ -95,7 +95,7 @@ const Video: VideoType = ({
     // Media details (the stream info window) for the row's cached file.
     const [detailsOpen, setDetailsOpen] = useState(false);
     // The question before removing a whole pack (null: none open).
-    const [removeAsk, setRemoveAsk] = useState<{ title: string, message: string, action: string } | null>(null);
+    const [removeAsk, setRemoveAsk] = useState<RemoveQuestion | null>(null);
 
     const blurThumbnail = !!(profile.settings.hideSpoilers && season && episode && !watched);
 
@@ -399,9 +399,11 @@ const Video: VideoType = ({
                         <Button
                             className="bg-danger text-fg hover:brightness-110"
                             onClick={() => {
-                                setRemoveAsk(null);
-                                // What the row offers now (a poll may have changed it).
-                                preload?.remove?.run();
+                                // Runs what this question was about; when a poll
+                                // changed the removal meanwhile, the dialog asks
+                                // again with the new count (removalAfterAsking).
+                                const remove = preload?.remove ?? null;
+                                setRemoveAsk(remove !== null && removeAsk !== null ? remove.confirmed(removeAsk) : null);
                             }}
                         >
                             {removeAsk?.action}
