@@ -7,6 +7,10 @@ use crate::types::profile::UID;
 use crate::types::resource::MetaItem;
 use crate::types::streams::{StreamItemState, StreamsItem, SubtitleChoice};
 
+/// How many episodes back [`StreamsBucket::last_stream_item`] looks for the
+/// stream an episode continues from.
+const LAST_STREAM_WINDOW: usize = 30;
+
 #[derive(Default, Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamsItemKey {
@@ -41,7 +45,7 @@ impl StreamsBucket {
                 .iter()
                 .position(|video| video.id == video_id)
                 .and_then(|max_index| {
-                    meta_item.videos[max_index.saturating_sub(30)..=max_index]
+                    meta_item.videos[max_index.saturating_sub(LAST_STREAM_WINDOW)..=max_index]
                         .iter()
                         .rev()
                         .find_map(|video| {
@@ -52,6 +56,44 @@ impl StreamsBucket {
                         })
                 }),
         }
+    }
+
+    /// [`Self::last_stream_item`] for every video of `meta_item`, in its
+    /// order, in one pass over the videos (the per-video call is a search
+    /// per video, quadratic on a long-running show's thousand episodes).
+    pub fn last_stream_items(&self, meta_item: &MetaItem) -> Vec<Option<&StreamsItem>> {
+        let mut last: Option<(usize, &StreamsItem)> = None;
+        meta_item
+            .videos
+            .iter()
+            .enumerate()
+            .map(|(index, video)| {
+                if let Some(item) = self.items.get(&StreamsItemKey {
+                    meta_id: meta_item.preview.id.to_string(),
+                    video_id: video.id.to_string(),
+                }) {
+                    last = Some((index, item));
+                }
+                last.filter(|(at, _)| index - at <= LAST_STREAM_WINDOW)
+                    .map(|(_, item)| item)
+            })
+            .collect()
+    }
+
+    /// The stream the viewer played last anywhere in a title: its newest
+    /// item by `mtime` (loading a stream refreshes it, update_streams
+    /// `StreamLoaded`). The anchor of the episode list's Preload, which picks
+    /// the next stream as the player does for the next episode
+    /// (`next_stream_update`: the same addon, [`Stream::is_binge_match`]).
+    /// Unlike [`Self::last_stream_item`] it does not look for the nearest
+    /// earlier episode: the player continues from what is playing now.
+    ///
+    /// [`Stream::is_binge_match`]: crate::types::resource::Stream::is_binge_match
+    pub fn last_played_item(&self, meta_id: &str) -> Option<&StreamsItem> {
+        self.items
+            .values()
+            .filter(|item| item.meta_id == meta_id)
+            .max_by_key(|item| item.mtime)
     }
 
     /// The viewer's newest explicit subtitle and audio choices anywhere in a
@@ -231,6 +273,82 @@ mod tests {
         // Untouched: the audio choice is still the newest one, and the rest.
         assert_eq!(state.audio_language, Some("jpn".to_owned()));
         assert_eq!(state.playback_speed, Some(1.25));
+    }
+
+    #[test]
+    fn the_last_played_item_is_the_newest_of_the_title_whatever_the_episode() {
+        let mut other = item("tt2:1:1", 30, None);
+        other.0.meta_id = "tt2".to_owned();
+        other.1.meta_id = "tt2".to_owned();
+        let bucket = StreamsBucket {
+            uid: None,
+            items: [
+                item("tt1:1:3", 2, None),
+                item("tt1:1:1", 7, None),
+                item("tt1:1:2", 4, None),
+                // Newer, but another title.
+                other,
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let last = bucket.last_played_item("tt1").expect("an item of tt1");
+        assert_eq!(last.video_id, "tt1:1:1");
+        assert!(bucket.last_played_item("tt3").is_none());
+    }
+
+    #[test]
+    fn last_stream_items_is_last_stream_item_for_every_video_in_one_pass() {
+        use crate::types::resource::{MetaItem, MetaItemPreview, Video};
+        // 80 episodes; items on a few, spaced so some videos are more than
+        // 30 episodes past the last item (no item), some within.
+        let videos: Vec<Video> = (1..=80)
+            .map(|n| Video {
+                id: format!("tt1:1:{n}"),
+                ..Default::default()
+            })
+            .collect();
+        let meta_item = MetaItem {
+            preview: MetaItemPreview {
+                id: "tt1".to_owned(),
+                ..Default::default()
+            },
+            videos,
+        };
+        let bucket = StreamsBucket {
+            uid: None,
+            items: [
+                item("tt1:1:3", 0, None),
+                item("tt1:1:5", 1, None),
+                item("tt1:1:40", 2, None),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let one_pass = bucket.last_stream_items(&meta_item);
+        assert_eq!(one_pass.len(), meta_item.videos.len());
+        for (video, found) in meta_item.videos.iter().zip(one_pass.iter()) {
+            assert_eq!(
+                found.map(|item| &item.video_id),
+                bucket
+                    .last_stream_item(&video.id, &meta_item)
+                    .map(|item| &item.video_id),
+                "video {}",
+                video.id
+            );
+        }
+        // Spot checks: before any item, within 30, and past the window.
+        assert!(one_pass[1].is_none());
+        assert_eq!(
+            one_pass[34].map(|item| item.video_id.as_str()),
+            Some("tt1:1:5")
+        );
+        assert!(one_pass[35].is_none());
+        assert_eq!(
+            one_pass[69].map(|item| item.video_id.as_str()),
+            Some("tt1:1:40")
+        );
+        assert!(one_pass[70].is_none());
     }
 
     #[test]

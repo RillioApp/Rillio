@@ -405,6 +405,48 @@ pub(crate) struct DownloadBody {
     /// The stream's file. Absent when the stream carries no index, which is
     /// the same stream the player opens as `/{ih}/-1`.
     file_idx: Option<usize>,
+    /// The stream's `fileMustInclude` patterns, the player's `?f=`: a
+    /// season-pack stream with no index names its episode's file by them.
+    #[serde(default)]
+    file_must_include: Vec<String>,
+}
+
+/// The most `fileMustInclude` patterns one `/cache/download` takes. Each is
+/// tried against every file of the torrent (some as regexes), and a stream
+/// names its episode with one or two; a body past this is refused, never cut.
+pub(crate) const MAX_FILE_MUST_INCLUDE: usize = 16;
+
+/// `Err(reason)` when a body carries more selector patterns than
+/// [`MAX_FILE_MUST_INCLUDE`].
+fn check_file_must_include(file_must_include: &[String]) -> Result<(), String> {
+    if file_must_include.len() > MAX_FILE_MUST_INCLUDE {
+        return Err(format!(
+            "fileMustInclude has {} patterns, at most {MAX_FILE_MUST_INCLUDE} are accepted",
+            file_must_include.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The file a stream names, resolved in the player's order
+/// (stream.rs `resolve_index`, the URL the core builds for a torrent stream:
+/// `/{ih}/{fileIdx or -1}?f=...`): the first file a `fileMustInclude` pattern
+/// matches, else the index, else the `-1` guess (the largest media file).
+/// `None` when the index is past the end or the guess finds no media file.
+fn stream_file(
+    files: &[crate::types::File],
+    file_idx: Option<usize>,
+    file_must_include: &[String],
+) -> Option<usize> {
+    if !file_must_include.is_empty() {
+        if let Some(i) = crate::torrent::file_must_include(files, file_must_include) {
+            return Some(i);
+        }
+    }
+    match file_idx {
+        Some(i) => (i < files.len()).then_some(i),
+        None => usize::try_from(guess_file_idx(files)).ok(),
+    }
 }
 
 /// `POST /cache/download` - "download to cache": add-or-get the torrent, make
@@ -415,8 +457,9 @@ pub(crate) struct DownloadBody {
 /// (the player's "download" action and the next-episode preload) hand it a
 /// stream. With `fileIdx` that file joins the selection (a preload of the next
 /// episode of the pack being watched adds that episode and keeps the current
-/// one). Without it, the file is the one the player would open for that stream
-/// (`/{ih}/-1`, the largest media file). Fetching more of a torrent is the
+/// one). The file is the one the player would open for that stream
+/// ([`stream_file`]: its `fileMustInclude`, its index, else `/{ih}/-1`, the
+/// largest media file). Fetching more of a torrent is the
 /// Cache page's explicit per-file `/cache/select`. Answers
 /// `{ success: true, fileIdx }`, the index of that file.
 pub(crate) async fn download(
@@ -426,11 +469,20 @@ pub(crate) async fn download(
     if !is_valid_infohash(&body.info_hash) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if let Err(reason) = check_file_must_include(&body.file_must_include) {
+        tracing::warn!("cache/download {}: {reason}", body.info_hash);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
     let info_hash = body.info_hash.to_lowercase();
-    let stream_default = |files: &[crate::types::File]| usize::try_from(guess_file_idx(files)).ok();
+    let resolve = |files: &[crate::types::File]| stream_file(files, body.file_idx, &body.file_must_include);
+    // A plain index skips the file-list resolution on a fresh add, as a play does.
     let file = match body.file_idx {
-        Some(idx) => FileRef::Index(idx),
-        None => FileRef::Resolve(&stream_default),
+        Some(idx) if body.file_must_include.is_empty() => FileRef::Index(idx),
+        _ => FileRef::Resolve(&resolve),
     };
     // The request carries no trackers of the stream's own; a fresh add
     // announces to the defaults (and DHT).
@@ -458,6 +510,63 @@ pub(crate) async fn download(
     // caller that shows progress reads that file's stats (the next-episode
     // preload does) instead of guessing which file the engine chose.
     Json(serde_json::json!({ "success": true, "fileIdx": file_idx })).into_response()
+}
+
+#[cfg(test)]
+mod download_file_tests {
+    use super::{check_file_must_include, stream_file, DownloadBody, MAX_FILE_MUST_INCLUDE};
+
+    #[test]
+    fn selectors_past_the_cap_are_refused_with_the_reason() {
+        assert_eq!(MAX_FILE_MUST_INCLUDE, 16);
+        let at_cap = vec!["S01E02".to_owned(); MAX_FILE_MUST_INCLUDE];
+        assert!(check_file_must_include(&at_cap).is_ok());
+        assert!(check_file_must_include(&[]).is_ok());
+        let over = vec!["S01E02".to_owned(); MAX_FILE_MUST_INCLUDE + 1];
+        let error = check_file_must_include(&over).unwrap_err();
+        assert!(error.contains("17") && error.contains("16"), "{error}");
+    }
+
+    fn file(name: &str, len: u64) -> crate::types::File {
+        crate::types::File { name: name.to_owned(), path: name.to_owned(), length: len, offset: 0 }
+    }
+
+    /// A season pack, E03 the largest: the `/{ih}/-1` guess.
+    fn pack() -> Vec<crate::types::File> {
+        vec![file("Show.S01E01.mkv", 100), file("Show.S01E02.mkv", 100), file("Show.S01E03.mkv", 300)]
+    }
+
+    #[test]
+    fn a_pack_stream_with_no_index_gets_the_file_its_selector_names_as_the_player_does() {
+        assert_eq!(stream_file(&pack(), None, &["S01E02".to_owned()]), Some(1));
+        assert_eq!(stream_file(&pack(), None, &["/s01e02/i".to_owned()]), Some(1));
+    }
+
+    #[test]
+    fn the_selector_wins_over_the_index_and_a_selector_that_matches_nothing_falls_through() {
+        // The player's order (stream.rs resolve_index): `?f=` first, then the path's index.
+        assert_eq!(stream_file(&pack(), Some(0), &["S01E02".to_owned()]), Some(1));
+        assert_eq!(stream_file(&pack(), Some(0), &["S09E09".to_owned()]), Some(0));
+        assert_eq!(stream_file(&pack(), None, &["S09E09".to_owned()]), Some(2));
+    }
+
+    #[test]
+    fn no_selector_is_the_index_or_the_guess_and_an_index_past_the_end_names_nothing() {
+        assert_eq!(stream_file(&pack(), Some(1), &[]), Some(1));
+        assert_eq!(stream_file(&pack(), None, &[]), Some(2));
+        assert_eq!(stream_file(&pack(), Some(7), &[]), None);
+    }
+
+    #[test]
+    fn the_body_reads_the_selector_and_an_old_body_without_it_still_parses() {
+        let body: DownloadBody =
+            serde_json::from_str(r#"{"infoHash":"aa","fileMustInclude":["S01E02"]}"#).unwrap();
+        assert_eq!(body.file_must_include, vec!["S01E02".to_owned()]);
+        assert_eq!(body.file_idx, None);
+        let old: DownloadBody = serde_json::from_str(r#"{"infoHash":"aa","fileIdx":3}"#).unwrap();
+        assert!(old.file_must_include.is_empty());
+        assert_eq!(old.file_idx, Some(3));
+    }
 }
 
 #[derive(Deserialize)]

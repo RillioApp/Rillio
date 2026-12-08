@@ -40,6 +40,7 @@ import NextEpisodePreloadPrompt from './NextEpisodePreloadPrompt';
 import { useSkipSegments, activeSegment } from './skipIntro';
 import SkipPill from './SkipPill/SkipPill';
 import PromptStack, { PromptSlot, PROMPT_PANEL } from './PromptStack/PromptStack';
+import useRoomBesideDrawer from './PromptStack/useRoomBesideDrawer';
 import { pickAudioTrack } from './smartTracks';
 import useVideo from './useVideo';
 import useSubtitles from './useSubtitles';
@@ -54,6 +55,7 @@ import useMediaSession from './useMediaSession';
 
 const { trackLanguage, audioLanguageRecord, readAudioLanguage } = require('./subtitleChoice');
 const { stepVolume } = require('./volumeMax');
+const { promptPlacement, pressKeepsDrawer } = require('./PromptStack/promptPlacement');
 const { autoPlayLink, carryHistoryState } = require('rillio/common/episodeAutoPlay');
 
 // The Google Cast SDK loads globally via a script tag; it is untyped here.
@@ -151,9 +153,12 @@ const Player = () => {
     const menusOpen = React.useMemo(() => {
         return optionsMenuOpen || subtitlesMenuOpen || audioMenuOpen || speedMenuOpen || statisticsMenuOpen || sideDrawerOpen || nextVideoPopupOpen;
     }, [optionsMenuOpen, subtitlesMenuOpen, audioMenuOpen, speedMenuOpen, statisticsMenuOpen, sideDrawerOpen, nextVideoPopupOpen]);
-    // The panels that occupy the prompt region's corner. The up-next card is
-    // not one of them: it is a prompt in that region itself.
-    const cornerPanelOpen = optionsMenuOpen || subtitlesMenuOpen || audioMenuOpen || speedMenuOpen || statisticsMenuOpen || sideDrawerOpen;
+    // The menus that occupy the prompt region's corner. The up-next card is
+    // not one of them: it is a prompt in that region itself. The episode drawer
+    // is not either: the region moves beside it (promptPlacement.js).
+    const cornerMenuOpen = optionsMenuOpen || subtitlesMenuOpen || audioMenuOpen || speedMenuOpen || statisticsMenuOpen;
+    const roomBesideDrawer = useRoomBesideDrawer();
+    const promptRegionPlacement = promptPlacement({ cornerMenuOpen, drawerOpen: sideDrawerOpen, roomBesideDrawer });
 
     // Real blurred video behind the open panels: mpv renders in a native window
     // the WebView's backdrop-filter cannot see, so the shell snapshots the frame
@@ -546,7 +551,11 @@ const Player = () => {
             closeStatisticsMenu();
         }
 
-        closeSideDrawer();
+        // A press on a prompt beside the drawer (PromptStack) is about what
+        // was done in the drawer, so the drawer stays (pressKeepsDrawer).
+        if (!pressKeepsDrawer(event.target)) {
+            closeSideDrawer();
+        }
 
         // A click is user activity too: reveal the chrome and restart the 4s idle
         // countdown, exactly like mouse movement does (onContainerMouseMove). The
@@ -1272,12 +1281,13 @@ const Player = () => {
               * One region for every prompt in the bottom-right corner (see
               * PromptStack): it places them, orders them by urgency, lifts them
               * above the control bar with the chrome, and takes the toasts raised
-              * while the player is open. It steps aside while a corner menu or
-              * the episode drawer is open (they occupy the same corner).
+              * while the player is open. It steps aside while a corner menu is
+              * open (they occupy the same corner) and moves left of the open
+              * episode drawer, where the drawer's actions answer.
               */}
             <PromptStack
                 raised={!overlayHidden}
-                hidden={cornerPanelOpen}
+                placement={promptRegionPlacement}
                 onHoldChange={onPromptHoldChange}
             >
                 {/* Not gated on the chrome: the pill exists precisely for the
@@ -1356,6 +1366,8 @@ const Player = () => {
                                 metaItem={player.metaItem?.content}
                                 seriesInfo={player.seriesInfo as SeriesInfo}
                                 selected={player.selected?.streamRequest?.path?.id as string}
+                                playing={player.selected}
+                                nextEpisode={nextEpisodePreload.shared}
                             />
                             :
                             null

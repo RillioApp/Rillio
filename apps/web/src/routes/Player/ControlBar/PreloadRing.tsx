@@ -44,13 +44,25 @@ const { ringParts, detailsKeys } = require('../preloadStatus');
 const FILL_MS = 500;
 const FADE_MS = 600;
 
-type Props = {
-    progress: PreloadProgress | null,
-    // The next-episode button.
-    children: ReactElement,
+// Where the details box opens. The default is the player's (above the
+// next-episode button, clear of the seek bar); the episode list's row ring
+// opens it just above its small badge.
+export type PreloadDetailsPlacement = {
+    align: 'start' | 'center' | 'end',
+    sideOffset: number,
 };
 
-const PreloadRing = ({ progress, children }: Props) => {
+const PLAYER_PLACEMENT: PreloadDetailsPlacement = { align: 'start', sideOffset: DETAILS_SIDE_OFFSET };
+
+type Props = {
+    progress: PreloadProgress | null,
+    // The control it circles: the next-episode button, or the episode row's
+    // preload badge.
+    children: ReactElement,
+    placement?: PreloadDetailsPlacement,
+};
+
+const PreloadRing = ({ progress, children, placement = PLAYER_PLACEMENT }: Props) => {
     const { t } = useTranslation();
     if (progress === null || progress.status.phase === 'hidden') {
         return children;
@@ -88,7 +100,7 @@ const PreloadRing = ({ progress, children }: Props) => {
     const fading = parts.ring === 'complete-then-fade';
     return (
         <span className={'relative inline-flex'} data-preload-ring={status.phase}>
-            <Tooltip label={label} side={'top'} align={'start'} sideOffset={DETAILS_SIDE_OFFSET} collisionPadding={DETAILS_COLLISION_PADDING} delayDuration={150}>
+            <Tooltip label={label} side={'top'} align={placement.align} sideOffset={placement.sideOffset} collisionPadding={DETAILS_COLLISION_PADDING} delayDuration={150}>
                 {children}
             </Tooltip>
             <svg

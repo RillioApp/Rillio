@@ -146,7 +146,15 @@ const Tracks = ({ tracks, empty, more }: { tracks: Track[], empty: string, more:
 
 type OnRead = (key: string, record: any) => void;
 
-const StreamInfoModal = (
+// Only where the prober is (the desktop shell, not Android), and only for a
+// torrent stream (what it can open).
+export const canReadStreamInfo = (tauri: any, stream: any): boolean =>
+    tauri !== undefined && !/android/i.test(navigator.userAgent) && colourKey(stream) !== null;
+
+// The window itself, for a stream-like `{ infoHash, fileIdx, name?,
+// behaviorHints?, deepLinks?, onClick? }`: the streams page opens it from a
+// tile, the episode list's Media details for a cached or preloading file.
+export const StreamInfoModal = (
     { stream, open, onClose, onRead, tauri, serverUrl }:
     { stream: any, open: boolean, onClose: () => void, onRead: OnRead, tauri: any, serverUrl: string | null },
 ) => {
@@ -344,10 +352,7 @@ export const StreamInfoButton = (
         onOpenChange?.(false);
     }, [onOpenChange]);
     const heard = React.useCallback((key: string, record: any) => onRead?.(key, record), [onRead]);
-    // Only where the prober is (the desktop shell, not Android), and only for
-    // a torrent stream (what it can open).
-    const canRead = tauri !== undefined && !/android/i.test(navigator.userAgent) && colourKey(stream) !== null;
-    if (!canRead) return null;
+    if (!canReadStreamInfo(tauri, stream)) return null;
     return (
         <React.Fragment>
             <Tooltip label={LABEL}>

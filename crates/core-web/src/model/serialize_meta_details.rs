@@ -62,6 +62,25 @@ mod model {
         pub progress: Option<f64>,
         pub scheduled: bool,
         pub deep_links: VideoDeepLinks,
+        /// The torrent this title was last played from, at or before this
+        /// video: the infoHash of the StreamsBucket's `last_stream_item`, the
+        /// same stream `last_stream` below names once this video is the
+        /// selected one. The episode list's Preload ranks with it exactly as
+        /// the streams page does when Watch opens that episode (the web
+        /// ranking's continuity term), without loading the episode's streams
+        /// into this model. `None` when nothing was played yet or the last
+        /// stream is not a torrent.
+        pub last_stream_info_hash: Option<String>,
+    }
+    /// The stream this title was played with last, and where it came from.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BingeAnchor<'a> {
+        pub video_id: &'a String,
+        pub stream: &'a rillio_core::types::resource::Stream,
+        /// The addon that listed it (the player asks the same one for the
+        /// next episode's streams).
+        pub stream_transport_url: &'a Url,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -73,6 +92,12 @@ mod model {
         pub in_library: bool,
         pub watched: bool,
         pub deep_links: MetaItemDeepLinks,
+        /// The newest stream played in this title (StreamsBucket
+        /// `last_played_item`): the episode list's Preload picks another
+        /// episode's stream from it the way the player picks the next
+        /// episode's (the same addon, the binge match). `None` when nothing
+        /// of this title was played yet.
+        pub binge_anchor: Option<BingeAnchor<'a>>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -104,6 +129,18 @@ mod model {
         /// stream ranking prefers streams from the same torrent (a season
         /// pack needs no new swarm). `None` when nothing was played yet.
         pub last_stream: Option<&'a rillio_core::types::resource::Stream>,
+    }
+}
+
+/// A torrent stream's infoHash, lowercase hex as the stream serializes it;
+/// `None` for any other source.
+#[cfg(feature = "wasm")]
+fn torrent_info_hash(stream: &rillio_core::types::resource::Stream) -> Option<String> {
+    match &stream.source {
+        rillio_core::types::resource::StreamSource::Torrent { info_hash, .. } => {
+            Some(info_hash.iter().map(|byte| format!("{byte:02x}")).collect())
+        }
+        _ => None,
     }
 }
 
@@ -162,7 +199,8 @@ pub fn serialize_meta_details<E: Env + 'static>(
                         videos: meta_item
                             .videos
                             .iter()
-                            .map(|video| model::Video {
+                            .zip(ctx.streams.last_stream_items(meta_item))
+                            .map(|(video, last_stream_item)| model::Video {
                                 video,
                                 upcoming: meta_item.preview.behavior_hints.has_scheduled_videos
                                     && video.released > Some(E::now()),
@@ -187,6 +225,8 @@ pub fn serialize_meta_details<E: Env + 'static>(
                                     &ctx.profile.settings,
                                 ))
                                 .into_web_deep_links(),
+                                last_stream_info_hash: last_stream_item
+                                    .and_then(|item| torrent_info_hash(&item.stream)),
                             })
                             .collect::<Vec<_>>(),
                         trailer_streams: meta_item
@@ -219,6 +259,13 @@ pub fn serialize_meta_details<E: Env + 'static>(
                             .unwrap_or_default(),
                         deep_links: MetaItemDeepLinks::from((meta_item, request))
                             .into_web_deep_links(),
+                        binge_anchor: ctx.streams.last_played_item(&meta_item.preview.id).map(
+                            |item| model::BingeAnchor {
+                                video_id: &item.video_id,
+                                stream: &item.stream,
+                                stream_transport_url: &item.stream_transport_url,
+                            },
+                        ),
                     }),
                     ResourceLoadable {
                         content: Some(Loadable::Loading),
@@ -421,4 +468,62 @@ pub fn serialize_meta_details<E: Env + 'static>(
             .map(|item| &item.stream),
     })
     .expect("JsValue from model::MetaDetails")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model;
+    use rillio_core::{
+        deep_links::VideoDeepLinks,
+        types::resource::{Stream, Video},
+    };
+
+    // The web reads these by name (apps/web VideosList: lastStreamInfoHash on
+    // each video, bingeAnchor on the meta item); a rename here must fail a
+    // test, not the episode list's Preload in silence.
+    #[test]
+    fn the_preload_fields_serialize_under_the_names_the_web_reads() {
+        let video: Video = serde_json::from_value(serde_json::json!({ "id": "tt1:1:2" })).unwrap();
+        let serialized = serde_json::to_value(model::Video {
+            video: &video,
+            upcoming: false,
+            watched: false,
+            progress: None,
+            scheduled: false,
+            deep_links: VideoDeepLinks {
+                meta_details_videos: String::new(),
+                meta_details_streams: String::new(),
+                player: None,
+                external_player: None,
+            },
+            last_stream_info_hash: Some("ab".repeat(20)),
+        })
+        .unwrap();
+        assert_eq!(serialized["lastStreamInfoHash"], "ab".repeat(20));
+
+        let stream: Stream = serde_json::from_value(serde_json::json!({
+            "infoHash": "ab".repeat(20),
+            "fileIdx": 3,
+            "behaviorHints": { "bingeGroup": "addon|1080p" },
+        }))
+        .unwrap();
+        let video_id = "tt1:1:1".to_owned();
+        let transport_url: url::Url = "https://addon.example/manifest.json".parse().unwrap();
+        let anchor = serde_json::to_value(model::BingeAnchor {
+            video_id: &video_id,
+            stream: &stream,
+            stream_transport_url: &transport_url,
+        })
+        .unwrap();
+        assert_eq!(anchor["videoId"], "tt1:1:1");
+        assert_eq!(
+            anchor["streamTransportUrl"],
+            "https://addon.example/manifest.json"
+        );
+        assert_eq!(
+            anchor["stream"]["behaviorHints"]["bingeGroup"],
+            "addon|1080p"
+        );
+        assert_eq!(anchor["stream"]["infoHash"], "ab".repeat(20));
+    }
 }

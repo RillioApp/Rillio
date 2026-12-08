@@ -29,6 +29,11 @@ export type CachedStream = {
     // That file's bytes (the torrent's selection for a movie).
     downloaded: number,
     total: number,
+    // Its torrent is kept (pinned: a Preload, Keep on the Cached page).
+    pinned: boolean,
+    // A stream of the torrent that names no file provably plays this file
+    // (cachedEpisodeMatch: this title's file, and the engine's guess).
+    playsWithoutIndex: boolean,
     state: string,
     // Aimed at the viewed episode; builds the full player deep link.
     meta?: CacheMeta,
@@ -76,7 +81,8 @@ const { pollSequential } = require('./pollSequential') as {
     pollSequential: (load: (isCurrent: () => boolean) => Promise<void>, intervalMs: number) => () => void,
 };
 
-const POLL_MS = 3000;
+// The cache listing's cadence, the episode list's too (useEpisodePreload).
+export const POLL_MS = 3000;
 
 type Args = {
     metaId: string | null,

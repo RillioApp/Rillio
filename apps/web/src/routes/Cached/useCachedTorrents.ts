@@ -3,6 +3,7 @@ import { useProfile } from 'rillio/common';
 import useToast from 'rillio/common/Toast/useToast';
 import { notifyCacheChanged } from 'rillio/common/cacheEvents';
 import { serverFetch } from 'rillio/common/serverFetch';
+import useCacheRemove from 'rillio/common/useCacheRemove';
 import type { CacheMeta } from 'rillio/common/cacheMetadata';
 
 export type CacheEntry = {
@@ -212,6 +213,10 @@ const useCachedTorrents = () => {
             });
     }, [serverUrl, refresh, toast]);
 
+    // The delete itself is shared with the episode lists' Remove from device
+    // (common/useCacheRemove); the row hides at once and comes back if the
+    // server refused.
+    const removeFromCache = useCacheRemove();
     const remove = useCallback((infoHash: string) => {
         if (typeof serverUrl !== 'string') return;
         hidden.current.add(infoHash);
@@ -220,10 +225,12 @@ const useCachedTorrents = () => {
             :
             current
         );
-        mutate('cache/delete', { infoHash }, 'Could not delete this download', () => {
-            hidden.current.delete(infoHash);
+        mutationSeq.current += 1;
+        removeFromCache(infoHash).then((removed) => {
+            if (!removed) hidden.current.delete(infoHash);
+            refresh();
         });
-    }, [serverUrl, mutate]);
+    }, [serverUrl, removeFromCache, refresh]);
 
     return { entries, failed: error !== null, error, refresh, setPinned, setPaused, setFileSelected, remove, refetch, refetching };
 };

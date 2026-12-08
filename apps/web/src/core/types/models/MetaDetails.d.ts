@@ -2,6 +2,9 @@ type MetaItemMetaDetails = MetaItem & {
     inLibrary: boolean,
     watched: boolean,
     deepLinks: MetaItemDeepLinks,
+    // The newest stream played in this title and the addon that listed it
+    // (core StreamsBucket last_played_item); null when nothing was played.
+    bingeAnchor: { videoId: string, stream: Stream, streamTransportUrl: string } | null,
 };
 
 type MetaDetails = {

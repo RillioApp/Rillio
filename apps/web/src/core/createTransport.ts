@@ -90,12 +90,28 @@ const createTransport = (): CoreTransport => {
         return bridge.call(['decodeStream'], [stream]);
     };
 
+    // The player's next-episode rule (core Stream::is_binge_match, see
+    // crates/core-web binge_match): the index of the first candidate that
+    // continues `anchor`, or null.
+    const bingeMatch = (anchor: Stream, candidates: object[]): Promise<number | null> => {
+        return bridge.call(['bingeMatch'], [anchor, candidates]);
+    };
+
+    // An addon's streams for one video, fetched and read by the core as the
+    // streams page gets them, loaded into no model (crates/core-web
+    // addon_streams).
+    const addonStreams = (transportUrl: string, type: string, id: string): Promise<Stream[]> => {
+        return bridge.call(['addonStreams'], [transportUrl, type, id]);
+    };
+
     return {
         init,
         getState,
         dispatch,
         encodeStream,
         decodeStream,
+        bingeMatch,
+        addonStreams,
     };
 };
 

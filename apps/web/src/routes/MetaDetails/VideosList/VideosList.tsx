@@ -19,6 +19,7 @@ import { Switch } from 'rillio/components/ui/switch';
 import { cn } from 'rillio/components/ui/cn';
 import SeasonsBar from './SeasonsBar';
 import EpisodePicker from '../EpisodePicker';
+import useEpisodePreload from './useEpisodePreload';
 
 const emptyImage = require('/assets/images/empty.svg');
 
@@ -91,6 +92,18 @@ const VideosList = ({ className, metaItem, libraryItem, season, seasonOnSelect, 
     const seasonWatched = React.useMemo(() => {
         return videosForSeason.every((video) => video.watched);
     }, [videosForSeason]);
+
+    // Preload from a row's menu, and each row's cached / preloading state
+    // (useEpisodePreload; the rules in episodePreload.js).
+    const meta = metaItem && metaItem.content.type === 'Ready' ? metaItem.content.content : null;
+    const preloadOf = useEpisodePreload({
+        metaItem: meta,
+        metaTransportUrl: typeof metaItem?.addon?.transportUrl === 'string' ? metaItem.addon.transportUrl : null,
+        type: typeof meta?.type === 'string' ? meta.type : null,
+        videos: videosForSeason,
+        // The stream last played in the title (core StreamsBucket).
+        anchor: meta?.bingeAnchor ?? null,
+    });
 
     const videosContainerRef = React.useRef<HTMLDivElement>(null);
     const isMountedRef = React.useRef(false);
@@ -212,6 +225,7 @@ const VideosList = ({ className, metaItem, libraryItem, season, seasonOnSelect, 
                                             onSelect={saveScrollPosition}
                                             onMarkVideoAsWatched={onMarkVideoAsWatched}
                                             onMarkSeasonAsWatched={onMarkSeasonAsWatched}
+                                            preload={preloadOf(video)}
                                         />
                                     ))
                                 }

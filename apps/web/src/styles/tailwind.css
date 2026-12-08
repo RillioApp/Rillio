@@ -167,6 +167,12 @@
      * bar's right-hand icon cluster. */
     --player-chrome-clearance: 7.5rem;
 
+    /* The player's episode drawer width (SideDrawer). Hoisted because the
+     * prompt region (PromptStack) moves left of the open drawer and must clear
+     * exactly this width, and the room check for that (promptPlacement.js)
+     * reads it from the document. */
+    --player-drawer-width: 35rem;
+
     /* Nav glow - a hint of the pre-cinematic identity: the app's FORMER background
      * blue-black, falling from behind the nav into the pure-black page (see the
      * nav-glow layer in MainNavBars). Deliberately the old --color-bg value and not

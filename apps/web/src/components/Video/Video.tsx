@@ -14,13 +14,19 @@
  * so VideosList can compose it.
  */
 
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router';
-import { Film, Eye } from 'lucide-react';
+import { Film, Eye, Download, HardDrive, Archive } from 'lucide-react';
 import { cn } from 'rillio/components/ui/cn';
 import { Button } from 'rillio/components/ui/button';
+import { Tooltip } from 'rillio/components/ui/tooltip';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from 'rillio/components/ui/dialog';
 import Image from 'rillio/components/Image';
+import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
+import PreloadRing, { type PreloadDetailsPlacement } from 'rillio/routes/Player/ControlBar/PreloadRing';
+import { StreamInfoModal } from 'rillio/routes/MetaDetails/StreamsList/StreamInfo';
+import type { EpisodePreloadRow, RemoveQuestion } from 'rillio/routes/MetaDetails/VideosList/useEpisodePreload';
 import {
     ContextMenu,
     ContextMenuTrigger,
@@ -38,6 +44,10 @@ const VIDEO_ROW = 'mb-2';
 const VIDEO_SELECTED = 'animate-[video-selected-border_3s_ease-in-out_forwards]';
 const useProfile = require('rillio/common/useProfile');
 const { usePlatform } = require('rillio/common/Platform');
+
+// The row's preload badge: a small round slot the ring circles while the
+// download runs; its details box opens just above it.
+const ROW_RING_PLACEMENT: PreloadDetailsPlacement = { align: 'center', sideOffset: 4 };
 
 type Props = {
     className?: string;
@@ -62,20 +72,30 @@ type Props = {
     onSelect?: () => void;
     onMarkVideoAsWatched?: (video: { id?: string; released?: Date }, watched?: boolean) => void;
     onMarkSeasonAsWatched?: (season?: number, seasonWatched?: boolean) => void;
+    // The episode lists' Preload (useEpisodePreload; the details page and
+    // the player's episode drawer): the menu items, the Preloaded / On disk /
+    // preloading badge, Media details and Remove from device. Absent
+    // elsewhere, which then has none of them.
+    preload?: EpisodePreloadRow;
 };
 
 type VideoType = React.FC<Props> & { Placeholder?: typeof VideoPlaceholder };
 
 const Video: VideoType = ({
     className, id, title, thumbnail, season, episode, released, upcoming, watched, progress,
-    scheduled, seasonWatched, selected, deepLinks, inPlayer, onSelect, onMarkVideoAsWatched, onMarkSeasonAsWatched, ...props
+    scheduled, seasonWatched, selected, deepLinks, inPlayer, onSelect, onMarkVideoAsWatched, onMarkSeasonAsWatched, preload, ...props
 }) => {
     const { t } = useTranslation();
     const profile = useProfile();
     const navigate = useNavigate();
     const location = useLocation();
     const platform = usePlatform();
+    const tauri = useTauriApi();
     const rowRef = useRef<HTMLElement>(null);
+    // Media details (the stream info window) for the row's cached file.
+    const [detailsOpen, setDetailsOpen] = useState(false);
+    // The question before removing a whole pack (null: none open).
+    const [removeAsk, setRemoveAsk] = useState<RemoveQuestion | null>(null);
 
     const blurThumbnail = !!(profile.settings.hideSpoilers && season && episode && !watched);
 
@@ -229,6 +249,43 @@ const Video: VideoType = ({
                                             :
                                             null
                                     }
+                                    {
+                                        // Preloaded: the whole file is here and
+                                        // kept (accent: it is ready to play).
+                                        preload?.kind === 'preloaded' ?
+                                            <Tooltip label={
+                                                <div className="flex flex-col gap-0.5">
+                                                    <div className="font-semibold">{t('PRELOAD_MENU_DONE')}</div>
+                                                    <div className="text-fg-muted">{t('PRELOAD_READY_EXPLAIN')}</div>
+                                                </div>
+                                            }>
+                                                <span role="img" aria-label={t('PRELOAD_MENU_DONE')} data-episode-cache="preloaded" className="flex size-6 flex-none items-center justify-center text-accent">
+                                                    <HardDrive className="size-3.5" />
+                                                </span>
+                                            </Tooltip>
+                                            :
+                                            // On disk: its file is here but nobody
+                                            // kept it (an episode watched before),
+                                            // said quietly.
+                                            preload?.kind === 'onDisk' ?
+                                                <Tooltip label={t('PRELOAD_ON_DEVICE')}>
+                                                    <span role="img" aria-label={t('PRELOAD_ON_DEVICE')} data-episode-cache="onDisk" className="flex size-6 flex-none items-center justify-center text-fg-muted">
+                                                        <Archive className="size-3.5" />
+                                                    </span>
+                                                </Tooltip>
+                                                :
+                                                // Downloading (or a preload that failed):
+                                                // the player's preload ring around a
+                                                // download glyph, its details on hover.
+                                                preload?.progress ?
+                                                    <PreloadRing progress={preload.progress} placement={ROW_RING_PLACEMENT}>
+                                                        <span role="img" aria-label={preload.menuLabel} data-episode-cache={preload.kind} className="flex size-6 flex-none items-center justify-center text-fg-muted">
+                                                            <Download className="size-3.5" />
+                                                        </span>
+                                                    </PreloadRing>
+                                                    :
+                                                    null
+                                    }
                                 </div>
                             </div>
                         </div>
@@ -242,6 +299,46 @@ const Video: VideoType = ({
                         canChooseSource ?
                             <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={() => chooseSource()}>
                                 {t('EPISODE_CHOOSE_SOURCE')}
+                            </ContextMenuItem>
+                            :
+                            null
+                    }
+                    {
+                        // Disabled, it says what is already happening
+                        // (finding a source, the progress, Preloaded): a row
+                        // never starts a second download.
+                        preload ?
+                            <ContextMenuItem
+                                className="px-6 py-4 font-medium text-fg"
+                                disabled={preload.menuDisabled}
+                                data-episode-preload={preload.kind}
+                                onSelect={() => preload.start(() => chooseSource())}
+                            >
+                                {preload.menuLabel}
+                            </ContextMenuItem>
+                            :
+                            null
+                    }
+                    {
+                        preload?.details ?
+                            <ContextMenuItem className="px-6 py-4 font-medium text-fg" onSelect={() => setDetailsOpen(true)}>
+                                {t('PRELOAD_MEDIA_DETAILS')}
+                            </ContextMenuItem>
+                            :
+                            null
+                    }
+                    {
+                        // The Cached page's delete, for an episode on this
+                        // device (it says what else goes with a pack).
+                        // A removal that takes more than this episode (a
+                        // pack) asks first; one episode goes in one click.
+                        preload?.remove ?
+                            <ContextMenuItem
+                                className="px-6 py-4 font-medium text-fg"
+                                data-episode-remove=""
+                                onSelect={preload.remove.confirm !== null ? () => setRemoveAsk(preload.remove?.confirm ?? null) : preload.remove.run}
+                            >
+                                {preload.remove.label}
                             </ContextMenuItem>
                             :
                             null
@@ -271,6 +368,49 @@ const Video: VideoType = ({
                     :
                     null
             }
+            {
+                // The streams page's stream info window, for the cached file.
+                // Its Play plays that file (or, before the cache lists it, the
+                // row's Watch). What it reads goes to the colour store; no
+                // tile here shows a colour, so there is nothing else to update.
+                detailsOpen && preload?.details ?
+                    <StreamInfoModal
+                        stream={{ ...preload.details.stream, onClick: preload.details.play ?? play }}
+                        open={detailsOpen}
+                        onClose={() => setDetailsOpen(false)}
+                        onRead={() => undefined}
+                        tauri={tauri}
+                        serverUrl={typeof profile.settings.streamingServerUrl === 'string' ? profile.settings.streamingServerUrl : null}
+                    />
+                    :
+                    null
+            }
+            {/* Remove from device of a whole pack: the app's confirm (the kit Dialog). */}
+            <Dialog open={removeAsk !== null} onOpenChange={(open) => { if (!open) setRemoveAsk(null); }}>
+                <DialogContent className="max-w-md gap-6" data-episode-remove-confirm="">
+                    <DialogHeader>
+                        <DialogTitle>{removeAsk?.title}</DialogTitle>
+                        <DialogDescription>{removeAsk?.message}</DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button variant="ghost" className="bg-surface-hover text-fg hover:brightness-110" onClick={() => setRemoveAsk(null)}>
+                            {t('BUTTON_CANCEL')}
+                        </Button>
+                        <Button
+                            className="bg-danger text-fg hover:brightness-110"
+                            onClick={() => {
+                                // Runs what this question was about; when a poll
+                                // changed the removal meanwhile, the dialog asks
+                                // again with the new count (removalAfterAsking).
+                                const remove = preload?.remove ?? null;
+                                setRemoveAsk(remove !== null && removeAsk !== null ? remove.confirmed(removeAsk) : null);
+                            }}
+                        >
+                            {removeAsk?.action}
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
         </div>
     );
 };
