@@ -887,6 +887,29 @@ describe('removeAction: Remove from device', () => {
         expect(removeMenuItem(null)).toBe(null);
     });
 
+    // Review round 2 P3 (probe2 REMOVE): a pack with E01, E02 complete, E03
+    // complete but deselected, E04 selected with no bytes yet (a preload just
+    // starting).
+    const fourFiles = () => [0, 1, 2, 3].map((i) => ({
+        index: i, path: `S/Show.S01E0${i + 1}.mkv`, length: GB, downloaded: i === 3 ? 0 : GB, selected: i !== 2, video: true, sharedPieceBytes: 3 * 1024 * 1024,
+    }));
+    const e1 = { infoHash: PACK, fileIdx: 0, complete: true, pinned: true };
+
+    it('counts every other episode that goes: on the device, or selected (a download asked for, even at 0 bytes)', () => {
+        expect(removeAction({ videoId: `${SHOW}:1:1`, state: { kind: 'preloaded' }, all: [e1], filesByHash: { [PACK]: fourFiles() }, playing: null, running: [] }))
+            .toEqual({ infoHashes: [PACK], others: 3 });
+    });
+
+    it('is refused while a preload in the same download runs, never killing it silently', () => {
+        expect(removeAction({ videoId: `${SHOW}:1:1`, state: { kind: 'preloaded' }, all: [e1], filesByHash: { [PACK]: fourFiles() }, playing: null, running: [PACK.toUpperCase()] }))
+            .toEqual({ refuse: 'preloading' });
+        // A preload of another download changes nothing.
+        expect(removeAction({ videoId: `${SHOW}:1:1`, state: { kind: 'preloaded' }, all: [e1], filesByHash: { [PACK]: fourFiles() }, playing: null, running: [SINGLE] }))
+            .toEqual({ infoHashes: [PACK], others: 3 });
+        const en = require('../../../packages/translations/en-US.json');
+        expect(typeof en.REMOVE_REFUSED_PRELOADING).toBe('string');
+    });
+
     it('asks first only when the removal takes more than this episode, naming how many go (review round 2 P2-2)', () => {
         // One episode: one click, as on the Cached page.
         expect(removeConfirm({ infoHashes: [SINGLE], others: 0 })).toBe(null);

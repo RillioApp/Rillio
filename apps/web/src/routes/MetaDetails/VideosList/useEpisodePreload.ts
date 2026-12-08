@@ -585,18 +585,21 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
             .catch((error: unknown) => console.error('useEpisodePreload: building the player link failed for', offer.infoHash, error));
     };
 
-    // Remove from device: the Cached page's delete (useCacheRemove: no
-    // confirmation, a failure said in a toast), of every download holding
-    // the episode; the row clears at once and the next poll confirms (a
-    // refused delete comes back with it). Never the episode playing now, nor
-    // its download.
+    // Remove from device: the Cached page's delete (useCacheRemove: a failure
+    // said in a toast), of every download holding the episode, asked first
+    // when it takes more than this episode (the row's confirm); the row
+    // clears at once and the next poll confirms (a refused delete comes back
+    // with it). Never the episode playing now, nor its download, nor a
+    // download a preload is still fetching.
     const removeFromCache = useCacheRemove();
-    const remove = (video: EpisodeVideo, action: { refuse: 'playing' | 'sameDownload' } | { infoHashes: string[], others: number }) => {
+    const remove = (video: EpisodeVideo, action: { refuse: 'playing' | 'sameDownload' | 'preloading' } | { infoHashes: string[], others: number }) => {
         if ('refuse' in action) {
+            const why = { playing: 'REMOVE_REFUSED_PLAYING', sameDownload: 'REMOVE_REFUSED_SAME_DOWNLOAD', preloading: 'REMOVE_REFUSED_PRELOADING' }[action.refuse];
+            if (why === undefined) throw new Error(`useEpisodePreload: unknown removal refusal ${action.refuse}`);
             toast.show({
                 type: 'error',
                 title: t('REMOVE_REFUSED_TOAST', { episode: labelOf(video) }),
-                message: t(action.refuse === 'playing' ? 'REMOVE_REFUSED_PLAYING' : 'REMOVE_REFUSED_SAME_DOWNLOAD'),
+                message: t(why),
                 timeout: PRELOAD_NOTICE_MS,
             });
             return;
@@ -609,6 +612,20 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
         action.infoHashes.forEach((infoHash) => { removeFromCache(infoHash); });
     };
 
+    // The downloads a preload is fetching now (a row running: this list's,
+    // the player's next-episode preload, a pinned file still downloading),
+    // which Remove from device refuses to cut short.
+    const runningDownloads: string[] = [];
+    for (const video of videos) {
+        const { run, offer, state } = stateOf(video);
+        if (state.kind !== 'running') continue;
+        const infoHash = run?.infoHash ?? offer?.infoHash;
+        if (typeof infoHash === 'string') runningDownloads.push(infoHash);
+    }
+    if (nextEpisode !== null && nextEpisode.run !== null && !isSettled(describePreload(nextEpisode.run, nextEpisode.stats))) {
+        runningDownloads.push(nextEpisode.run.infoHash);
+    }
+
     return (video: EpisodeVideo): EpisodePreloadRow => {
         const { run, offer, state } = stateOf(video);
         const item = menuItem(state);
@@ -618,6 +635,7 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
             all: offers[video.id]?.all ?? [],
             filesByHash: cache.filesByHash,
             playing,
+            running: runningDownloads,
         });
         const removeItem = removeMenuItem(removal);
         const removeAsk = removeConfirm(removal);

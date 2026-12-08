@@ -511,25 +511,27 @@ const episodeNeedsRecord = (entries, infoHash, metaId) => {
  *
  * all: the row's cached files (episodeCacheOffers' `all`); filesByHash: the
  * listed files of those downloads; playing: the episode playing now and its
- * download ({ videoId, infoHash }; the player's drawer), null elsewhere.
+ * download ({ videoId, infoHash }; the player's drawer), null elsewhere;
+ * running: the downloads a preload is fetching now (this list's, the
+ * player's next-episode preload, any pinned file still downloading).
  * Returns null (no item: nothing of it on the device, or still
- * downloading), { refuse: 'playing' | 'sameDownload' } (it, or its
- * download, is playing now), or { infoHashes, others }: `others` counts the
- * other videos those downloads hold on the device, which go with it (a
- * season pack is one download).
+ * downloading), { refuse: 'playing' | 'sameDownload' | 'preloading' } (it,
+ * or its download, is playing now, or a preload in its download runs: it is
+ * never stopped silently), or { infoHashes, others }: `others` counts the
+ * other videos that go with it (a season pack is one download): those on
+ * the device, and those selected (asked for, even with no bytes yet).
  */
-const removeAction = ({ videoId, state, all, filesByHash, playing }) => {
+const removeAction = ({ videoId, state, all, filesByHash, playing, running = [] }) => {
     if (state.kind !== 'preloaded' && state.kind !== 'onDisk') return null;
     const infoHashes = [...new Set(all.map((offer) => offer.infoHash))];
     if (infoHashes.length === 0) return null;
+    const inThese = (infoHash) => typeof infoHash === 'string' && infoHashes.some((mine) => mine.toLowerCase() === infoHash.toLowerCase());
     if (playing && playing.videoId === videoId) return { refuse: 'playing' };
-    if (playing && typeof playing.infoHash === 'string' &&
-        infoHashes.some((infoHash) => infoHash.toLowerCase() === playing.infoHash.toLowerCase())) {
-        return { refuse: 'sameDownload' };
-    }
+    if (playing && inThese(playing.infoHash)) return { refuse: 'sameDownload' };
+    if (running.some(inThese)) return { refuse: 'preloading' };
     const mine = new Set(all.map((offer) => `${offer.infoHash}/${offer.fileIdx}`));
     const others = infoHashes.reduce((count, infoHash) => count + (filesByHash[infoHash] ?? [])
-        .filter((file) => file.video === true && onDisk(file) && !mine.has(`${infoHash}/${file.index}`))
+        .filter((file) => file.video === true && (file.selected === true || onDisk(file)) && !mine.has(`${infoHash}/${file.index}`))
         .length, 0);
     return { infoHashes, others };
 };
