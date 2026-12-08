@@ -121,8 +121,8 @@ pub fn words(text: &str, languages: &[&str]) -> usize {
     count
 }
 
-/// One token of a text, and whether a lone hyphen joins it to the one
-/// before ("uh-huh": "huh" is), which is what makes the parts of an answer
+/// One token of a text, and whether a lone hyphen (or an en dash, "uh–huh")
+/// joins it to the one before ("uh-huh": "huh" is), which is what makes the parts of an answer
 /// one ("Uh, uh." and "Uh. Huh?" are hesitations, review round 4 P3).
 struct Token {
     text: String,
@@ -146,7 +146,7 @@ fn tokens(text: &str) -> Vec<Token> {
             && chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
         if c.is_alphanumeric() || inner_apostrophe {
             if current.is_empty() {
-                hyphened = !out.is_empty() && matches!(between.as_str(), "-" | "\u{2010}" | "\u{2011}");
+                hyphened = !out.is_empty() && matches!(between.as_str(), "-" | "\u{2010}" | "\u{2011}" | "\u{2013}");
                 between.clear();
             }
             current.push(c);

@@ -2441,7 +2441,7 @@ mod tests {
         for text in ["Uh, uh.", "Uh. Huh?", "Mm, hmm.", "Uh uh", "Uh huh."] {
             assert_eq!(words(text, &["English"]), 0, "{text:?}");
         }
-        for text in ["Uhhuh.", "Uh\u{2010}huh.", "Oh, uh-huh."] {
+        for text in ["Uhhuh.", "Uh\u{2010}huh.", "Uh\u{2013}huh.", "Oh, uh-huh."] {
             assert_eq!(words(text, &["English"]), 1, "{text:?}");
         }
     }
