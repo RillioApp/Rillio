@@ -30,6 +30,11 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Each language's fillers, by the recognizer's language name, as written
 /// (they are normalized like the text when read, see [`normalize`]).
+///
+/// ANY CHANGE to these lists, [`ANSWERS`] or [`CANTONESE_WORDS`], or to how
+/// they are matched, changes the `filler` mark saved with every sentence:
+/// bump `SEGMENTATION` in transcribe.rs with it, or transcripts saved
+/// before keep the old marks.
 const FILLERS: &[(&str, &str)] = &[
     ("English", "uh um er erm hm mm ah oh eh huh ha hah heh hehe aw ow ugh phew whoa wow sh psst pfft tsk hmph argh ahem"),
     (
@@ -37,7 +42,7 @@ const FILLERS: &[(&str, &str)] = &[
         "あ え お う ん うん はあ ふう へえ ほう わあ うわ うわあ は ひ ふ へ ほ ひい きゃ ぎゃ えっと えと あの まあ あはは えへへ うふふ ちっ くっ ぐっ ふん",
     ),
     ("Chinese", "嗯 啊 哦 噢 喔 呃 额 額 唉 哎 欸 诶 誒 嘿 哈 呵 哼 哇 呀 咦 唔 呣 哟 喲 嘻 呜 嗚"),
-    // Not 唔: in Cantonese it is "not".
+    // Not 唔 ([`CANTONESE_WORDS`]).
     ("Cantonese", "嗯 啊 吖 哦 喔 噢 哎 唉 欸 誒 诶 嘿 哈 呵 哼 哇 嘩 哗 咦 呀 呜 嗚"),
     ("Korean", "아 어 에 오 우 음 응 으 흠 흐음 헉 와 우와 하 하아 허 흥 휴 후 에이 아이고 어머"),
     ("Spanish", "eh ah oh ay uf hm mm ja je uy"),
@@ -49,34 +54,43 @@ const FILLERS: &[(&str, &str)] = &[
 ];
 
 /// Answers that sound like fillers but say yes, no or so-so: always words
-/// (review of rule 2 P2-1), matched as written (no held letter read as one:
-/// "ええ" is yes where "え" is a gasp), a hyphen between the parts of one
-/// ("uh-huh" is the tokens "uh" "huh"). 응 and うん stay fillers: Michael
-/// named both as such (rule 2: "嗯, うん, 응").
+/// (review of rule 2 P2-1), a hyphen between the parts of one ("uh-huh" is
+/// the tokens "uh" "huh"). Matched as written ([`as_answer`]): a held
+/// letter is the same answer in Latin and Cyrillic ("Mm-hmmm", "Угуу"),
+/// never in kana ("ええ" is yes where "えええ" is "え" held, a gasp). 응 and
+/// うん stay fillers: Michael named both as such (rule 2: "嗯, うん, 응").
 const ANSWERS: &[(&str, &str)] = &[
     ("English", "uh-huh uh-uh mm-hmm mm-hm mhm mhmm mmhmm"),
     ("Japanese", "ええ ううん まあまあ"),
     ("Russian", "ага угу"),
 ];
 
+/// Han fillers in Chinese that are words in Cantonese: 唔 is "not". Never a
+/// filler when Cantonese is among the languages a text is read in (review
+/// round 2 P3: read with Cantonese and Chinese, the Chinese list made it one).
+const CANTONESE_WORDS: &[&str] = &["唔"];
+
 /// How many lexical units `text` holds, heard in `languages` (the model's
 /// names: each one's fillers and answers apply; none, or none with a list:
-/// no fillers are taken out). A token all in Han is read with the Chinese
-/// fillers too (a "嗯" the model wrote in a Japanese line), unless one of
-/// the languages is Cantonese, whose list leaves out 唔 ("not").
+/// no fillers are taken out but in Han). A token all in Han is always read
+/// with the Chinese fillers too (a "嗯" the model wrote in a Japanese line,
+/// or in a line it named no language for), but for [`CANTONESE_WORDS`] when
+/// Cantonese is among the languages. A token of nothing but marks of length
+/// and breath ("ーー", "ッ") is a filler.
 pub fn words(text: &str, languages: &[&str]) -> usize {
     let list = |table: &[(&str, &str)], language: &str| -> Vec<String> {
         table.iter().filter(|(name, _)| name.eq_ignore_ascii_case(language)).flat_map(|(_, list)| list.split_whitespace().map(str::to_owned)).collect()
     };
-    let fillers: Vec<String> = languages.iter().flat_map(|language| list(FILLERS, language)).map(|f| normalize(&f)).collect();
     let cantonese = languages.iter().any(|language| language.eq_ignore_ascii_case("Cantonese"));
-    let han_fillers: Vec<String> = if cantonese { fillers.clone() } else { fillers.iter().cloned().chain(list(FILLERS, "Chinese").iter().map(|f| normalize(f))).collect() };
-    let answers: Vec<Vec<String>> = languages.iter().flat_map(|language| list(ANSWERS, language)).map(|a| a.split('-').map(as_written).collect()).collect();
+    let words_here: Vec<String> = if cantonese { CANTONESE_WORDS.iter().map(|w| normalize(w)).collect() } else { Vec::new() };
+    let fillers: Vec<String> = languages.iter().flat_map(|language| list(FILLERS, language)).map(|f| normalize(&f)).filter(|f| !words_here.contains(f)).collect();
+    let han_fillers: Vec<String> = fillers.iter().cloned().chain(list(FILLERS, "Chinese").iter().map(|f| normalize(f))).filter(|f| !words_here.contains(f)).collect();
+    let answers: Vec<Vec<String>> = languages.iter().flat_map(|language| list(ANSWERS, language)).map(|a| a.split('-').map(as_answer).collect()).collect();
     let tokens = tokens(&text.nfkc().collect::<String>());
     let mut count = 0;
     let mut i = 0;
     while i < tokens.len() {
-        let answer = answers.iter().find(|parts| tokens.len() - i >= parts.len() && parts.iter().zip(&tokens[i..]).all(|(part, token)| *part == as_written(token)));
+        let answer = answers.iter().find(|parts| tokens.len() - i >= parts.len() && parts.iter().zip(&tokens[i..]).all(|(part, token)| *part == as_answer(token)));
         if let Some(parts) = answer {
             count += 1;
             i += parts.len();
@@ -134,6 +148,19 @@ fn as_written(token: &str) -> String {
         .collect()
 }
 
+/// A token or an answer's part as compared for [`ANSWERS`]: [`as_written`],
+/// and in Latin or Cyrillic a held letter once ("hmmm" is "hm", "угуу" is
+/// "угу"; "mmhmm" and "mhm" then read alike, both answers). Kana stay as
+/// written.
+fn as_answer(token: &str) -> String {
+    let mut chars: Vec<char> = as_written(token).chars().collect();
+    let alphabetic = chars.iter().all(|&c| c.is_ascii_alphabetic() || matches!(c, '\u{00C0}'..='\u{024F}' | '\u{0400}'..='\u{04FF}'));
+    if alphabetic {
+        chars.dedup();
+    }
+    chars.into_iter().collect()
+}
+
 /// A token as a sound: [`as_written`], small kana as full, without
 /// long-vowel marks, tildes or small tsu.
 fn light(token: &str) -> String {
@@ -161,10 +188,11 @@ fn normalize(token: &str) -> String {
 
 /// Whether a normalized token is a filler: one of `fillers`, once or over
 /// again ("haha", "うんうん"); when `mixed` (a token all in Han), also
-/// several different ones back to back ("啊哈").
+/// several different ones back to back ("啊哈"). Nothing left once
+/// normalized ("ーー", "っ": marks of length and breath alone) is one too.
 fn is_filler(token: &str, fillers: &[String], mixed: bool) -> bool {
     if token.is_empty() {
-        return false;
+        return true;
     }
     if !mixed {
         return fillers.iter().any(|f| !f.is_empty() && token.len() % f.len() == 0 && token.as_bytes().chunks(f.len()).all(|c| c == f.as_bytes()));

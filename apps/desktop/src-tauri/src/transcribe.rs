@@ -100,9 +100,12 @@ const DETECT_REGIONS: usize = 5;
 /// and onsets, laid out by the web (3 saved cues already held for reading
 /// time, without onsets). 6: on a tagged track a grunt in another language
 /// is heard in the tag's (4 saved "嗯。" over an English track), and each
-/// sentence says whether it is fillers alone and its language (5 never
+/// sentence says whether it is fillers alone and its language. 7: a locked
+/// language no longer forces words into regions heard as nothing, and the
+/// filler marks changed (唔 with Cantonese, held answers, marks alone);
+/// any change to fillers.rs's lists needs a bump like it (5 and 6 never
 /// shipped).
-const SEGMENTATION: u32 = 6;
+const SEGMENTATION: u32 = 7;
 /// A chunk whose decode failed (torrent region not downloaded yet) is retried
 /// after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -1454,8 +1457,9 @@ fn join_text(into: &mut String, next: &str) {
 /// The sentences of what one region was heard to say, in video time
 /// (`span_ms`: where the region's bins count from), each marked with
 /// `language`, the one it was heard in (the model's name; sent as its ISO
-/// code), and when it is fillers alone in it (none named: every token counts
-/// as a word, see [`crate::fillers::words`]).
+/// code), and when it is fillers alone in it (see [`crate::fillers::words`]:
+/// none named, only a token all in Han can be a filler, by the Chinese
+/// list, and one of nothing but marks of length or breath).
 fn region_sentences(text: &str, region: &Region, span_ms: i64, language: Option<&str>) -> Vec<Sentence> {
     let onsets: Vec<i64> = region.onsets.iter().map(|&b| span_ms + bin_ms(b)).collect();
     let mut lines = sentences_of(text, span_ms + bin_ms(region.speech.0), span_ms + bin_ms(region.speech.1), &onsets);
@@ -2180,6 +2184,12 @@ mod tests {
                 assert!(words(text, &[language]) >= 1, "{text:?} in {language} counted no word");
             }
         }
+        // Review round 2 P3: 唔 is "not" when Cantonese is among the
+        // languages, whatever else is (the track's Chinese, the named
+        // Cantonese); a filler in Chinese alone.
+        assert_eq!(words("唔。", &["Cantonese", "Chinese"]), 1);
+        assert_eq!(words("唔。", &["Chinese", "Cantonese"]), 1);
+        assert_eq!(words("唔。", &["Chinese"]), 0);
         // Laughs and cries said over again, by name.
         for (text, language) in [("あはは", "Japanese"), ("えへへ", "Japanese"), ("うふふ", "Japanese"), ("うわあああ！", "Japanese"), ("하아...", "Korean"), ("HAHAHA!", "English")] {
             assert_eq!(words(text, &[language]), 0, "{text:?} in {language}");
@@ -2209,6 +2219,12 @@ mod tests {
         }
         assert_eq!(words("응.", &["Korean"]), 0);
         assert_eq!(words("うん。", &["Japanese"]), 0);
+        // Review round 2 P3: a held letter in a Latin or Cyrillic answer is
+        // the answer; a held kana is not ("えええ" is え held, a gasp).
+        for (text, language) in [("Mm-hmmm.", "English"), ("Uh-huhh.", "English"), ("Mhmm.", "English"), ("Mmmhmm.", "English"), ("Угуу.", "Russian"), ("Агаа!", "Russian")] {
+            assert_eq!(words(text, &[language]), 1, "{text:?} in {language}");
+        }
+        assert_eq!(words("えええ。", &["Japanese"]), 0);
     }
 
     /// Review of rule 2, P2-2 and P3: small kana read as their full size, a
@@ -2239,6 +2255,12 @@ mod tests {
             ("후...", "Korean"),
         ] {
             assert_eq!(words(text, &[language]), 0, "{text:?} in {language}");
+        }
+        // Review round 2 P3: a token of nothing but marks of length and
+        // breath is a filler, in any language or none.
+        for text in ["ーー", "っ", "ッ！", "〜〜"] {
+            assert_eq!(words(text, &["Japanese"]), 0, "{text:?}");
+            assert_eq!(words(text, &[]), 0, "{text:?} with no language");
         }
     }
 
