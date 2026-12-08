@@ -366,10 +366,14 @@ impl Inner {
     /// P2): a correct language, voted or tagged, is not weighed again on
     /// every stretch of another language in the film (a 4-minute scene in
     /// French cost an English film its lock for about 14 minutes). The
-    /// price: a wrong vote whose language runs on for its 4 samples after
-    /// the lock (an opening of about 4 minutes or more in it) is confirmed
-    /// too, as a mislabelled tag is not overruled when its first samples
-    /// hold it.
+    /// trial is spaced from the lock ([`Inner::vote`]), so its samples come
+    /// at the lock + 60, 120, 180 and 240 s at the earliest, and a vote is
+    /// confirmed 240 s after its lock at the earliest. The price: a wrong
+    /// vote whose language runs on past that (an opening of about 4
+    /// minutes, the vote's few seconds plus 240 s, or more in it) is
+    /// confirmed too, as a mislabelled tag is not overruled when its first
+    /// samples hold it. A shorter wrong opening holds at most 3 samples for
+    /// it, and the real language overrules it at about the lock + 420 s.
     fn heard(&mut self, heard: &asr::Heard, at_ms: i64) {
         // Only a region with words in a language it names is evidence: an
         // unnamed "♪" filled trial slots that never counted against the tag
@@ -389,7 +393,7 @@ impl Inner {
                 }
                 self.sampled_ms.push(at_ms);
             }
-            self.vote(name);
+            self.vote(name, at_ms);
             return;
         };
         if !self.trial_open() || !spaced {
@@ -466,8 +470,20 @@ impl Inner {
     /// a tie) and is the prior, on a trial like a tag's that runs until it
     /// confirms it ([`Inner::heard`]): sampled after the vote's samples,
     /// confirmed or overruled only by regions for or against it spanning
-    /// `TAG_OVERRULE_SPAN_MS`.
-    fn vote(&mut self, name: String) {
+    /// `TAG_OVERRULE_SPAN_MS`. The vote that locks (at `at_ms` of media
+    /// time) is the first point the trial's samples are spaced from (review
+    /// round 7 P3-2): before the first lock no vote is spaced, and the
+    /// trial's first sample then came seconds after it, so a wrong opening
+    /// confirmed itself about 3.5 minutes in.
+    ///
+    /// A vote after an overrule is taken from samples spaced like the
+    /// trial's: when `TAG_OVERRULED_AT` of its `DETECT_REGIONS` are for the
+    /// winner they span `TAG_OVERRULE_SPAN_MS`, the evidence that confirms
+    /// a vote, and the lock is confirmed at once. Without it, a film in two
+    /// languages in 5-minute stretches never confirmed either (each lock
+    /// came mid-stretch, with under 240 s of it left) and was overruled 18
+    /// times in 3 hours.
+    fn vote(&mut self, name: String, at_ms: i64) {
         if self.language.is_some() {
             return;
         }
@@ -482,11 +498,15 @@ impl Inner {
                 best = Some(vote);
             }
         }
+        let spaced_for = self.overruled.is_some() && best.is_some_and(|b| count(b) >= TAG_OVERRULED_AT);
         self.language = best.cloned();
         self.prior = self.language.clone();
-        self.prior_trial = PriorTrial::Vote;
+        self.prior_trial = if spaced_for { PriorTrial::Confirmed } else { PriorTrial::Vote };
         self.trial.clear();
-        tracing::info!("transcribe: spoken language {:?} from {:?}, the prior on trial", self.language, self.votes);
+        if !self.sampled_ms.contains(&at_ms) {
+            self.sampled_ms.push(at_ms);
+        }
+        tracing::info!("transcribe: spoken language {:?} from {:?}, the prior {:?}", self.language, self.votes, self.prior_trial);
     }
 }
 
@@ -1849,13 +1869,13 @@ mod tests {
     fn the_language_is_voted_then_locked() {
         let mut inner = Inner::default();
         for name in ["English", "German", "English", "English"] {
-            inner.vote(name.into());
+            inner.vote(name.into(), 0);
             assert_eq!(inner.language, None);
         }
-        inner.vote("German".into());
+        inner.vote("German".into(), 0);
         assert_eq!(inner.language.as_deref(), Some("English"));
         assert_eq!(inner.language_code().as_deref(), Some("en"));
-        inner.vote("German".into());
+        inner.vote("German".into(), 0);
         assert_eq!(inner.language.as_deref(), Some("English"), "locked");
     }
 
@@ -2238,7 +2258,10 @@ mod tests {
     /// (round 6): no change of language for any stretch length, one overrule
     /// and 300 s unlocked with 4-minute stretches (the vote then locks the
     /// same language again), none otherwise; the never-closing window of
-    /// round 5 overruled 11 times with them, 3300 s unlocked.
+    /// round 5 overruled 11 times with them, 3300 s unlocked. Round 7, the
+    /// trial spaced from the lock: one overrule (300 s unlocked) with 4- and
+    /// with 5-minute stretches, none otherwise; without the re-vote's own
+    /// confirmation (see [`Inner::vote`]), 18 with 5-minute ones.
     #[test]
     fn a_bilingual_film_does_not_flip_flop_the_vote() {
         let film_ms: i64 = 3 * 3_600_000;
@@ -2319,6 +2342,47 @@ mod tests {
         let mut resumed = Inner::default();
         resumed.restore(serde_json::from_value(older).unwrap());
         assert_eq!(resumed.prior_trial, PriorTrial::Vote, "saved before it was kept: not confirmed");
+    }
+
+    /// Review round 7 P3-2: the vote's lock is the first point its trial is
+    /// spaced from, so its first sample comes `TAG_TRIAL_STEP_MS` after the
+    /// lock and confirming it takes the 4th, 4 steps (240 s) after it. A
+    /// wrong opening of 3.5 minutes (210 s, locked at 20 s) no longer
+    /// confirms itself: English then overrules it, and the vote locks
+    /// English, confirmed by its own spaced samples. A language heard
+    /// throughout is confirmed 240 s after its lock, not before.
+    #[test]
+    fn a_vote_is_confirmed_four_steps_after_its_lock() {
+        let mut inner = Inner::default();
+        let opening_ms = 210_000;
+        let mut at = 0;
+        let mut locked_at = None;
+        while at < opening_ms {
+            inner.heard(&said("Japanese"), at);
+            if inner.language.is_some() && locked_at.is_none() {
+                locked_at = Some(at);
+            }
+            at += 5_000;
+        }
+        assert_eq!(inner.prior_trial, PriorTrial::Vote, "a {opening_ms} ms opening confirmed itself (locked at {locked_at:?})");
+        while inner.language.as_deref() != Some("English") {
+            assert!(at <= opening_ms + 3 * TAG_OVERRULE_SPAN_MS, "English not locked by {at} ms");
+            inner.heard(&said("English"), at);
+            at += 5_000;
+        }
+        assert_eq!(inner.prior_trial, PriorTrial::Confirmed, "the vote after the overrule, all spaced samples for English, confirms it");
+        let mut inner = Inner::default();
+        let mut at = 0;
+        while inner.language.is_none() {
+            inner.heard(&said("English"), at);
+            at += 5_000;
+        }
+        let locked_at = at - 5_000;
+        while inner.prior_trial == PriorTrial::Vote {
+            inner.heard(&said("English"), at);
+            at += 5_000;
+        }
+        assert!(at - 5_000 - locked_at >= 4 * TAG_TRIAL_STEP_MS, "confirmed at {} ms, locked at {locked_at} ms", at - 5_000);
     }
 
     /// Review round 2 P3: the language each sentence is sent with is the
@@ -2883,7 +2947,7 @@ mod tests {
         assert!(first.spawn);
         inner.done.insert(0, vec![seg(0, 1000, "Buongiorno.")]);
         for _ in 0..DETECT_REGIONS {
-            inner.vote("Italian".into());
+            inner.vote("Italian".into(), 0);
         }
         assert_eq!(inner.language.as_deref(), Some("Italian"));
         inner.votes.push("Italian".into());
