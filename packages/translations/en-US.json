@@ -2093,6 +2093,7 @@
 	"REMOVE_REFUSED_PLAYING": "It is playing now.",
 	"REMOVE_REFUSED_SAME_DOWNLOAD": "The episode playing now is in the same download.",
 	"REMOVE_REFUSED_PRELOADING": "A preload in the same download is still running. Try again once it is done.",
+	"REMOVE_REFUSED_OPEN_CACHE": "Open Cache",
 	"REMOVE_CONFIRM_TITLE": "Remove {{count}} episodes in this download?",
 	"REMOVE_CONFIRM_MESSAGE": "They are one download, so they leave this device together. You can preload them again later.",
 	"REMOVE_CONFIRM_ACTION": "Remove",

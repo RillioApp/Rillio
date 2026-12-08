@@ -941,6 +941,20 @@ describe('removeAction: Remove from device', () => {
         for (const key of ['REMOVE_CONFIRM_MESSAGE', 'REMOVE_CONFIRM_ACTION', 'BUTTON_CANCEL']) expect(typeof en[key]).toBe('string');
     });
 
+    // Review round 3: a pinned file that never finishes keeps its download
+    // "preloading" forever, so the refusal alone is a dead end. Its toast
+    // offers the Cache page, where the download can be stopped or deleted.
+    it('a refusal over a running preload offers the Cache page as the way out', () => {
+        const { removeRefusal } = require('../src/routes/MetaDetails/VideosList/episodePreload');
+        expect(removeRefusal('preloading')).toEqual({ messageKey: 'REMOVE_REFUSED_PRELOADING', openCache: true });
+        // Playing: it ends on its own when playback does.
+        expect(removeRefusal('playing')).toEqual({ messageKey: 'REMOVE_REFUSED_PLAYING', openCache: false });
+        expect(removeRefusal('sameDownload')).toEqual({ messageKey: 'REMOVE_REFUSED_SAME_DOWNLOAD', openCache: false });
+        expect(() => removeRefusal('other')).toThrow(/unknown removal refusal/);
+        const en = require('../../../packages/translations/en-US.json');
+        expect(en.REMOVE_REFUSED_OPEN_CACHE).toBe('Open Cache');
+    });
+
     // Review round 3: the dialog said "Remove 3 episodes" and Confirm then ran
     // whatever the row offered by then. What was agreed to is what runs; a
     // change in between is asked again.

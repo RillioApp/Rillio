@@ -27,6 +27,7 @@ import { useProfile, useToast } from 'rillio/common';
 import useCacheDownload from 'rillio/common/useCacheDownload';
 import useCacheRemove from 'rillio/common/useCacheRemove';
 import { serverFetch } from 'rillio/common/serverFetch';
+import { openModal } from 'rillio/common/modalEvents';
 import type { CacheMeta } from 'rillio/common/cacheMetadata';
 import recordPreload from './recordPreload';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
@@ -42,7 +43,7 @@ import { POLL_MS } from '../StreamsList/useCachedStreams';
 const {
     resolvePreloadSource, listedStream, watchingFor, episodeOnDevice, entriesToList, watchRanker,
     episodeCacheOffers, rowState, menuItem, canStartPreload, detailsFile,
-    preloadPlan, sharedRun, episodeEvidence, episodeCacheMeta, removeAction, removeMenuItem, removeConfirm, removalAfterAsking, withoutDownloads,
+    preloadPlan, sharedRun, episodeEvidence, episodeCacheMeta, removeAction, removeMenuItem, removeConfirm, removalAfterAsking, removeRefusal, withoutDownloads,
 } = require('./episodePreload');
 const { tiedEntries } = require('../StreamsList/cachedEpisodeMatch');
 const { pollSequential } = require('../StreamsList/pollSequential') as {
@@ -601,13 +602,13 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
     const removeFromCache = useCacheRemove();
     const remove = (video: EpisodeVideo, action: { refuse: 'playing' | 'sameDownload' | 'preloading' } | { infoHashes: string[], others: number }) => {
         if ('refuse' in action) {
-            const why = { playing: 'REMOVE_REFUSED_PLAYING', sameDownload: 'REMOVE_REFUSED_SAME_DOWNLOAD', preloading: 'REMOVE_REFUSED_PRELOADING' }[action.refuse];
-            if (why === undefined) throw new Error(`useEpisodePreload: unknown removal refusal ${action.refuse}`);
+            const refusal = removeRefusal(action.refuse);
             toast.show({
                 type: 'error',
                 title: t('REMOVE_REFUSED_TOAST', { episode: labelOf(video) }),
-                message: t(why),
+                message: t(refusal.messageKey),
                 timeout: PRELOAD_NOTICE_MS,
+                ...(refusal.openCache ? { action: { label: t('REMOVE_REFUSED_OPEN_CACHE'), onSelect: () => openModal('cached') } } : {}),
             });
             return;
         }

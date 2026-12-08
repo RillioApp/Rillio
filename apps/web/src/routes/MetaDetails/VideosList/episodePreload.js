@@ -554,6 +554,24 @@ const removeConfirm = (action) => (action !== null && typeof action.others === '
     null);
 
 /**
+ * The toast for a refused Remove from device: why, and whether it offers the
+ * Cache page. A refusal over a running preload can last forever (a pinned
+ * file that never finishes keeps its download fetching), so its toast opens
+ * the Cache page, where that download can be stopped or deleted; one over the
+ * episode playing ends when playback does.
+ */
+const REMOVE_REFUSALS = Object.freeze({
+    playing: { messageKey: 'REMOVE_REFUSED_PLAYING', openCache: false },
+    sameDownload: { messageKey: 'REMOVE_REFUSED_SAME_DOWNLOAD', openCache: false },
+    preloading: { messageKey: 'REMOVE_REFUSED_PRELOADING', openCache: true },
+});
+const removeRefusal = (refuse) => {
+    const refusal = Object.prototype.hasOwnProperty.call(REMOVE_REFUSALS, refuse) ? REMOVE_REFUSALS[refuse] : undefined;
+    if (refusal === undefined) throw new Error(`removeRefusal: unknown removal refusal ${String(refuse)}`);
+    return { ...refusal };
+};
+
+/**
  * What Confirm in the remove dialog does: `asked` is the removeAction answer
  * the question was about, `current` the row's answer now (a poll may have
  * changed it while the dialog was open). The same downloads and the same
@@ -644,6 +662,7 @@ module.exports = {
     removeMenuItem,
     removeConfirm,
     removalAfterAsking,
+    removeRefusal,
     withoutDownloads,
     menuItem,
     detailsFile,
