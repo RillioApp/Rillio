@@ -87,9 +87,12 @@ const LONGEST_HANG_MS = 1500;
  * holds something else the voice detector kept (music, noise): the
  * sentence's parts are split and timed inside that time from the span's
  * start, though never short of the word said where speech last resumes in
- * it (`onsets`, SHORTEST_WORD_MS), so a short line in a long span is one
- * cue, not fragments spread over the music. An estimate, like all timing
- * inside a span, until word-level timing exists.
+ * it (`onsets`, SHORTEST_WORD_MS). So a short line whose saying time, and
+ * the time up to its last onset, fit a cue's 7 s is one cue, not fragments
+ * spread over the music; one whose last onset is further in is still split
+ * there (Tomb Raider 18:37.92, あったぞ。 with onsets up to 9.6 s into an
+ * 11.4 s span: あった / ぞ。). An estimate, like all timing inside a span,
+ * until word-level timing exists.
  *
  * It does NOT end the sentence's speech: the last part stays up to the
  * span's end (layoutSentence). Michael on 0.1.56: "now sometimes they

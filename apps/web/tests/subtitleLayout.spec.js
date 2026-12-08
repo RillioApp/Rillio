@@ -314,26 +314,36 @@ describe('subtitle layout: durations', () => {
         // start and the cue left at 3:43.78, before it was said.
         const [cue] = lay([sentence(220780, 225800, 'そんな。', [], false, 'ja')], {}, { language: 'ja' });
         expect(cue.endMs).toBe(225800 + 500);
-        // 18:37.92, あったぞ。 ("Here it is.", official 18:48.42-18:49.73):
-        // said at the end of an 11.4 s span; its last cue left at 18:48.33.
-        const onsets = [1120100, 1120300, 1120680, 1121340, 1121940, 1122540, 1123180, 1123760, 1124420, 1126260, 1127500];
-        const cues = lay([sentence(1117920, 1129280, 'あったぞ。', onsets, false, 'ja')], {}, { language: 'ja' });
-        expect(cues[cues.length - 1].endMs).toBeGreaterThanOrEqual(1129280 + 500);
-        expectWithinLimits(cues, { chars: 16 });
     });
 
-    it('never ends a line before its span, wherever speech resumes in it', () => {
-        // Review round 2: the trim cut cues while the voice was still going.
-        // Speech resumed 5 s in: still speech there, and the span goes on.
-        const [resumed] = lay([sentence(10000, 21400, 'Yeah.', [15000])]);
-        expect(resumed.endMs).toBe(10000 + MAX_CUE_MS);
-        // Tomb Raider, 透明な世界に。: speech resumes 5.8 s into a 6.1 s span.
-        const [japanese] = lay([sentence(1311830, 1317950, '透明な世界に。', [1316250, 1316710, 1317630])], {}, { language: 'ja' });
-        expect(japanese.endMs).toBe(1317950 + 500);
-        // Review round 3: 哇！ (Tomb Raider, speech resuming 2.94 s into a
-        // 5 s span) once ended on its onset with only the lead-out.
-        const [wow] = lay([sentence(0, 5000, '哇！', [2940])], {}, { language: 'ja' });
-        expect(wow.endMs).toBe(5000 + 500);
+    it('a short line leaves at its span\'s end, the same with or without places speech resumes in it', () => {
+        // Review rounds 2 and 3: the trim once ended cues on or near the last
+        // onset while the voice went on. The out-time no longer depends on
+        // the onsets at all: it is the span's end and the lead-out, within 7 s.
+        const cases = [
+            // Speech resumes 5 s into an 11.4 s span: up the 7 s a cue may be.
+            [sentence(10000, 21400, 'Yeah.', [15000]), 'en', 10000 + MAX_CUE_MS],
+            // Tomb Raider, 透明な世界に。: speech resumes 5.8 s into a 6.1 s span.
+            [sentence(1311830, 1317950, '透明な世界に。', [1316250, 1316710, 1317630]), 'ja', 1317950 + 500],
+            // Tomb Raider, 哇！: speech resumes 2.94 s into a 5 s span.
+            [sentence(0, 5000, '哇！', [2940]), 'ja', 5000 + 500],
+        ];
+        for (const [heard, language, endMs] of cases) {
+            const [withOnsets] = lay([heard], {}, { language });
+            const [without] = lay([{ ...heard, onsets: [] }], {}, { language });
+            expect([withOnsets.endMs, without.endMs]).toEqual([endMs, endMs]);
+        }
+    });
+
+    it('starts the part said where speech last resumes there, at the end of a span the trim splits', () => {
+        // SHORTEST_WORD_MS: the trim keeps the time the parts are split for
+        // that long past the last onset, so a part can start at it. Without
+        // it, 急げ。 (said where speech resumes, 12.75 s in) would start at
+        // its share of the characters, 2.1 s before it is said.
+        const text = 'ここから出ないと間に合わない。急げ。';
+        const cues = lay([sentence(0, 14000, text, [12750])], {}, { language: 'ja' });
+        expect(cues[cues.length - 1]).toEqual({ startMs: 12750, endMs: 14500, text: '急げ。' });
+        expectWithinLimits(cues, { chars: 16 });
     });
 
     it('splits a Japanese span for the slowest Japanese delivery measured, not a scaled Latin one', () => {
