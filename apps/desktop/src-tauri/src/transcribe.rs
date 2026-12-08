@@ -884,25 +884,32 @@ struct Stats {
 ///
 /// 7 is the measured gap between the model's wrong languages and its
 /// genuine ones (NeuraWeave, E:\ml-tools\aligner\attention-timing-results.md
-/// R2.6, on this pipeline's own regions of both replays and 480 Common Voice
-/// clips): its language sureness is saturated, a wrong language on a region
-/// with no voice reaches at most +7.8 (90th percentile +6.4), a genuine
-/// other language sits at a median of +15.6 (10th percentile +10.1); its
-/// nearest measured arm, 7.1, lets 1 of 78 wrong switches through and holds
-/// 13 of 480 genuine ones (2.7%) in the track's language. The former bar,
-/// odds of 100 (ln 4.61), let 28 of 78 through. On the replays (E:\ml-tools\rillio-rule2,
-/// threshold.txt), 7 against ln 100: on Tomb Raider (Japanese) "开。" at
-/// 6.23 (said: "Follow me."), "난초" at 4.78, "Yeah." at 4.61 and the
-/// opening song misheard as Korean at 5.65 are heard in Japanese, and no
-/// line said in another language is lost (two mishearings, "아, 그래 나게."
-/// at 8.53 and "에? 소래와." at 8.71, still stand); Sintel (English) has no
-/// line with words that stands at either. On Common Voice under an English
-/// prior (STATUS.md, ai-subs-track-truth; cv_threshold.txt there): English
-/// clips standing against it 1 of 60 at both, Japanese clips standing 51 of
-/// 55 (54 at ln 100; their log-odds over English: least 6.55, 10th
-/// percentile 7.43, median 12.30). The one-pass score gives the same
-/// log-odds as the teacher-forced " Name<asr_text>" within 0.001 on all 55
-/// clips named other than English (review 0.1.55 P2-2, 2026-12-07).
+/// R2.6, on this pipeline's own regions of both replays and 264 Common Voice
+/// clips, each heard under two tags: 480 clip-and-tag pairs in another
+/// language than the tag's): its language sureness is saturated, a wrong
+/// language on a region with no voice reaches at most +7.8 (90th percentile
+/// +6.4), a genuine other language sits at a median of +15.6 (10th
+/// percentile +10.1); its nearest measured arm, 7.1, lets 1 of 78 wrong
+/// switches through and holds 13 of the 480 genuine pairs (2.7%) in the
+/// track's language. The former bar, odds of 100 (ln 4.61), let 28 of 78
+/// through. On the replays (E:\ml-tools\rillio-rule2, threshold.txt), 7
+/// against ln 100: on Tomb Raider (Japanese) "开。" at 6.23 (said: "Follow
+/// me."), "난초" at 4.78, "Yeah." at 4.61 and the opening song misheard as
+/// Korean at 5.65 are heard in Japanese; two mishearings, "아, 그래 나게."
+/// at 8.53 and "에? 소래와." at 8.71, still stand. Neither film has a line
+/// said in another language, so the replays cannot show what 7 costs.
+///
+/// The cost, measured on Common Voice under an English prior (STATUS.md,
+/// ai-subs-track-truth; E:\ml-tools\rillio-rule2\cv_threshold.txt): of 55
+/// real Japanese lines, 51 stand at 7 against 54 at ln 100 (their log-odds
+/// over English: least 6.55, 10th percentile 7.43, median 12.30), so 3 of 55
+/// (5.5%) more are heard again in English, and forced English on Japanese
+/// speech is junk (E:\ml-tools\rillio-xlate: English on only 24% of a
+/// Japanese episode's dialogue regions, "Sundae, you." of a sung line).
+/// English clips standing against the prior: 1 of 60 at both. The one-pass
+/// score gives the same log-odds as the teacher-forced " Name<asr_text>"
+/// within 0.001 on all 55 clips named other than English (review 0.1.55
+/// P2-2, 2026-12-07).
 const OTHER_LANGUAGE_LOG_ODDS: f64 = 7.0;
 
 /// A tag's trial ([`Inner::heard`]): `TAG_TRIAL_REGIONS` text regions heard
