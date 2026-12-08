@@ -250,12 +250,6 @@ const PromptStack = ({ raised, placement, onHoldChange, children }: Props) => {
                     data-prompt-stack={''}
                     // inert: hidden prompts take no focus and no clicks.
                     {...(hidden ? INERT : {})}
-                    // A press on a prompt beside the open drawer leaves the
-                    // drawer open (Player's container mousedown closes it
-                    // otherwise): the prompt answers what was done in it.
-                    onMouseDown={(event) => {
-                        (event.nativeEvent as any).promptRegionPress = true;
-                    }}
                     className={cn(
                         'pointer-events-none absolute z-0 flex flex-col items-end justify-end',
                         placement === 'besideDrawer' ? BESIDE_DRAWER : IN_CORNER,

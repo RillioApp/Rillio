@@ -55,7 +55,7 @@ import useMediaSession from './useMediaSession';
 
 const { trackLanguage, audioLanguageRecord, readAudioLanguage } = require('./subtitleChoice');
 const { stepVolume } = require('./volumeMax');
-const { promptPlacement } = require('./PromptStack/promptPlacement');
+const { promptPlacement, pressKeepsDrawer } = require('./PromptStack/promptPlacement');
 const { autoPlayLink, carryHistoryState } = require('rillio/common/episodeAutoPlay');
 
 // The Google Cast SDK loads globally via a script tag; it is untyped here.
@@ -552,8 +552,8 @@ const Player = () => {
         }
 
         // A press on a prompt beside the drawer (PromptStack) is about what
-        // was done in the drawer, so the drawer stays.
-        if (!(event.nativeEvent as any).promptRegionPress) {
+        // was done in the drawer, so the drawer stays (pressKeepsDrawer).
+        if (!pressKeepsDrawer(event.target)) {
             closeSideDrawer();
         }
 

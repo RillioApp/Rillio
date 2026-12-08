@@ -38,4 +38,18 @@ const roomBesideDrawerQuery = (drawerWidth) => {
     return `(min-width: calc(${drawerWidth.trim()} + 2rem + 22rem + 4rem))`;
 };
 
-module.exports = { promptPlacement, roomBesideDrawerQuery };
+// The prompt region's element (PromptStack's column).
+const PROMPT_REGION_SELECTOR = '[data-prompt-stack]';
+
+// Whether a press leaves the open drawer open: a press on a prompt beside the
+// drawer is about what was done in it (a drawer action's toast, or a prompt
+// the viewer answers without leaving the list). Judged by where the press
+// landed in the DOM: the player's own prompts render through React portals,
+// so React's tree (where the column's handlers would see them) does not hold
+// them, but the DOM does, inside the column.
+const pressKeepsDrawer = (target) => {
+    return target !== null && typeof target === 'object' && typeof target.closest === 'function' &&
+        target.closest(PROMPT_REGION_SELECTOR) !== null;
+};
+
+module.exports = { promptPlacement, roomBesideDrawerQuery, pressKeepsDrawer, PROMPT_REGION_SELECTOR };

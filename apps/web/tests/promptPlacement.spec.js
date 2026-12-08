@@ -26,6 +26,30 @@ describe('promptPlacement', () => {
     });
 });
 
+// Review round 3: the player's own prompts (skip, up next, the Preload
+// offer) render through React portals, so a React onMouseDown on the column
+// never saw them and a press on one closed the drawer. The DOM is the truth:
+// a portal's content sits inside the column's element, so the press is
+// judged by where its target is in the DOM.
+describe('pressKeepsDrawer', () => {
+    const { pressKeepsDrawer, PROMPT_REGION_SELECTOR } = require('../src/routes/Player/PromptStack/promptPlacement');
+    // A DOM element as far as closest() goes: its ancestors' selectors.
+    const element = (...ancestors) => ({ closest: (selector) => (ancestors.includes(selector) ? {} : null) });
+
+    it('keeps the drawer for a press anywhere inside the prompt region, portaled prompts included', () => {
+        expect(pressKeepsDrawer(element(PROMPT_REGION_SELECTOR))).toBe(true);
+    });
+
+    it('closes it for a press on the film or the chrome', () => {
+        expect(pressKeepsDrawer(element())).toBe(false);
+    });
+
+    it('treats a target that is not an element (a text node, the document) as outside', () => {
+        expect(pressKeepsDrawer(null)).toBe(false);
+        expect(pressKeepsDrawer({})).toBe(false);
+    });
+});
+
 describe('roomBesideDrawerQuery', () => {
     it('asks for the drawer, the gap to it, one toast card and the column\'s left inset', () => {
         expect(roomBesideDrawerQuery('35rem')).toBe('(min-width: calc(35rem + 2rem + 22rem + 4rem))');
