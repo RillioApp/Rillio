@@ -28,8 +28,11 @@
 //   the next cue is closed to two frames (standards-research.md 5.1
 //   Lead-out, 5.2 Step 4). The parts of one sentence so cover its speech.
 // - a speech span far longer than its text could take to say (music the
-//   voice detector kept) is trimmed to the slowest speech first, never
-//   before the place speech last resumes in it.
+//   voice detector kept) is split and its parts timed as if the text took
+//   at most the slowest speech, never less than up to the place speech last
+//   resumes in it; but its last cue stays up to the span's own end: where in
+//   the span the words are is not known, and a cue never leaves while its
+//   speech may still be going.
 // - CJK text is broken at guessed word edges (no word segmenter): a run of
 //   hiragana can still break inside a word (standards-research.md 5.2).
 //
@@ -82,9 +85,26 @@ const LONGEST_HANG_MS = 1500;
  * The slowest a sentence is said, per script, in that script's characters a
  * second (widthOf). A speech span longer than its text takes at this rate
  * holds something else the voice detector kept (music, noise): the
- * sentence's speech is taken to end there, though never before the word
- * said where speech last resumes in it (`onsets`, SHORTEST_WORD_MS). An
- * estimate, like all timing inside a span, until word-level timing exists.
+ * sentence's parts are split and timed inside that time from the span's
+ * start, though never short of the word said where speech last resumes in
+ * it (`onsets`, SHORTEST_WORD_MS), so a short line in a long span is one
+ * cue, not fragments spread over the music. An estimate, like all timing
+ * inside a span, until word-level timing exists.
+ *
+ * It does NOT end the sentence's speech: the last part stays up to the
+ * span's end (layoutSentence). Michael on 0.1.56: "now sometimes they
+ * disappear before a sentence was finished". Where in a span the words are
+ * is not known: the other sound is before them as often as after (0.1.55,
+ * Tomb Raider: 41 cues began on music or noise, 20 held on after the voice
+ * at the region's end, docs/subtitles/timing-findings-0155.md). Ending the
+ * speech here cut 11 of Tomb Raider's 359 cues more than 200 ms before
+ * their span's end, 5 of them with the dialogue stem still voiced 300 ms+
+ * after the cue left; in そんな。 and あったぞ。 the line itself was said
+ * after its cue had gone (measured 2026-12-08: this layout over the two
+ * films' replayed sentences, against the dialogue references below). Holding to the
+ * span's end (within 7 s and 1.5 s past it) costs 2 cues up over 1.5 s
+ * after the voice (17 to 19) and 7 s more on screen without voice over the
+ * 22-minute episode; Sintel is unchanged.
  *
  * Measured, not guessed (review round 2: the earlier 5 Latin, a third of
  * conversational English, cut 19 of Sintel's 61 sentences and 25 of Tomb
@@ -103,15 +123,17 @@ const LONGEST_HANG_MS = 1500;
  *   does), rounded down to 1.6.
  * - Chinese, Korean: not measured; provisionally the Latin 2 scaled by
  *   their reading scale, like their reading speed.
- * At these the trim cuts 14 of the 388 voiced sentences, 5 of them 100 ms
- * or more before their voice ends.
+ * At these the time they allow ends before the voice in 14 of the 388
+ * voiced sentences, 5 of them by 100 ms or more (which is why it no longer
+ * ends a cue).
  */
 const SLOWEST_SPEECH_CPS = Object.freeze({ latin: 2, japanese: 1.6, chinese: 2 * 11 / 20, korean: 2 * 11 / 20 });
 /**
  * The time a word said at a place speech resumes (an onset) takes, at the
- * least: the trim keeps the speech span this long past the last onset, so
- * that word is up before its lead-out starts (review round 3: 哇！ ended on
- * its onset and had only the lead-out). Measured on the same two films:
+ * least: the trim keeps the time its parts are split for this long past the
+ * last onset, so a part can start there (review round 3: 哇！ ended on its
+ * onset and had only the lead-out, back when the trim also ended the
+ * speech). Measured on the same two films:
  * the sentences of one word (Latin) or at most three letters (Japanese)
  * the dialogue audio confirms as voiced, 52 of them, take 330 ms from their
  * start to their last voiced moment at the 10th percentile (median 650; the
@@ -549,6 +571,8 @@ const layoutSentence = (input, settings, language, fit) => {
     // Trimmed here, not in the shell: the span is the voice detector's
     // evidence and is stored as heard; how long a text can take to say is a
     // display estimate, and changing it must not need recognition again.
+    // The trimmed `endMs` splits and times the parts; the last part's speech
+    // still ends at `heardEndMs` (SLOWEST_SPEECH_CPS).
     const longestSayMs = Math.round(sentence.width(0, sentence.tokens.length) / SLOWEST_SPEECH_CPS[scriptName] * 1000);
     const heardEndMs = Math.max(input.endMs, startMs);
     // Speech resuming inside the span is speech: never trimmed before the
@@ -604,7 +628,9 @@ const layoutSentence = (input, settings, language, fit) => {
         const text = part.lines.join('\n');
         return {
             startMs: starts[k],
-            speechEndMs: k + 1 < parts.length ? starts[k + 1] : Math.max(endMs, starts[k]),
+            // The last part's speech ends where the span does: the words may
+            // be anywhere in it, so the cue does not leave before it ends.
+            speechEndMs: k + 1 < parts.length ? starts[k + 1] : Math.max(endMs, heardEndMs, starts[k]),
             text,
             width: widthOf(text, script.cjk),
             cps,

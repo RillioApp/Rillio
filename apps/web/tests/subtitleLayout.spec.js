@@ -295,43 +295,57 @@ describe('subtitle layout: CJK words and scripts', () => {
 });
 
 describe('subtitle layout: durations', () => {
-    it('a 5-character line in an 11 s music-filled region is up while it could be said, not 11 s', () => {
+    it('a 5-character line in an 11 s music-filled region is one cue, up 7 s, not 11 s', () => {
         // The region's span is far longer than "Yeah." takes to say (5
-        // characters at the slowest speech, 2 a second: 2.5 s), so its speech
-        // is taken to end 2.5 s in, and the line leaves 500 ms after that.
+        // characters at the slowest speech, 2 a second: 2.5 s): it is one
+        // cue, not fragments spread over the music. Where in the span it was
+        // said is not known, so it stays as long as a cue may (Michael on
+        // 0.1.55: a 5-character line up for 11.4 s).
         const cues = lay([sentence(10000, 21400, 'Yeah.')]);
-        expect(cues).toEqual([{ startMs: 10000, endMs: 13000, text: 'Yeah.' }]);
+        expect(cues).toEqual([{ startMs: 10000, endMs: 10000 + MAX_CUE_MS, text: 'Yeah.' }]);
     });
 
-    it('never trims a span before the place speech last resumes in it', () => {
+    it('a line whose words come at the end of its span is still up when they are said', () => {
+        // Michael on 0.1.56: "now sometimes they disappear before a sentence
+        // was finished". Tomb Raider King 3:40.78, そんな。: the voice
+        // detector heard 5 s of sound, and the line is said at its end (the
+        // official "Impossible..." starts at 3:44.92; the dialogue stem is
+        // voiced up to 3:45.80). The trim took the word to sit at the span's
+        // start and the cue left at 3:43.78, before it was said.
+        const [cue] = lay([sentence(220780, 225800, 'そんな。', [], false, 'ja')], {}, { language: 'ja' });
+        expect(cue.endMs).toBe(225800 + 500);
+        // 18:37.92, あったぞ。 ("Here it is.", official 18:48.42-18:49.73):
+        // said at the end of an 11.4 s span; its last cue left at 18:48.33.
+        const onsets = [1120100, 1120300, 1120680, 1121340, 1121940, 1122540, 1123180, 1123760, 1124420, 1126260, 1127500];
+        const cues = lay([sentence(1117920, 1129280, 'あったぞ。', onsets, false, 'ja')], {}, { language: 'ja' });
+        expect(cues[cues.length - 1].endMs).toBeGreaterThanOrEqual(1129280 + 500);
+        expectWithinLimits(cues, { chars: 16 });
+    });
+
+    it('never ends a line before its span, wherever speech resumes in it', () => {
         // Review round 2: the trim cut cues while the voice was still going.
-        // Speech resumed 5 s in: it is still speech there, so the line stays
-        // until 500 ms after that.
-        // (The word said there takes the shortest word time, 330 ms, then
-        // the 500 ms lead-out.)
+        // Speech resumed 5 s in: still speech there, and the span goes on.
         const [resumed] = lay([sentence(10000, 21400, 'Yeah.', [15000])]);
-        expect(resumed.endMs).toBe(15000 + 330 + 500);
+        expect(resumed.endMs).toBe(10000 + MAX_CUE_MS);
         // Tomb Raider, 透明な世界に。: speech resumes 5.8 s into a 6.1 s span.
         const [japanese] = lay([sentence(1311830, 1317950, '透明な世界に。', [1316250, 1316710, 1317630])], {}, { language: 'ja' });
-        expect(japanese.endMs).toBeGreaterThanOrEqual(1317630 + 500);
-    });
-
-    it('trims a Japanese span at the slowest Japanese delivery measured, not a scaled Latin one', () => {
-        // Review round 3: Tomb Raider's 331 voiced sentences put the slowest
-        // Japanese delivery (2nd percentile) at 1.6 characters a second; the
-        // Latin 2 scaled by the reading scale (0.7) kept music up for twice
-        // as long. そうだね。, 5 wide: its speech is taken to end 3125 ms in.
-        const [japanese] = lay([sentence(0, 11000, 'そうだね。')], {}, { language: 'ja' });
-        expect(japanese.endMs).toBe(Math.round(5 / 1.6 * 1000) + 500);
-    });
-
-    it('keeps the word said at the last onset up for the time a short word takes, then the lead-out', () => {
-        // Review round 3: the trim could end exactly on the last onset, so
-        // 哇！ (Tomb Raider, speech resuming 2.94 s in) had only the 500 ms
-        // lead-out for its word. The shortest one-word delivery heard in
-        // the replayed films (10th percentile) is 330 ms.
+        expect(japanese.endMs).toBe(1317950 + 500);
+        // Review round 3: 哇！ (Tomb Raider, speech resuming 2.94 s into a
+        // 5 s span) once ended on its onset with only the lead-out.
         const [wow] = lay([sentence(0, 5000, '哇！', [2940])], {}, { language: 'ja' });
-        expect(wow.endMs).toBe(2940 + 330 + 500);
+        expect(wow.endMs).toBe(5000 + 500);
+    });
+
+    it('splits a Japanese span for the slowest Japanese delivery measured, not a scaled Latin one', () => {
+        // Review round 3: Tomb Raider's 331 voiced sentences put the slowest
+        // Japanese delivery (2nd percentile) at 1.6 characters a second.
+        // 11 wide characters take at most 6.9 s at that rate: one cue in a
+        // 12 s span. At the Latin 2 scaled by the reading scale (1.4 a
+        // second) they would take 7.9 s, over a cue's 7, and break in two.
+        const text = 'どうしてそんなことを。';
+        expect(widthOf(text, true)).toBe(11);
+        const cues = lay([sentence(0, 12000, text)], {}, { language: 'ja' });
+        expect(cues).toEqual([{ startMs: 0, endMs: MAX_CUE_MS, text }]);
     });
 
     it('does not trim a short word drawn out at the slowest delivery heard in the films', () => {
