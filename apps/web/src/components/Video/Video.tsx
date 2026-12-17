@@ -99,26 +99,29 @@ const Video: VideoType = ({
 
     const blurThumbnail = !!(profile.settings.hideSpoilers && season && episode && !watched);
 
-    // Picking the episode plays it: a stream the core already resolved for it
-    // (deepLinks.player) directly, otherwise its streams route asked to play
-    // the recommended stream on its own (common/episodeAutoPlay).
+    // Picking the episode in the player's drawer plays it: a stream the core
+    // already resolved for it (deepLinks.player) directly, otherwise its
+    // streams route asked to play the recommended stream on its own
+    // (common/episodeAutoPlay). On the details page a pick only opens the
+    // episode's streams, pushed ON the details page (said so, for the streams
+    // page's back button); it plays straight away only when there is no
+    // streams page to show.
     const play = useCallback(() => {
         if (typeof onSelect === 'function') {
             onSelect();
         }
-        if (deepLinks) {
-            if (typeof deepLinks.player === 'string') {
-                navigate(toPath(deepLinks.player), inPlayer === true ? undefined : { state: { [BELOW_IS_DETAILS]: true } });
-            } else if (typeof deepLinks.metaDetailsStreams === 'string') {
-                // From the details page the pick is pushed ON the details page
-                // (say so, for the streams page's back button); from the
-                // player's drawer it replaces the player and keeps what the
-                // player's entry knew.
-                navigate(toPath(autoPlayLink(deepLinks.metaDetailsStreams)), inPlayer === true ?
-                    { replace: true, state: carryHistoryState(location.state) }
-                    :
-                    { state: carryHistoryState({ [BELOW_IS_DETAILS]: true }) });
-            }
+        if (!deepLinks) {
+            return;
+        }
+        const hasStreams = typeof deepLinks.metaDetailsStreams === 'string';
+        if (inPlayer !== true && hasStreams) {
+            navigate(toPath(deepLinks.metaDetailsStreams), { state: carryHistoryState({ [BELOW_IS_DETAILS]: true }) });
+        } else if (typeof deepLinks.player === 'string') {
+            navigate(toPath(deepLinks.player), inPlayer === true ? undefined : { state: { [BELOW_IS_DETAILS]: true } });
+        } else if (hasStreams) {
+            // The drawer's pick replaces the player and keeps what the
+            // player's entry knew.
+            navigate(toPath(autoPlayLink(deepLinks.metaDetailsStreams)), { replace: true, state: carryHistoryState(location.state) });
         }
     }, [deepLinks, onSelect, navigate, inPlayer, location.state]);
 

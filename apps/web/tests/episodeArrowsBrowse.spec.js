@@ -2,7 +2,7 @@
 
 // The streams view's previous/next arrows browse: they open the episode's
 // streams without the auto-play flag, so landing on an episode never starts
-// it (a pick in the episode list and Watch still play). The component is TSX,
+// it (a pick in the player's episode drawer still plays). The component is TSX,
 // which this jest setup does not load, so the wiring is read from its source.
 
 const fs = require('fs');
