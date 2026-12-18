@@ -64,6 +64,7 @@ fn event_json(e: &ProbeEvent) -> serde_json::Value {
         ProbeEvent::Unchoked { info_hash, addr } => json!({"t":t,"ev":"unchoke","ih":info_hash.as_string(),"addr":addr.to_string()}),
         ProbeEvent::Choked { info_hash, addr } => json!({"t":t,"ev":"choke","ih":info_hash.as_string(),"addr":addr.to_string()}),
         ProbeEvent::Died { info_hash, addr, incoming, error, fetched_bytes } => json!({"t":t,"ev":"died","ih":info_hash.as_string(),"addr":addr.to_string(),"incoming":incoming,"err":error,"fetched":fetched_bytes}),
+        ProbeEvent::ChunkWriteStarting { info_hash, addr, piece } => json!({"t":t,"ev":"write","ih":info_hash.as_string(),"addr":addr.to_string(),"piece":piece}),
     }
 }
 

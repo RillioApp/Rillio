@@ -201,6 +201,20 @@ pub fn incoming_wanted(listen_on: bool, proxy: bool, active: bool) -> Result<(),
 /// used when the listener was a startup option).
 const INCOMING_PORTS: std::ops::Range<u16> = 6881..6889;
 
+/// How long a peer connection may go without a message (or a write may
+/// block) before it is dropped: dead and stalled peers free their slot.
+pub const PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often an otherwise silent connection sends a keep-alive. Half of
+/// [`PEER_READ_WRITE_TIMEOUT`], so one late keep-alive does not end it.
+/// librqbit's default (120 s) is longer than our timeout, so two engines with
+/// nothing to ask of each other dropped their connection every 60 s, and an
+/// incoming peer dropped that way is never redialed (measured on the loopback
+/// swarm of `tests/torrent_holes.rs`: the seeder without the missing piece
+/// died 60 s after its last piece). Reaches each torrent's peers through
+/// vendored Change 11 (`tests/idle_peers_stay_connected.rs`).
+pub const PEER_KEEP_ALIVE: Duration = Duration::from_secs(30);
+
 /// How often the supervisor re-checks "is a torrent wanted" without being
 /// woken. A product choice, not a measurement: the longest a port may
 /// outlive the last reader or download (a stream closing, a finish or a pause
@@ -1786,8 +1800,8 @@ impl Engine {
             // ones instead of sitting idle on a stalled handshake.
             peer_opts: Some(librqbit::PeerConnectionOptions {
                 connect_timeout: Some(Duration::from_secs(10)),
-                read_write_timeout: Some(Duration::from_secs(60)),
-                keep_alive_interval: None,
+                read_write_timeout: Some(PEER_READ_WRITE_TIMEOUT),
+                keep_alive_interval: Some(PEER_KEEP_ALIVE),
             }),
             // Optional rate caps (KiB/s via env, uncapped by default). A modest
             // UPLOAD cap is the useful one: on an asymmetric link, a saturated

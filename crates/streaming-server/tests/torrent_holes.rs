@@ -45,9 +45,9 @@ const PARK_PROOF: Duration = Duration::from_secs(3);
 /// The bound on "promptly": a seek while parked must take effect within it.
 const PROMPT: Duration = Duration::from_secs(1);
 /// The verdict needs a settled search round, and peers whose pieces are not
-/// known hold it up to DIALS_PATIENCE more (a swarm always has some: in this
-/// test, addresses the trackers and the DHT hand back that never answer,
-/// A's own among them), plus a few ticks of polling.
+/// known may hold it up to DIALS_PATIENCE more (in this test, A's own
+/// address, which a seeder passes on by PEX, is dialed and never answers as
+/// a peer), plus a few ticks of polling.
 fn verdict_bound() -> Duration {
     SEARCH_SETTLE + DIALS_PATIENCE + WATCH_TICK * 5
 }
@@ -481,10 +481,14 @@ async fn a_holder_being_redialed_is_never_a_hole() {
         f.write_all(&vec![0xEE; PIECE]).unwrap();
     }
 
-    // A learns C's address from the torrent's tracker.
+    // A learns C's address from the torrent's tracker. A search adds a
+    // tracker of its own (a local-only engine has no DHT), so the verdict's
+    // search round runs and this test is not passed by a search that never
+    // happened.
     let (url, _announces) = start_tracker(vec![std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, c_port)]).await;
+    let (search_url, mut search_announces) = start_tracker(Vec::new()).await;
     write_torrent_settings(&a_dir, &TorrentSettings { listen_choice: Some(true), ..TorrentSettings::default() }).unwrap();
-    let a = Engine::new_with_env(a_dir, EngineEnv::local_only()).await.unwrap();
+    let a = Engine::new_with_env(a_dir, EngineEnv { search_trackers: vec![search_url], ..EngineEnv::local_only() }).await.unwrap();
     let handle = a.add_blob(with_tracker(&bare, &url), Pick::Files(vec![0])).await.unwrap();
     tokio::time::timeout(HANG, handle.wait_until_initialized()).await.unwrap().unwrap();
     let ih = handle.info_hash().as_string();
@@ -498,6 +502,10 @@ async fn a_holder_being_redialed_is_never_a_hole() {
     write_all_but(&b_dir, name, &data, MISSING);
     let (b, b_handle) = seeder(&b_dir, bare.clone(), port).await;
     tokio::time::timeout(HANG, b_handle.wait_until_initialized()).await.unwrap().unwrap();
+    // C dies on its corrupt piece while A downloads from it. A piece of C's
+    // whose last write was under way then was once never checked, so this
+    // setup lost it (review round 2; vendored Change 10,
+    // tests/completed_piece_is_checked.rs).
     let deadline = Instant::now() + HANG;
     while !(0..PIECES).filter(|&p| p != MISSING).all(|p| have(&handle, p)) {
         assert!(
@@ -510,29 +518,46 @@ async fn a_holder_being_redialed_is_never_a_hole() {
     }
 
     // The player parks on the piece only C has (corrupt).
+    // Every tick of the watch, the piece is claimed (C live, or waiting to be
+    // redialed with what it advertised): never "nobody's", so the verdict's
+    // clock never starts. Were it ever unclaimed, A would search (on its
+    // search tracker) and could judge a hole, and this test would fail.
     player.seek((MISSING * PIECE) as u64).await.unwrap();
     let watch = redial_watch();
     let mut buf = vec![0u8; PIECE];
-    let parked = tokio::time::timeout(watch, async {
-        tokio::select! {
-            read = player.read(&mut buf) =>panic!("the corrupt piece never verifies: {read:?}"),
-            event = holes.recv() => panic!("a holder being redialed was judged a hole: {event:?}"),
+    let mut unclaimed = Vec::new();
+    {
+        let read = player.read(&mut buf);
+        tokio::pin!(read);
+        let started = Instant::now();
+        while started.elapsed() < watch {
+            tokio::select! {
+                read = &mut read => panic!("the corrupt piece never verifies: {read:?}"),
+                event = holes.recv() => panic!("a holder being redialed was judged a hole: {event:?}"),
+                () = tokio::time::sleep(WATCH_TICK) => {
+                    let picture = handle.piece_picture(MISSING as u32..PIECES as u32).unwrap();
+                    if picture.unclaimed != 0 {
+                        unclaimed.push((started.elapsed(), picture, peers(&handle)));
+                    }
+                }
+            }
         }
-    })
-    .await;
-    assert!(parked.is_err());
-    let errors: u32 = handle
+    }
+    assert!(unclaimed.is_empty(), "the piece C advertised went unclaimed while C was redialed: {unclaimed:?}");
+    assert!(search_announces.try_recv().is_err(), "nothing was searched: the piece always had a holder");
+    let c_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, c_port)).to_string();
+    let c_errors = handle
         .live()
         .expect("live")
         .per_peer_stats_snapshot(serde_json::from_str(r#"{"state":"All"}"#).unwrap())
         .peers
-        .values()
-        .map(|p| p.counters.errors)
-        .sum();
-    eprintln!("[redial] {ih}: no hole for {watch:?} while C failed and was redialed ({errors} peer errors): {}", peers(&handle));
-    assert!(errors >= 1, "C's corrupt piece made it fail at least once (else this proves nothing)");
-    let picture = handle.piece_picture(MISSING as u32..PIECES as u32).unwrap();
-    assert_eq!(picture.unclaimed, 0, "the piece C advertised is still claimed, live or waiting to be redialed: {picture:?}");
+        .get(&c_addr)
+        .map(|p| p.counters.errors);
+    eprintln!("[redial] {ih}: no hole for {watch:?} while C ({c_addr}) failed and was redialed ({c_errors:?} errors): {}", peers(&handle));
+    assert!(
+        c_errors.is_some_and(|e| e >= 2),
+        "C's corrupt piece made it fail, and it was redialed and failed again (else this proves nothing): {c_errors:?}"
+    );
     assert!(!have(&handle, MISSING), "the corrupt piece is never had");
 
     drop(player);

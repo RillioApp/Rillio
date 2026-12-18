@@ -40,6 +40,12 @@ pub enum ProbeEvent {
     Choked { info_hash: Id20, addr: SocketAddr },
     /// The connection task ended. `error: None` = we closed it (not needed).
     Died { info_hash: Id20, addr: SocketAddr, incoming: bool, error: Option<String>, fetched_bytes: u64 },
+    /// A received chunk passed the steal check (the piece is still `addr`'s)
+    /// and is about to be written and marked (Change 10). Emitted on the
+    /// disk writer's thread: a sink that sleeps here holds the write between
+    /// the check and the marking, which is how
+    /// `tests/completed_piece_is_checked.rs` reproduces the race.
+    ChunkWriteStarting { info_hash: Id20, addr: SocketAddr, piece: u32 },
 }
 
 #[cfg(feature = "rillio-probe")]

@@ -113,6 +113,10 @@ pub(crate) struct ManagedTorrentOptions {
     pub force_tracker_interval: Option<Duration>,
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
+    /// RILLIO (vendor/README-RILLIO.md, Change 11): the session's
+    /// `PeerConnectionOptions::keep_alive_interval`, which 8.1.1 merged and
+    /// then dropped, so every torrent's peers kept the 120 s default.
+    pub peer_keep_alive_interval: Option<Duration>,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
     pub disk_write_queue: Option<DiskWorkQueueSender>,

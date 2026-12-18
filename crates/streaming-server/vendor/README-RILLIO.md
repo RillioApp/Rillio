@@ -6,6 +6,48 @@ The published crate, copied from the crates.io package as it is, with the
 changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
 
+### Change 11: the session's keep-alive interval reaches every torrent's peers
+
+`src/torrent_state/mod.rs`, `src/session.rs`, `src/torrent_state/live/mod.rs`.
+Ours. 8.1.1 merges `PeerConnectionOptions::keep_alive_interval` into a
+torrent's peer options at add and then drops it (`ManagedTorrentOptions`
+carried only the connect and read/write timeouts), so every peer
+connection kept the 120 s default (upstream main does the same,
+2026-12-18). `ManagedTorrentOptions::peer_keep_alive_interval` now carries
+it to both the outgoing and the incoming connection.
+
+Why it matters here: the engine drops a connection silent for 60 s
+(`PEER_READ_WRITE_TIMEOUT` in `src/engine.rs`), so two engines with
+nothing to ask of each other dropped their connection every 60 s, and an
+incoming peer dropped that way is never redialed. The engine now sends a
+keep-alive every 30 s (`PEER_KEEP_ALIVE`). Test:
+`crates/streaming-server/tests/idle_peers_stay_connected.rs` (an idle
+connection watched for 90 s: dead with one error before, live after).
+
+### Change 10: a piece completed after its reservation was released is still checked
+
+`src/torrent_state/live/mod.rs` (`write_to_disk`), `src/rillio_probe.rs`.
+Ours; upstream main has the same return (read 2026-12-18).
+
+A chunk write passes the steal check (the piece is still this peer's) and
+then marks its chunk. If the peer dies in between, Change 9's
+`on_peer_died` releases the piece: out of `inflight_pieces`, back to the
+queue, chunk bits reset. When the write then marked the chunk that
+completed the piece, it found no reservation and returned without checking
+the piece. The piece was left with every chunk bit set, not had, not
+checked: each later copy of it was "done by someone else, ignoring", so it
+never downloaded, and a stream stalled on it for good. Now a completed
+piece is always checked; the reservation, if any (another peer may have
+taken it in the meantime), is removed as before, and the download time is
+counted only when the reservation said when it started.
+
+Seen once in review round 2 as the setup of
+`tests/torrent_holes.rs::a_holder_being_redialed_is_never_a_hole` losing
+one piece. The probe event `ProbeEvent::ChunkWriteStarting` (emitted after
+the steal check, compiled out without the probe feature) lets
+`crates/streaming-server/tests/completed_piece_is_checked.rs` hold that
+window open: 3 runs of 3 lost the piece before, 3 of 3 pass after.
+
 ### Change 9: a dead or finished peer no longer strands a piece (upstream 9.x semantics)
 
 `src/torrent_state/live/mod.rs`, `src/torrent_state/live/peers/mod.rs`.

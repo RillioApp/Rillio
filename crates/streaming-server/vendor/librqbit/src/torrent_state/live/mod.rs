@@ -501,7 +501,8 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
             read_write_timeout: self.shared.options.peer_read_write_timeout,
-            ..Default::default()
+            // RILLIO (Change 11).
+            keep_alive_interval: self.shared.options.peer_keep_alive_interval,
         };
         let peer_connection = PeerConnection::new(
             checked_peer.addr,
@@ -568,7 +569,8 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
             read_write_timeout: state.shared.options.peer_read_write_timeout,
-            ..Default::default()
+            // RILLIO (Change 11).
+            keep_alive_interval: state.shared.options.peer_keep_alive_interval,
         };
         let peer_connection = PeerConnection::new(
             addr,
@@ -1889,6 +1891,11 @@ impl PeerHandler {
 
                 ppl
             };
+            crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::ChunkWriteStarting {
+                info_hash: state.shared.info_hash,
+                addr,
+                piece: piece.index,
+            });
 
             // While we hold per piece lock, noone can steal it.
             // So we can proceed writing knowing that the piece is ours now and will still be by the time
@@ -1910,11 +1917,22 @@ impl PeerHandler {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
                         // This will prevent others from stealing it.
-                        {
-                            let piece = chunk_info.piece_index;
-                            g.inflight_pieces.remove(&piece)
-                        }
-                        .map(|t| t.started.elapsed())
+                        // RILLIO (Change 10): the piece is checked whether or
+                        // not its reservation is still here. Change 9's
+                        // `on_peer_died` can release it (and reset its chunk
+                        // bits) after this write passed the steal check above;
+                        // returning here then left every chunk bit set and the
+                        // piece neither had nor checked, so every later copy
+                        // of it was "done by someone else" and it never
+                        // downloaded. The time is unknown without the
+                        // reservation (`None`), not zero.
+                        Some(
+                            {
+                                let piece = chunk_info.piece_index;
+                                g.inflight_pieces.remove(&piece)
+                            }
+                            .map(|t| t.started.elapsed()),
+                        )
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         // TODO: we might need to send cancellations here.
@@ -1970,14 +1988,20 @@ impl PeerHandler {
                         .stats
                         .have_bytes
                         .fetch_add(piece_len, Ordering::Relaxed);
-                    #[allow(clippy::cast_possible_truncation)]
-                    state.stats.total_piece_download_ms.fetch_add(
-                        full_piece_download_time.as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
+                    // RILLIO (Change 10): timed only when the reservation
+                    // said when it started; a piece completed after its
+                    // reservation was released does not skew the averages
+                    // steals are judged by.
+                    if let Some(full_piece_download_time) = full_piece_download_time {
+                        #[allow(clippy::cast_possible_truncation)]
+                        state.stats.total_piece_download_ms.fetch_add(
+                            full_piece_download_time.as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
 
-                    // Per-peer piece counters.
-                    counters.on_piece_completed(piece_len, full_piece_download_time);
+                        // Per-peer piece counters.
+                        counters.on_piece_completed(piece_len, full_piece_download_time);
+                    }
                     state.peers.reset_peer_backoff(addr);
 
                     debug!("piece={} successfully downloaded and verified", index);

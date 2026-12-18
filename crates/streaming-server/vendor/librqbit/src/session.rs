@@ -1250,6 +1250,8 @@ impl Session {
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
+                    // RILLIO (Change 11): see `ManagedTorrentOptions`.
+                    peer_keep_alive_interval: peer_opts.keep_alive_interval,
                     allow_overwrite: opts.overwrite,
                     output_folder,
                     disk_write_queue: self.disk_write_tx.clone(),
