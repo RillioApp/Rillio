@@ -103,6 +103,10 @@ required-features = ["probe"]
 name = "dial_permits"
 required-features = ["probe"]
 
+[[test]]
+name = "local_only_stays_local"
+required-features = ["probe"]
+
 [dev-dependencies]
 # Oracle-diff harness + hermetic local origins for proxy tests.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }

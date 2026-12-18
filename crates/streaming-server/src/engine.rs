@@ -266,8 +266,14 @@ pub struct EngineEnv {
     /// (so tests never touch the network's router).
     pub upnp: bool,
     /// Where a source's own trackers may point ([`crate::trackers`]):
-    /// public addresses in the app; loopback too for a local-only engine.
+    /// public addresses in the app; loopback only for a local-only engine.
     pub tracker_reach: crate::trackers::TrackerReach,
+    /// The trackers every managed add announces to after the source's own
+    /// ([`DEFAULT_TRACKERS`] in the app; none for a local-only engine).
+    pub default_trackers: Vec<String>,
+    /// Run a DHT node. On in the app; off for a local-only engine, whose
+    /// node would bootstrap from public routers.
+    pub dht: bool,
     /// The trackers a peer search for a stuck playback adds ([`crate::holes`]):
     /// the bundled public list in the app; none for a local-only engine (it
     /// reaches no public tracker of its own accord; a test sets its own).
@@ -296,15 +302,20 @@ impl EngineEnv {
             incoming_ports: INCOMING_PORTS,
             upnp: !incoming_bind.is_loopback(),
             tracker_reach: crate::trackers::TrackerReach::Public,
+            default_trackers: DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect(),
+            dht: true,
             search_trackers: DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect(),
         })
     }
 
-    /// Reachable from this machine only, and nothing read from the
-    /// environment: the DHT socket and the listener (when the rule opens it)
-    /// are on the loopback address, on ports the system picks, with no UPnP. Tests and tools
-    /// build engines this way, so no test binary ever listens on the network,
-    /// raises a firewall prompt or asks the router for a mapping.
+    /// Reachable from this machine only and reaching nothing outside it, and
+    /// nothing read from the environment: the listener (when the rule opens
+    /// it) is on the loopback address, on a port the system picks, with no
+    /// UPnP; no DHT; no bundled public tracker on any add or search; a
+    /// source's own trackers only on loopback. Tests and tools build engines
+    /// this way, so no test binary ever listens on the network, raises a
+    /// firewall prompt, asks the router for a mapping, or talks to anything
+    /// off the machine (tests/local_only_stays_local.rs).
     pub fn local_only() -> Self {
         Self {
             socks_proxy: None,
@@ -312,7 +323,9 @@ impl EngineEnv {
             incoming_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             incoming_ports: LOCAL_ONLY_PORTS,
             upnp: false,
-            tracker_reach: crate::trackers::TrackerReach::PublicAndLoopback,
+            tracker_reach: crate::trackers::TrackerReach::LoopbackOnly,
+            default_trackers: Vec::new(),
+            dht: false,
             search_trackers: Vec::new(),
         }
     }
@@ -403,11 +416,11 @@ fn rate_limit_from_env(var: &str) -> Option<std::num::NonZeroU32> {
 /// DEFAULT_TRACKERS doc warns about). Putting them in the URI is the only channel
 /// librqbit reads. Values are percent-encoded; `Magnet::parse` reads them back
 /// through `url::Url::query_pairs`, which decodes.
-fn magnet_with_trackers(info_hash: &str, own: &[String]) -> String {
+fn magnet_with_trackers(info_hash: &str, own: &[String], defaults: &[String]) -> String {
     let mut out = format!("magnet:?xt=urn:btih:{info_hash}");
     let mut seen = std::collections::HashSet::new();
     let own = own.iter().map(|t| t.trim()).filter(|t| !t.is_empty());
-    for tracker in own.chain(DEFAULT_TRACKERS.iter().copied()) {
+    for tracker in own.chain(defaults.iter().map(String::as_str)) {
         if seen.insert(tracker) {
             out.push_str("&tr=");
             out.extend(form_urlencoded::byte_serialize(tracker.as_bytes()));
@@ -422,13 +435,14 @@ fn magnet_with_trackers(info_hash: &str, own: &[String]) -> String {
 /// leaving it there on every add is exactly how streaming one episode of a
 /// season pack used to download the whole pack. Every caller states which
 /// files it wants (see [`Pick`]).
-fn add_torrent_options(only_files: Vec<usize>) -> librqbit::AddTorrentOptions {
+fn add_torrent_options(only_files: Vec<usize>, default_trackers: &[String]) -> librqbit::AddTorrentOptions {
     librqbit::AddTorrentOptions {
         only_files: Some(only_files),
+        // The engine's default trackers ([`EngineEnv::default_trackers`]).
         // Honoured on the .torrent-bytes path only. Every managed add is one
         // (see Engine::add_source), but a magnet's metadata resolution before
         // it ignores this, which is why magnets also carry them in the URI.
-        trackers: Some(DEFAULT_TRACKERS.iter().map(|s| s.to_string()).collect()),
+        trackers: Some(default_trackers.to_vec()),
         // Reuse existing cache files instead of failing on them. With
         // allow_overwrite=false librqbit's fs storage opens files with
         // `create_new` (fs.rs), so re-adding a torrent whose files already exist
@@ -592,6 +606,9 @@ pub struct Engine {
     resolve_timeout: Duration,
     /// Where a source's own trackers may point (see [`EngineEnv::tracker_reach`]).
     tracker_reach: crate::trackers::TrackerReach,
+    /// What every managed add announces to after the source's own trackers
+    /// (see [`EngineEnv::default_trackers`]).
+    default_trackers: Arc<Vec<String>>,
     /// Absolute cache root; torrents whose files would escape it are refused.
     cache_root: Arc<PathBuf>,
     /// Last time each torrent (by lowercase hex infohash) was streamed or queried.
@@ -1695,8 +1712,8 @@ impl Engine {
     /// non-executable. There is no per-torrent size cap - a streaming server
     /// plays a window of a torrent regardless of its total size.
     ///
-    /// This engine is reachable from this machine only ([`EngineEnv::local_only`]):
-    /// what tests and tools build. The app builds its engine with
+    /// This engine is reachable from this machine only and reaches nothing
+    /// off it ([`EngineEnv::local_only`]): what tests and tools build. The app builds its engine with
     /// [`Engine::new_from_env`].
     pub async fn new(cache_dir: PathBuf) -> anyhow::Result<Self> {
         Self::new_with_env(cache_dir, EngineEnv::local_only()).await
@@ -1744,8 +1761,9 @@ impl Engine {
         let socks_proxy = env.socks_proxy;
 
         let opts = SessionOptions {
-            // DHT on: with trackers off it is the only peer source for a magnet.
-            disable_dht: false,
+            // DHT on in the app: with trackers off it is the only peer source
+            // for a magnet. Off for a local-only engine (EngineEnv::dht).
+            disable_dht: !env.dht,
             // No DHT routing-table cache file. A streaming server does not need a
             // persisted peer cache, and the shared cache path otherwise serializes
             // multiple Session instances (e.g. concurrent tests) onto one file.
@@ -1820,6 +1838,7 @@ impl Engine {
         let session = Session::new_with_opts(cache_dir, opts).await?;
         let mut engine = Self::from_session(session, cache_root);
         engine.tracker_reach = env.tracker_reach;
+        engine.default_trackers = Arc::new(env.default_trackers);
         engine.holes = Arc::new(crate::holes::HoleHub::new(&env.search_trackers));
         engine.cache_lock = Arc::new(Mutex::new(Some(cache_lock)));
         {
@@ -2045,7 +2064,7 @@ impl Engine {
                 // A record written by an older build may hold trackers that
                 // were never vetted.
                 let own = self.vetted_trackers(&record.trackers).await;
-                let magnet = magnet_with_trackers(ih, &own);
+                let magnet = magnet_with_trackers(ih, &own, &self.default_trackers);
                 self.resolve_metadata(AddTorrent::from_url(magnet)).await?.torrent_bytes.to_vec()
             }
         };
@@ -2233,8 +2252,12 @@ impl Engine {
             #[cfg(test)]
             holds: Arc::new(Mutex::new(HashMap::new())),
             incoming: Arc::new(IncomingCtl::inert()),
-            holes: Arc::new(crate::holes::HoleHub::new(DEFAULT_TRACKERS)),
-            tracker_reach: crate::trackers::TrackerReach::Public,
+            // Reaching nothing until told otherwise: an engine built straight
+            // from a session (tests) has no default or search trackers and
+            // takes loopback trackers only; `new_with_env` sets the env's.
+            holes: Arc::new(crate::holes::HoleHub::new::<&str>(&[])),
+            tracker_reach: crate::trackers::TrackerReach::LoopbackOnly,
+            default_trackers: Arc::new(Vec::new()),
         }
     }
 
@@ -3170,7 +3193,7 @@ impl Engine {
         initial_peers: Vec<std::net::SocketAddr>,
     ) -> anyhow::Result<Handle> {
         let info_hash = info_hash.to_owned();
-        let mut opts = add_torrent_options(selection);
+        let mut opts = add_torrent_options(selection, &self.default_trackers);
         if !initial_peers.is_empty() {
             opts.initial_peers = Some(initial_peers);
         }
@@ -3267,7 +3290,7 @@ impl Engine {
     /// ([`crate::trackers::vetted`]; the defaults are left out, they are
     /// added anyway).
     async fn vetted_trackers(&self, own: &[String]) -> Vec<String> {
-        crate::trackers::vetted(own, DEFAULT_TRACKERS, self.tracker_reach).await
+        crate::trackers::vetted(own, &self.default_trackers, self.tracker_reach).await
     }
 
     /// Get-or-create a torrent from its infohash and the source's own trackers
@@ -3309,7 +3332,7 @@ impl Engine {
             Some(handle) => handle,
             None => {
                 let own = self.vetted_trackers(own_trackers).await;
-                let magnet = magnet_with_trackers(info_hash, &own);
+                let magnet = magnet_with_trackers(info_hash, &own, &self.default_trackers);
                 self.add_source(AddTorrent::from_url(magnet), pick, owner).await?
             }
         };
@@ -4124,13 +4147,18 @@ mod tests {
     };
     use crate::types::TorrentSettings;
 
+    /// The app's default trackers, as `EngineEnv::from_env` gives them.
+    fn defaults() -> Vec<String> {
+        DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect()
+    }
+
     // The contract that matters is not the string we build, it is what librqbit
     // parses back out of it - that is the step where opts.trackers was silently
     // dropped and left every infohash-only add on DHT alone.
     #[test]
     fn librqbit_parses_our_default_trackers_out_of_a_bare_magnet() {
         let parsed =
-            librqbit::Magnet::parse(&magnet_with_trackers(&"a".repeat(40), &[])).unwrap();
+            librqbit::Magnet::parse(&magnet_with_trackers(&"a".repeat(40), &[], &defaults())).unwrap();
         assert_eq!(
             parsed.trackers,
             DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
@@ -4148,7 +4176,7 @@ mod tests {
             String::new(),
         ];
         let parsed =
-            librqbit::Magnet::parse(&magnet_with_trackers(&"b".repeat(40), &own)).unwrap();
+            librqbit::Magnet::parse(&magnet_with_trackers(&"b".repeat(40), &own, &defaults())).unwrap();
         let mut expected = vec!["udp://addon.example:1337/announce".to_owned(), DEFAULT_TRACKERS[1].to_owned()];
         expected.extend(DEFAULT_TRACKERS.iter().filter(|t| **t != DEFAULT_TRACKERS[1]).map(|t| t.to_string()));
         assert_eq!(parsed.trackers, expected);
@@ -4791,7 +4819,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_probe_announces_to_its_streams_trackers_only_as_the_vetting_allows() {
         use crate::trackers::TrackerReach;
-        for (seed, reach, announced) in [(0xa1u8, TrackerReach::Public, false), (0xa2u8, TrackerReach::PublicAndLoopback, true)] {
+        for (seed, reach, announced) in [(0xa1u8, TrackerReach::Public, false), (0xa2u8, TrackerReach::LoopbackOnly, true)] {
             let mut engine = offline_engine(&format!("probe-vetted-{seed:02x}"), std::time::Duration::from_secs(3)).await;
             engine.tracker_reach = reach;
             let tracker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
