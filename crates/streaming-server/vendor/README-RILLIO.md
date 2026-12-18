@@ -112,6 +112,11 @@ while the player waits on one (`crates/streaming-server/src/holes.rs`):
     looks like a peer with only those, a known limit), queued, being
     dialed, or an outgoing peer waiting out its backoff. An incoming peer
     that died is never redialed and does not count.
+  - Not tried yet (`untried_peers`, a part of the above, added in review
+    round 2): queued or being dialed and never failed (librqbit's per-peer
+    `errors` is 0). holes.rs waits for these however long it takes; only a
+    peer that was tried and failed stops holding the verdict after the
+    patience.
 - `ManagedTorrent::search_peers_now(extra_trackers) -> Result<u64>`: asks
   the peer adder (`spawn_peer_adder`, which now also selects on
   `peer_search`) for a search and returns the request's generation. It

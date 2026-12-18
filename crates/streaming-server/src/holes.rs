@@ -38,11 +38,13 @@
 //! 3. HOLE VERDICT. A hole is a run of missing pieces no peer is known to
 //!    have (no live peer advertises them, no peer librqbit still retries
 //!    advertised them when it dropped), judged only after the first search
-//!    round that began after the read parked has run and had [`SEARCH_SETTLE`] to
-//!    bring peers in, with every peer whose pieces are not known yet heard
-//!    from (or [`DIALS_PATIENCE`] past). The verdict is re-made every
-//!    [`WATCH_TICK`] while the read stays parked; a [`HoleEvent`] names the
-//!    gap the first time, and [`crate::Engine::open_hole`] answers whether
+//!    round that began after the piece became nobody's (the park, or the
+//!    last holder going away) has run and had [`SEARCH_SETTLE`] to bring
+//!    peers in, with every peer whose pieces are not known yet heard from
+//!    (or [`DIALS_PATIENCE`] past, for peers dialed at least once). The
+//!    verdict is re-made every [`WATCH_TICK`] while the read stays parked; a
+//!    [`HoleEvent`] names the gap at the start of each run of hole verdicts,
+//!    and [`crate::Engine::open_hole`] answers whether
 //!    it is still one now. The embedder moves the player past it only when
 //!    playback is actually stuck there. A piece some peer has (however slow
 //!    or choked) is never a hole, nor is anything while no peer with known
@@ -88,15 +90,15 @@ pub const SEARCH_SETTLE: Duration = Duration::from_secs(10);
 /// engine's connect timeout (10 s, `PeerConnectionOptions::connect_timeout`),
 /// and the dials run 128 at a time, so three connect timeouts lets a few
 /// hundred queued addresses be tried. Past it the verdict is made on the
-/// peers that are known: a swarm that keeps feeding dead addresses must not
+/// peers that are known, less those not dialed even once (they hold it until
+/// they are tried): a swarm that keeps feeding dead addresses must not
 /// freeze the player forever, which is the bug this module exists for. A
 /// peer that advertised the piece when it dropped holds the verdict for as
 /// long as librqbit retries it (its backoff gives up after a day), patience
 /// or not: a holder that may come back is never a hole. Measured 2026-12-18
-/// (tests/torrent_holes.rs): a loopback swarm already holds a few such
-/// unanswered addresses (some the trackers and the DHT hand back, this
-/// side's own among them), so a hole is reported about SEARCH_SETTLE +
-/// DIALS_PATIENCE (40 s) after the read parks.
+/// (tests/torrent_holes.rs): a loopback swarm holds such an unanswered
+/// address (this side's own, which a seeder passes on by PEX), so a hole is
+/// reported about SEARCH_SETTLE + DIALS_PATIENCE (40 s) after the read parks.
 pub const DIALS_PATIENCE: Duration = Duration::from_secs(30);
 
 /// The least time between two searches of one torrent. A search is a DHT
@@ -192,11 +194,13 @@ pub(crate) enum Judgement {
 /// The clocks the verdict reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clocks {
-    /// How long the read has been parked on this piece.
+    /// How long the read has been parked on this piece with no peer known to
+    /// have it (a holder going away starts it again).
     pub parked_for: Duration,
     /// How long ago the first search round that was asked for at or after
-    /// the park was taken up, if one was and it ran (a round from before the
-    /// park, or one that found nothing to search with, does not count).
+    /// the start of `parked_for` was taken up, if one was and it ran (an
+    /// older round, or one that found nothing to search with, does not
+    /// count).
     pub round: Option<Duration>,
 }
 
@@ -218,6 +222,12 @@ pub(crate) fn judge(picture: &PiecePicture, clocks: Clocks) -> Judgement {
     if picture.live_peers == 0 {
         // No peer with known pieces at all: "no peers", not a hole.
         return Judgement::Search;
+    }
+    if picture.untried_peers > 0 {
+        // Never dialed yet (queued behind the dial limit, say): it might
+        // have the piece, and the patience below is for dials that were
+        // tried. When unsure, do not skip.
+        return Judgement::Wait;
     }
     if picture.unknown_peers > 0 && round < SEARCH_SETTLE + DIALS_PATIENCE {
         return Judgement::Wait;
@@ -438,25 +448,63 @@ impl HoleHub {
 trait ByteStream: AsyncRead + AsyncSeek + Send + Unpin {}
 impl<T: AsyncRead + AsyncSeek + Send + Unpin> ByteStream for T {}
 
-/// The read parked right now: on which piece, since when, and whether its
-/// hole was already reported.
+/// The read parked right now: on which piece, since when the piece has been
+/// nobody's, and whether its hole was already reported.
 struct Park {
     piece: u32,
-    since: Instant,
-    /// When the first search round that counts for this park (asked for
-    /// after it, and it ran) was taken up. Kept once seen: a later round
-    /// (a peer dropped for a moment and a search was asked again) adds peers
-    /// but does not restart the settle and the patience. Measured on the
-    /// desktop end-to-end test (2026-12-18): reading only the latest round,
-    /// no verdict came in 90 s, because the one seeder's idle connection
-    /// dropped (the engine's 60 s peer read timeout is shorter than
-    /// librqbit's 120 s keep-alive), the next look saw no live peer and
-    /// searched again, and that new round restarted the clock just before
-    /// it ran out. Keeping the first round, the hole came 57 s after the
-    /// stall.
+    /// Since when no peer is known to have the piece: the park, or the last
+    /// look that saw it had or claimed. A holder that goes away (an incoming
+    /// peer that dropped is never redialed) starts the clock again, so the
+    /// verdict always rests on a search round asked for after the piece
+    /// became nobody's (review round 2).
+    nobodys_since: Instant,
+    /// When the first search round that counts for this park (asked for at
+    /// or after `nobodys_since`, and it ran) was taken up. Kept once seen
+    /// while the piece stays nobody's: a later round (no live peer for a
+    /// moment, so a search was asked again) adds peers but does not restart
+    /// the settle and the patience, or a swarm whose one peer keeps blipping
+    /// would never get a verdict. Cleared with `nobodys_since`.
     round: Option<Instant>,
+    /// The current run of hole verdicts was reported. Cleared by any other
+    /// verdict, so a hole that stops being one (the embedder drops its
+    /// report) and becomes one again is reported again.
     reported: bool,
     no_landing_logged: bool,
+}
+
+/// What one look at the swarm made of a park.
+#[derive(Debug, PartialEq, Eq)]
+struct Look {
+    judgement: Judgement,
+    /// A hole verdict to report now (the first of its run).
+    report: bool,
+}
+
+impl Park {
+    fn new(piece: u32, now: Instant) -> Self {
+        Self { piece, nobodys_since: now, round: None, reported: false, no_landing_logged: false }
+    }
+
+    /// Fold one swarm picture taken at `now` into the park and judge it.
+    /// `round_since(t)`: when the first search round asked for at or after
+    /// `t` was taken up, if one was and it ran.
+    fn look(&mut self, picture: &PiecePicture, now: Instant, round_since: impl FnOnce(Instant) -> Option<Instant>) -> Look {
+        if picture.unclaimed == 0 {
+            self.nobodys_since = now;
+            self.round = None;
+        } else if self.round.is_none() {
+            self.round = round_since(self.nobodys_since);
+        }
+        let clocks = Clocks {
+            parked_for: now.saturating_duration_since(self.nobodys_since),
+            round: self.round.map(|at| now.saturating_duration_since(at)),
+        };
+        let judgement = judge(picture, clocks);
+        let hole = matches!(judgement, Judgement::Hole { .. });
+        let report = hole && !self.reported;
+        self.reported = hole;
+        Look { judgement, report }
+    }
 }
 
 /// A player's (or another reader's) view of one torrent file. See the module
@@ -583,7 +631,7 @@ impl PlayerReader {
                 }
             }
             if self.park.as_ref().map(|p| p.piece) != Some(piece) {
-                self.park = Some(Park { piece, since: Instant::now(), round: None, reported: false, no_landing_logged: false });
+                self.park = Some(Park::new(piece, Instant::now()));
             }
             self.watch(piece);
             let notified = self.slot.wake.notified();
@@ -604,24 +652,21 @@ impl PlayerReader {
         let verdict = match self.handle.piece_picture(piece..self.geometry.last_piece() + 1) {
             Ok(picture) => {
                 let park = self.park.as_mut().expect("a parked read has a park");
-                if park.round.is_none() {
-                    park.round = self.hub.round_since(&self.handle, &info_hash, park.since);
-                }
-                let clocks = Clocks {
-                    parked_for: park.since.elapsed(),
-                    round: park.round.map(|at| at.elapsed()),
-                };
-                Some((judge(&picture, clocks), picture.live_peers))
+                let (hub, handle) = (&self.hub, &self.handle);
+                let look = park.look(&picture, Instant::now(), |since| hub.round_since(handle, &info_hash, since));
+                Some((look, picture.live_peers))
             }
             // Paused or initializing: no swarm to judge; the read waits.
             Err(_) => None,
         };
         let hole = match &verdict {
-            Some((Judgement::Hole { gap }, _)) => Some(self.geometry.piece_start(gap.start)..self.geometry.piece_start(gap.end)),
+            Some((Look { judgement: Judgement::Hole { gap }, .. }, _)) => {
+                Some(self.geometry.piece_start(gap.start)..self.geometry.piece_start(gap.end))
+            }
             _ => None,
         };
         self.slot.park().hole = hole.clone();
-        let Some((judgement, live_peers)) = verdict else {
+        let Some((Look { judgement, report }, live_peers)) = verdict else {
             return;
         };
         let park = self.park.as_mut().expect("a parked read has a park");
@@ -641,10 +686,9 @@ impl PlayerReader {
                 }
             }
             Judgement::Hole { gap } => {
-                if park.reported {
+                if !report {
                     return;
                 }
-                park.reported = true;
                 let bytes = hole.expect("a hole verdict has a gap");
                 let event = HoleEvent {
                     reader: self.id,
@@ -683,7 +727,7 @@ mod tests {
     /// From piece 10: `unclaimed` pieces nobody is known to have, then
     /// `stop`.
     fn picture(unclaimed: u32, stop: Option<PieceStop>, live_peers: usize, unknown_peers: usize) -> PiecePicture {
-        PiecePicture { first: 10, unclaimed, stop, live_peers, unknown_peers }
+        PiecePicture { first: 10, unclaimed, stop, live_peers, unknown_peers, untried_peers: 0 }
     }
 
     fn clocks(parked_for: Duration, round: Option<Duration>) -> Clocks {
@@ -745,6 +789,69 @@ mod tests {
         assert_eq!(judge(&p, clocks(just_before, Some(just_before))), Judgement::Wait);
         let late = SEARCH_SETTLE + DIALS_PATIENCE;
         assert_eq!(judge(&p, clocks(late, Some(late))), Judgement::Hole { gap: 10..11 });
+    }
+
+    #[test]
+    fn a_peer_not_tried_yet_holds_the_verdict_past_the_patience() {
+        // Review round 2, N3: past the patience only peers that were tried
+        // and failed stop holding the verdict. One never dialed yet (queued
+        // behind the dial limit, say) might have the piece.
+        let untried = PiecePicture { untried_peers: 1, ..picture(1, Some(PieceStop::Had), 1, 3) };
+        assert_eq!(judge(&untried, clocks(LONG, Some(LONG))), Judgement::Wait);
+        let all_tried = PiecePicture { untried_peers: 0, ..untried };
+        assert_eq!(judge(&all_tried, clocks(LONG, Some(LONG))), Judgement::Hole { gap: 10..11 });
+    }
+
+    /// A search asked for at `asked` and taken up at once, as the hub's
+    /// `round_since` answers for a park whose clock started at `since`.
+    fn one_round(asked: Instant) -> impl Fn(Instant) -> Option<Instant> {
+        move |since| (asked >= since).then_some(asked)
+    }
+
+    #[test]
+    fn a_piece_whose_holder_goes_away_starts_its_clock_again() {
+        // Review round 2, N2: a holder (here incoming, never redialed) holds
+        // the piece for a long time, slowly, then drops. The piece is
+        // nobody's from then on, and that is when its clock starts: a search
+        // of its own must be asked and settle before any verdict.
+        let t0 = Instant::now();
+        let mut park = Park::new(10, t0);
+        let nobodys = picture(1, Some(PieceStop::Had), 1, 0);
+        let held = picture(0, Some(PieceStop::Claimed), 1, 0);
+        let first_search = one_round(t0);
+        assert_eq!(park.look(&nobodys, t0, &first_search).judgement, Judgement::Wait, "its round has not settled");
+        assert_eq!(park.look(&held, t0 + WATCH_TICK, &first_search).judgement, Judgement::Wait, "a holder showed up");
+        assert_eq!(park.look(&held, t0 + LONG, &first_search).judgement, Judgement::Wait, "slow, still held");
+        let gone = t0 + LONG + WATCH_TICK;
+        assert_eq!(
+            park.look(&nobodys, gone, &first_search).judgement,
+            Judgement::Search,
+            "the holder went: a search older than that does not count"
+        );
+        let second_search = one_round(gone);
+        assert_eq!(park.look(&nobodys, gone + SEARCH_SETTLE - Duration::from_millis(1), &second_search).judgement, Judgement::Wait);
+        assert_eq!(park.look(&nobodys, gone + SEARCH_SETTLE, &second_search).judgement, Judgement::Hole { gap: 10..11 });
+    }
+
+    #[test]
+    fn a_hole_that_stopped_being_one_is_reported_again() {
+        // Review round 2, N5: a report the embedder dropped because the
+        // verdict changed (the only peer blipped) is sent again once the
+        // verdict is a hole again.
+        let t0 = Instant::now();
+        let mut park = Park::new(10, t0);
+        let search = one_round(t0);
+        let nobodys = picture(1, Some(PieceStop::Had), 1, 0);
+        let settled = t0 + SEARCH_SETTLE;
+        assert_eq!(park.look(&nobodys, settled, &search), Look { judgement: Judgement::Hole { gap: 10..11 }, report: true });
+        assert_eq!(park.look(&nobodys, settled + WATCH_TICK, &search).report, false, "reported once per run");
+        let blip = picture(1, Some(PieceStop::Had), 0, 0);
+        assert_eq!(park.look(&blip, settled + WATCH_TICK * 2, &search).judgement, Judgement::Search, "no peer: not a hole");
+        assert_eq!(
+            park.look(&nobodys, settled + WATCH_TICK * 3, &search),
+            Look { judgement: Judgement::Hole { gap: 10..11 }, report: true },
+            "a hole again: reported again"
+        );
     }
 
     #[test]

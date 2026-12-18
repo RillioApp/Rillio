@@ -240,6 +240,10 @@ pub struct PiecePicture {
     /// Peers whose pieces are not known yet: queued, connecting, waiting to
     /// be redialed, or live with nothing advertised yet.
     pub unknown_peers: usize,
+    /// Of `unknown_peers`, those not tried yet: queued or connecting, and
+    /// never failed (a first dial still to come or under way). A peer that
+    /// failed is not in here, also while it is redialed.
+    pub untried_peers: usize,
 }
 
 /// RILLIO (Change 8): what ends a [`PiecePicture`]'s run.
@@ -261,8 +265,11 @@ impl PiecePicture {
 /// RILLIO (Change 8): how long a search's own DHT lookup runs beside the
 /// torrent's regular one. A lookup's first pass answers within seconds; two
 /// minutes also covers a couple of its re-queries while the player waits
-/// (the caller searches at most once a minute), and keeps a torrent that
-/// was stuck once from running two lookups for the rest of its life.
+/// (the caller searches at most once per `MIN_SEARCH_INTERVAL`, 20 s, in
+/// `crates/streaming-server/src/holes.rs`; each new search ends the previous
+/// search's lookup, so at most one runs beside the regular one), and keeps a
+/// torrent that was stuck once from running two lookups for the rest of its
+/// life.
 const SEARCH_DHT_LOOKUP_SPAN: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// RILLIO (Change 8): one peer search the peer adder took up.
@@ -305,6 +312,7 @@ impl ManagedTorrent {
             stop,
             live_peers: swarm.live_peers,
             unknown_peers: swarm.unknown_peers,
+            untried_peers: swarm.untried_peers,
         })
     }
 

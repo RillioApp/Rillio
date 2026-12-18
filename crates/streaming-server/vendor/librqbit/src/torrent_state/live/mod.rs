@@ -131,6 +131,9 @@ pub(crate) struct SwarmView {
     /// and live peers that have advertised nothing yet (no bitfield yet, a
     /// peer starting empty, or a super-seeder that has not revealed a piece).
     pub unknown_peers: usize,
+    /// Of `unknown_peers`, the queued or connecting ones that never failed:
+    /// not tried yet, or a first try under way.
+    pub untried_peers: usize,
 }
 
 fn make_piece_bitfield(lengths: &Lengths) -> BF {
@@ -733,6 +736,7 @@ impl TorrentStateLive {
             first_claimed: None,
             live_peers: 0,
             unknown_peers: 0,
+            untried_peers: 0,
         };
         let mut end = pieces.end;
         let claim = |bf: &BF, end: &mut u32, first_claimed: &mut Option<u32>| {
@@ -754,7 +758,12 @@ impl TorrentStateLive {
                     claim(&live.bitfield, &mut end, &mut out.first_claimed);
                 }
                 PeerState::Live(_) => out.unknown_peers += 1,
-                PeerState::Queued | PeerState::Connecting(_) => out.unknown_peers += 1,
+                PeerState::Queued | PeerState::Connecting(_) => {
+                    out.unknown_peers += 1;
+                    if peer.stats.counters.errors.load(Ordering::Relaxed) == 0 {
+                        out.untried_peers += 1;
+                    }
+                }
                 // Outgoing: waiting out its backoff to be redialed (a peer
                 // whose backoff ran out is dropped from the table).
                 // Incoming: never redialed by us, gone.
