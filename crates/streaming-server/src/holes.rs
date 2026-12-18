@@ -49,7 +49,10 @@
 //!    [`HoleEvent`] names the gap at the start of each run of hole verdicts,
 //!    and [`crate::Engine::open_hole`] answers whether
 //!    it is still one now. The embedder moves the player past it only when
-//!    playback is actually stuck there. A piece some peer has (however slow
+//!    playback is actually stuck there; a read the embedder marked bypassed
+//!    (its player answered a seek from its cache into data the read does not
+//!    feed, [`crate::Engine::bypass_player_reads`]) is not where playback
+//!    waits, and its hole is never reported or open. A piece some peer has (however slow
 //!    or choked) is never a hole, nor is anything while no peer with known
 //!    pieces is connected ("no peers"), nor a gap that runs to the end of
 //!    the file (there is nothing to land on).
@@ -309,6 +312,11 @@ struct ParkFlags {
     /// The gap, as file offsets, while the latest verdict on this park is a
     /// hole.
     hole: Option<Range<u64>>,
+    /// Playback no longer waits on this read: the player answered a seek
+    /// from its cache, into data this read does not feed
+    /// ([`HoleHub::bypass_player_reads`]). Never reported or skipped as a
+    /// hole; still released by a seek. Ends with the park.
+    bypassed: bool,
 }
 
 impl ParkFlags {
@@ -343,6 +351,8 @@ impl ParkFlags {
 /// One registered reader, as the hub sees it.
 struct Slot {
     info_hash: String,
+    file_idx: usize,
+    geometry: Geometry,
     role: Role,
     park: Mutex<ParkFlags>,
     /// Wakes the reader's park (a release).
@@ -367,6 +377,7 @@ impl Drop for Unparked {
         park.hold_until = None;
         park.release_wanted = false;
         park.hole = None;
+        park.bypassed = false;
     }
 }
 
@@ -438,10 +449,57 @@ impl HoleHub {
     pub(crate) fn open_hole(&self, reader: u64, at: u64) -> Option<Range<u64>> {
         let slot = Arc::clone(self.readers.lock().unwrap_or_else(|e| e.into_inner()).get(&reader)?);
         let park = slot.park();
-        if park.at != Some(at) {
+        if park.at != Some(at) || park.bypassed {
             return None;
         }
         park.hole.clone()
+    }
+
+    /// The player answered a seek from its cache into data its parked read
+    /// of `info_hash` does not feed (review round 3, F1: a seek back into an
+    /// older cached range). Playback then stalls at the end of that range,
+    /// not at the parked read, so the read's hole must not be skipped from
+    /// there: every parked player read of the torrent is marked bypassed
+    /// until it returns. Returns how many were marked.
+    pub(crate) fn bypass_player_reads(&self, info_hash: &str) -> usize {
+        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bypassed = 0;
+        for slot in readers.values().filter(|s| s.role == Role::Player && s.info_hash == info_hash) {
+            let mut park = slot.park();
+            if let Some(at) = park.at {
+                park.bypassed = true;
+                park.hole = None;
+                bypassed += 1;
+                tracing::info!("holes {info_hash}: playback left the player's read parked at byte {at} (a seek answered from the cache); its hole is not skipped");
+            }
+        }
+        bypassed
+    }
+
+    /// Where a player read of `info_hash`'s file `file_idx` is parked inside
+    /// `gap` (file offsets) on a piece no peer is known to have and with no
+    /// peer left to try, unless it is bypassed: a landing that fell inside a
+    /// gap waits there for good. `None` when no such read is parked (it
+    /// moved on, or its piece is had or claimed, or a peer may still bring
+    /// it).
+    pub(crate) fn player_parked_in(&self, handle: &Handle, info_hash: &str, file_idx: usize, gap: Range<u64>) -> Option<u64> {
+        let slots: Vec<Arc<Slot>> = self
+            .readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| s.role == Role::Player && s.info_hash == info_hash && s.file_idx == file_idx)
+            .cloned()
+            .collect();
+        slots.iter().find_map(|slot| {
+            let at = {
+                let park = slot.park();
+                park.at.filter(|at| !park.bypassed && gap.contains(at))?
+            };
+            let piece = slot.geometry.piece_at(at);
+            let picture = handle.piece_picture(piece..piece + 1).ok()?;
+            (picture.unclaimed > 0 && picture.untried_peers == 0).then_some(at)
+        })
     }
 
     /// Ask for a search of `handle`'s swarm unless one was asked for less
@@ -480,10 +538,12 @@ impl HoleHub {
         (round.generation >= asked && round.ran).then_some(round.at)
     }
 
-    fn register(&self, info_hash: &str, role: Role) -> (u64, Arc<Slot>) {
+    fn register(&self, info_hash: &str, file_idx: usize, geometry: Geometry, role: Role) -> (u64, Arc<Slot>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(Slot {
             info_hash: info_hash.to_owned(),
+            file_idx,
+            geometry,
             role,
             park: Mutex::new(ParkFlags::default()),
             wake: Notify::new(),
@@ -592,7 +652,7 @@ impl PlayerReader {
         };
         let stream = Arc::clone(handle).stream(file_idx)?;
         let info_hash = handle.info_hash().as_string();
-        let (id, slot) = hub.register(&info_hash, role);
+        let (id, slot) = hub.register(&info_hash, file_idx, geometry, role);
         Ok(Self {
             stream: Box::new(stream),
             handle: Arc::clone(handle),
@@ -741,7 +801,11 @@ impl PlayerReader {
             }
             _ => None,
         };
-        self.slot.park().hole = hole.clone();
+        let bypassed = {
+            let mut flags = self.slot.park();
+            flags.hole = hole.clone().filter(|_| !flags.bypassed);
+            flags.bypassed
+        };
         let Some((Look { judgement, report }, live_peers)) = verdict else {
             return;
         };
@@ -762,7 +826,8 @@ impl PlayerReader {
                 }
             }
             Judgement::Hole { gap } => {
-                if !report {
+                // A bypassed read's hole is not where playback waits.
+                if !report || bypassed {
                     return;
                 }
                 let bytes = hole.expect("a hole verdict has a gap");

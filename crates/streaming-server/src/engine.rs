@@ -3812,6 +3812,25 @@ impl Engine {
         self.holes.open_hole(reader, at)
     }
 
+    /// The player answered a seek from its own cache, into data the parked
+    /// read of `info_hash` does not feed: that read is not where playback
+    /// waits, so its hole is never reported or skipped (it is still released
+    /// by a seek). Ends when the read returns. Returns how many parked player
+    /// reads were marked. See [`crate::holes`].
+    pub fn bypass_player_reads(&self, info_hash: &str) -> usize {
+        self.holes.bypass_player_reads(&info_hash.to_ascii_lowercase())
+    }
+
+    /// Where a player read of `info_hash`'s file `file_idx` is parked inside
+    /// `gap` (file offsets) on a piece no peer is known to have and with no
+    /// untried peer left, unless it is bypassed; `None` otherwise. What a
+    /// player's landing inside a gap looks like: it will not move on its own.
+    pub fn player_parked_in(&self, info_hash: &str, file_idx: usize, gap: std::ops::Range<u64>) -> Option<u64> {
+        let info_hash = info_hash.to_ascii_lowercase();
+        let handle = self.get(&info_hash)?;
+        self.holes.player_parked_in(&handle, &info_hash, file_idx, gap)
+    }
+
     /// What the swarm delivered to this torrent so far, in bytes (the cost
     /// of a probe). `None` while it is absent or not live.
     pub fn fetched_bytes(&self, info_hash: &str) -> Option<u64> {
