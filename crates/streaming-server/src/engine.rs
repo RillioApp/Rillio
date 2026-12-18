@@ -752,6 +752,9 @@ pub struct Engine {
     /// Incoming connections: open while a torrent is active, the user did not
     /// refuse, and no proxy is configured. See [`Engine::apply_incoming`].
     incoming: Arc<IncomingCtl>,
+    /// Player reads parked on missing pieces: release, peer search, hole
+    /// verdicts ([`crate::holes`]).
+    holes: Arc<crate::holes::HoleHub>,
     /// Test-only pause points ([`Checkpoint`]).
     #[cfg(test)]
     holds: Arc<Mutex<HashMap<Checkpoint, Hold>>>,
@@ -2223,6 +2226,7 @@ impl Engine {
             #[cfg(test)]
             holds: Arc::new(Mutex::new(HashMap::new())),
             incoming: Arc::new(IncomingCtl::inert()),
+            holes: Arc::new(crate::holes::HoleHub::new(DEFAULT_TRACKERS)),
             tracker_reach: crate::trackers::TrackerReach::Public,
         }
     }
@@ -3673,6 +3677,33 @@ impl Engine {
             .with_context(|| format!("{info_hash}: no file {idx}"))?
             .length;
         Ok((handle.stream(idx)?, len))
+    }
+
+    /// A reader of file `file_idx` of `handle` that a player reads through:
+    /// parks on missing pieces like a `FileStream`, searches for peers and
+    /// reports holes while it does, and can be released
+    /// ([`Self::release_player_reads`]). See [`crate::holes`].
+    pub fn player_reader(
+        &self,
+        handle: &Handle,
+        file_idx: usize,
+        role: crate::holes::Role,
+    ) -> anyhow::Result<crate::holes::PlayerReader> {
+        crate::holes::PlayerReader::open(&self.holes, handle, file_idx, role)
+    }
+
+    /// Release every player reader of `info_hash`: a read of a missing piece
+    /// returns at once instead of parking, until the reader's next seek. Call
+    /// it only once the player has queued a seek that reopens the stream (its
+    /// demuxer then discards whatever the released read gave). Returns how
+    /// many player readers there were.
+    pub fn release_player_reads(&self, info_hash: &str) -> usize {
+        self.holes.release_player_reads(&info_hash.to_ascii_lowercase())
+    }
+
+    /// Holes the player's reads are parked on, as they are found.
+    pub fn subscribe_holes(&self) -> tokio::sync::broadcast::Receiver<crate::holes::HoleEvent> {
+        self.holes.subscribe()
     }
 
     /// What the swarm delivered to this torrent so far, in bytes (the cost
