@@ -24,6 +24,18 @@ keep-alive every 30 s (`PEER_KEEP_ALIVE`). Test:
 `crates/streaming-server/tests/idle_peers_stay_connected.rs` (an idle
 connection watched for 90 s: dead with one error before, live after).
 
+Also in `src/peer_connection.rs` (review round 3): the writer waited for
+its next message under a fresh `timeout(keep_alive_interval, ..)` each time
+round its loop, and a Have the peer does not need (it has the piece) went
+round the loop without writing anything, restarting the wait. While pieces
+completed more often than the interval, a peer that has them (a seeder we
+are not asking anything of) heard nothing at all and dropped us. The
+keep-alive is now due an interval after the last write (`sleep_until`),
+whatever woke the writer meanwhile. Test:
+`crates/streaming-server/tests/keep_alive_under_haves.rs` (a bare peer
+that has every piece, while about a piece a second completes from another:
+silent 45 s of 45 s before, longest silence 30.0 s after).
+
 ### Change 10: a piece completed after its reservation was released is still checked
 
 `src/torrent_state/live/mod.rs` (`write_to_disk`), `src/rillio_probe.rs`.
@@ -47,6 +59,15 @@ one piece. The probe event `ProbeEvent::ChunkWriteStarting` (emitted after
 the steal check, compiled out without the probe feature) lets
 `crates/streaming-server/tests/completed_piece_is_checked.rs` hold that
 window open: 3 runs of 3 lost the piece before, 3 of 3 pass after.
+
+Also in `src/chunk_tracker.rs` (`mark_piece_downloaded`, review round 3):
+the release put the piece back in the download queue, and the late check
+marked it had without taking it out, so another peer downloaded it again,
+and that copy was counted, timed and announced (Have) a second time. Now a
+had piece leaves the queue, `mark_piece_downloaded` says whether the piece
+was new, and `write_to_disk` counts and announces only a new one. The same
+test checks that no peer downloads the piece again (piece 7 was downloaded
+again from the second seeder before, not after).
 
 ### Change 9: a dead or finished peer no longer strands a piece (upstream 9.x semantics)
 

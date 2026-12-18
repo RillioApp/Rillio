@@ -1973,10 +1973,17 @@ impl PeerHandler {
                 .with_context(|| format!("error checking piece={index}"))?
             {
                 true => {
-                    {
+                    // RILLIO (Change 10): a piece completed twice (the late
+                    // write above, and a copy from the peer it went back to)
+                    // is counted, timed and announced by the first only.
+                    let newly_had = {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         g.get_chunks_mut()?
-                            .mark_piece_downloaded(chunk_info.piece_index);
+                            .mark_piece_downloaded(chunk_info.piece_index)
+                    };
+                    if !newly_had {
+                        debug!("piece={} was already had, not counted again", index);
+                        return Ok(());
                     }
 
                     // Global piece counters.

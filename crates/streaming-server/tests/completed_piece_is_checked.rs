@@ -18,6 +18,8 @@
 //! after the death, so nobody re-reserves the piece while the write is held.
 //! Measured on 2026-12-18 before the fix: 3 runs of 3 lost piece 7 (had
 //! every piece but 6 and 7 after 20 s); after it, 3 of 3 pass in about 4 s.
+//! Review round 3 added the check that the piece, once had, is not
+//! downloaded again (it was, from B, until a had piece left the queue).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -200,6 +202,18 @@ async fn a_piece_completed_after_its_peer_died_is_checked_and_had() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!have(&handle, CORRUPT), "the corrupt piece is never had");
+    // Review round 3, F6: C's death put its pieces back in the download
+    // queue, and the late write then completed and checked one of them.
+    // Had, it leaves the queue: nobody downloads it again (a copy that
+    // completed it a second time would count it, and announce it, twice).
+    let again: Vec<(SocketAddr, u32)> = writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, addr, piece)| *addr != c_addr && held.contains(piece))
+        .map(|(_, addr, piece)| (*addr, *piece))
+        .collect();
+    assert!(again.is_empty(), "a piece completed by the late write was downloaded again: {again:?}");
     let folder = a_dir.join(name);
     let on_disk = std::fs::read(&folder).unwrap();
     for p in (0..PIECES).filter(|&p| p != CORRUPT) {

@@ -249,16 +249,25 @@ impl ChunkTracker {
         }
     }
 
-    pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
+    /// Rillio (README-RILLIO.md, Change 10): says whether the piece was not
+    /// had until now, so a second completion of the same piece (a late write
+    /// that completed it after its peer died, then another peer's copy) is
+    /// counted and announced once; and a had piece leaves the download queue,
+    /// where a dead peer's release may have put it back.
+    #[must_use]
+    pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) -> bool {
         let id = idx.get() as usize;
-        if !self.have.as_slice()[id] {
-            self.have.as_slice_mut().set(id, true);
-            let len = self.lengths.piece_length(idx) as u64;
-            self.hns.have_bytes += len;
-            if self.selected[id] {
-                self.hns.needed_bytes -= len;
-            }
+        self.queue_pieces.set(id, false);
+        if self.have.as_slice()[id] {
+            return false;
         }
+        self.have.as_slice_mut().set(id, true);
+        let len = self.lengths.piece_length(idx) as u64;
+        self.hns.have_bytes += len;
+        if self.selected[id] {
+            self.hns.needed_bytes -= len;
+        }
+        true
     }
 
     pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {
