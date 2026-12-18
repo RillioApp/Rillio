@@ -215,11 +215,13 @@ fn peers(handle: &Handle) -> String {
 /// does on its way to it.
 const LEAD: u64 = 1000;
 
-/// Read up to `offset` (from `LEAD` bytes before it), so that the next read
-/// there continues the reader's data, as a player's read at a hole does (one
-/// the reader jumped to is released only after JUMP_GRACE).
+/// Read up to `offset` (from `LEAD` bytes before it, JUMP_GRACE after the
+/// seek there), so that the next read there continues the reader's data
+/// long after its last jump, as a player's read at a hole does (a read
+/// within JUMP_GRACE of a jump is released only once that is over).
 async fn read_up_to(player: &mut PlayerReader, offset: u64) {
     player.seek(offset - LEAD).await.unwrap();
+    tokio::time::sleep(JUMP_GRACE).await;
     let mut buf = vec![0u8; LEAD as usize];
     while player.position() < offset {
         let room = (offset - player.position()) as usize;
@@ -408,6 +410,24 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     eprintln!("[jump] a read jumped to, asked to be released {:?} after the jump, returned {outcome:?} after {returned:?}", asked.duration_since(jumped_at));
     assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE - 1));
     assert!(returned >= JUMP_GRACE && returned < JUMP_GRACE + PROMPT, "released once parked JUMP_GRACE ({returned:?})");
+
+    // The same when data flowed after the jump before the read parked (review
+    // round 3, F5: MKV's index spanning two pieces, the first had, the
+    // second not): held until JUMP_GRACE after the jump.
+    let lead = (MISSING * PIECE) as u64 - LEAD;
+    player.seek(lead).await.unwrap();
+    let jumped_at = Instant::now();
+    let mut first = vec![0u8; LEAD as usize];
+    assert_eq!(player.read(&mut first).await.unwrap(), ReadOutcome::Data(LEAD as usize), "the bytes before the missing piece");
+    let (outcome, released_at_once) = tokio::join!(player.read(&mut buf), async {
+        tokio::time::sleep(WATCH_TICK).await;
+        a.release_player_reads(&ih)
+    });
+    let returned = jumped_at.elapsed();
+    eprintln!("[jump] data then a park, right after a jump: released at once {released_at_once}, returned {outcome:?} after {returned:?}");
+    assert_eq!(released_at_once, 0, "a read parked right after data that followed a jump is held like the jump");
+    assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE));
+    assert!(returned >= JUMP_GRACE && returned < JUMP_GRACE + PROMPT, "released JUMP_GRACE after the jump ({returned:?})");
     while holes.try_recv().is_ok() {}
 
     // (b) over HTTP: the player's response (`?player=1`) is released, another
@@ -430,6 +450,9 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
         assert_eq!(lead, LEAD as usize, "the bytes before the piece, and no more");
     }
     assert!(tokio::time::timeout(PARK_PROOF, players.chunk()).await.is_err(), "the player's response parks on the missing piece");
+    // A response opens its reader at the range's start: a jump. A player
+    // plays on from it before it meets a hole.
+    tokio::time::sleep(JUMP_GRACE).await;
     let released_at = Instant::now();
     a.release_player_reads(&ih);
     let chunk = tokio::time::timeout(PROMPT, players.chunk()).await.expect("released promptly").unwrap().unwrap();

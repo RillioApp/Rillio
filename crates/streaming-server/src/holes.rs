@@ -25,10 +25,10 @@
 //!    is over, a read waits for its piece again. A reader that is not parked
 //!    is not released, and a release never reaches another offset, so a seek
 //!    that mpv answers without a stream seek (inside its stream buffer)
-//!    cannot carry it to a later read. A read the reader jumped to (a seek and
-//!    no data since, such as MKV's index read on a first seek) is released
-//!    only once it has been parked [`JUMP_GRACE`]: released, it would cost
-//!    the player its index. Nothing is written to the cache and no piece is
+//!    cannot carry it to a later read. A read within [`JUMP_GRACE`] of the
+//!    reader's last jump (such as MKV's index read on a first seek, which may
+//!    span pieces) is released only once that is over: released, it would
+//!    cost the player its index. Nothing is written to the cache and no piece is
 //!    marked as had: what a released read hands out goes to that reader
 //!    only, and the piece downloads normally if a peer with it shows up.
 //! 2. LOOK HARDER. While a player's read is parked on a piece no peer is
@@ -128,9 +128,9 @@ pub const MIN_SEARCH_INTERVAL: Duration = Duration::from_secs(20);
 /// seeks or moves, a read waits for its piece again.
 pub const RELEASE_WINDOW: Duration = Duration::from_millis(500);
 
-/// How long a seek waits before it releases a read the reader jumped to (a
-/// seek, and no data read since) rather than one that continues the data it
-/// was reading. Such a read is usually the demuxer's own: MKV reads its index
+/// How long after a reader's jump (its open, or a seek that moved it) a seek
+/// waits before it releases the reader's parked read. A read soon after a
+/// jump is usually the demuxer's own: MKV reads its index
 /// (Cues, at the end of the file) on its first seek, and when that read is
 /// released mpv drops the index for the whole load and builds one by reading
 /// every cluster from the first up to each seek target (on a torrent, every
@@ -142,7 +142,12 @@ pub const RELEASE_WINDOW: Duration = Duration::from_millis(500);
 /// asked for on a live swarm (the measurement behind [`SEARCH_SETTLE`]), so
 /// five seconds lets an index read finish on a working swarm, while a seek
 /// past a read that cannot finish (its piece is nobody's, or its one peer
-/// stalls) still runs within it: the viewer's seek always works.
+/// stalls) still runs within it: the viewer's seek always works. The grace
+/// runs from the jump, not from the park, and holds whether or not data
+/// flowed since: an index that spans two pieces, the first had and the
+/// second not, reads data and then parks, and that read is the index's too
+/// (review round 3). A read at a hole while playing is long past its jump
+/// and is released at once.
 pub const JUMP_GRACE: Duration = Duration::from_secs(5);
 
 /// How many hole events wait for a slow subscriber before the oldest is
@@ -291,12 +296,9 @@ impl Geometry {
 struct ParkFlags {
     /// Where the read is parked right now.
     at: Option<u64>,
-    /// When the read parked at `at`.
-    parked_since: Option<Instant>,
-    /// The parked read continues the data the reader was reading: it parked
-    /// where the reader's last read of data ended. Otherwise the reader
-    /// jumped there (a seek, and no data read since; see [`JUMP_GRACE`]).
-    continues: bool,
+    /// No release before this: [`JUMP_GRACE`] after the reader's last jump
+    /// (its open, or a seek that moved it), whether or not data flowed since.
+    hold_until: Option<Instant>,
     /// A release: reads at this offset are answered without their piece
     /// until the deadline ([`RELEASE_WINDOW`]), or until the reader seeks or
     /// moves. Granted only to a read parked at that offset.
@@ -310,13 +312,12 @@ struct ParkFlags {
 }
 
 impl ParkFlags {
-    /// A seek wants the parked read released: granted now when the read
-    /// continues the reader's data or has been parked [`JUMP_GRACE`],
-    /// otherwise remembered until then. Whether it was granted now.
+    /// A seek wants the parked read released: granted now when the reader's
+    /// last jump is [`JUMP_GRACE`] old, otherwise remembered until then.
+    /// Whether it was granted now.
     fn ask_release(&mut self, now: Instant) -> bool {
         let Some(at) = self.at else { return false };
-        let jumped_long_enough = self.parked_since.is_some_and(|t| now.saturating_duration_since(t) >= JUMP_GRACE);
-        if self.continues || jumped_long_enough {
+        if self.hold_until.is_none_or(|t| now >= t) {
             self.released = Some((at, now + RELEASE_WINDOW));
             self.release_wanted = false;
             true
@@ -363,8 +364,7 @@ impl Drop for Unparked {
     fn drop(&mut self) {
         let mut park = self.0.park();
         park.at = None;
-        park.parked_since = None;
-        park.continues = false;
+        park.hold_until = None;
         park.release_wanted = false;
         park.hole = None;
     }
@@ -411,8 +411,8 @@ impl HoleHub {
     }
 
     /// Release the parked read of every player reader of `info_hash`, at
-    /// once where it continues the reader's data, after [`JUMP_GRACE`] where
-    /// the reader jumped to it; returns how many were released at once.
+    /// once where the reader's last jump is [`JUMP_GRACE`] old, otherwise
+    /// once it is; returns how many were released at once.
     pub(crate) fn release_player_reads(&self, info_hash: &str) -> usize {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -426,7 +426,7 @@ impl HoleHub {
                 released += 1;
                 tracing::debug!("holes {info_hash}: released the player's read parked at byte {at}");
             } else {
-                tracing::debug!("holes {info_hash}: the player's read at byte {at} was jumped to; released once parked {JUMP_GRACE:?}");
+                tracing::debug!("holes {info_hash}: the player's read at byte {at} follows a jump; released {JUMP_GRACE:?} after it");
             }
         }
         released
@@ -572,9 +572,9 @@ pub struct PlayerReader {
     file_idx: usize,
     geometry: Geometry,
     pos: u64,
-    /// Where the last read of data ended, since the last seek: a read parked
-    /// here continues the data the reader was reading ([`JUMP_GRACE`]).
-    data_end: Option<u64>,
+    /// When the reader last jumped: its open, or a seek that moved it
+    /// ([`JUMP_GRACE`]).
+    jumped_at: Instant,
     park: Option<Park>,
 }
 
@@ -602,7 +602,7 @@ impl PlayerReader {
             file_idx,
             geometry,
             pos: 0,
-            data_end: None,
+            jumped_at: Instant::now(),
             park: None,
         })
     }
@@ -628,7 +628,7 @@ impl PlayerReader {
         let at = self.stream.seek(SeekFrom::Start(pos)).await?;
         if at != self.pos {
             // A jump (a seek to where the reader already is is none).
-            self.data_end = None;
+            self.jumped_at = Instant::now();
         }
         self.pos = at;
         self.park = None;
@@ -646,9 +646,8 @@ impl PlayerReader {
         let to = (self.pos + n as u64).min(self.geometry.len);
         // The FileStream follows, so its piece priority window follows too.
         self.stream.seek(SeekFrom::Start(to)).await?;
+        // The stand-in went out as the stream's data: no jump.
         self.pos = to;
-        // The stand-in went out as the stream's data.
-        self.data_end = Some(to);
         Ok(())
     }
 
@@ -658,7 +657,6 @@ impl PlayerReader {
         if n == 0 {
             ReadOutcome::Eof
         } else {
-            self.data_end = Some(self.pos);
             ReadOutcome::Data(n)
         }
     }
@@ -689,19 +687,13 @@ impl PlayerReader {
             {
                 let now = Instant::now();
                 let mut flags = self.slot.park();
-                if flags.at != Some(self.pos) {
-                    flags.at = Some(self.pos);
-                    flags.parked_since = Some(now);
-                    flags.continues = self.data_end == Some(self.pos);
-                }
+                flags.at = Some(self.pos);
+                flags.hold_until = Some(self.jumped_at + JUMP_GRACE);
                 if flags.release_wanted {
                     flags.ask_release(now);
                 }
                 // When a held-back release falls due (the loop wakes for it).
-                release_due = flags
-                    .release_wanted
-                    .then(|| flags.parked_since.map(|t| t + JUMP_GRACE))
-                    .flatten();
+                release_due = flags.release_wanted.then_some(flags.hold_until).flatten();
                 if flags.take_release(self.pos) {
                     drop(flags);
                     if let Some(park) = &mut self.park {
