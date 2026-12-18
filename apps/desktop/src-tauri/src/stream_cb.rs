@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rillio_streaming_server::engine::{Engine, Handle};
+use rillio_streaming_server::holes::{PlayerReader, ReadOutcome, Role};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::mpv::{
@@ -488,15 +489,17 @@ impl SourceFactory for EngineSources {
                 // file so mpv's opening tail seek does not race the front read.
                 spawn_tail_prefetch(&runtime, &engine, &handle, &ih, idx, len);
 
-                let stream = Arc::clone(&handle)
-                    .stream(idx)
+                // The player's reader: parks on a missing piece like a
+                // FileStream, and is released when the player seeks away from
+                // one or the shell skips a hole (rillio_streaming_server::holes).
+                let reader = engine
+                    .player_reader(&handle, idx, Role::Player)
                     .map_err(|e| format!("{ih}: opening file {idx} failed: {e:#}"))?;
 
-                Ok(Box::new(TorrentSource {
+                Ok(Box::new(PlayerSource {
                     runtime: runtime.clone(),
-                    stream,
+                    reader,
                     len,
-                    pos: 0,
                     cancel: Arc::new(CancelFlag::new()),
                     label: format!("{ih}/{idx}"),
                 }) as Box<dyn ByteSource>)
@@ -543,7 +546,84 @@ impl SourceFactory for ProbeSources {
     }
 }
 
-/// A librqbit `FileStream` driven synchronously from an mpv thread.
+/// The player's reader ([`PlayerReader`]) driven synchronously from mpv's
+/// stream thread. A read of a missing piece parks (cancellable, like
+/// [`TorrentSource`]) until the piece arrives or the reader is released;
+/// a released read answers at once with an error.
+///
+/// Why an error and not zeros (the other stand-in): measured 2026-12-18
+/// (`measure_release_arms_on_mkv_and_mp4`: production libmpv, CPU decode,
+/// generated 60 s H.264/AAC files, one 1 MiB range parked mid-file, the
+/// release right after `time-pos` is set):
+///
+/// - a seek past the gap plays at its target 220-223 ms after the seek
+///   with either answer, MKV and MP4 alike (without a release: never);
+/// - a seek INTO the gap: with an error the read parks again (MKV, MP4),
+///   so the hole is still seen and skipped further; with zeros MP4 played
+///   the whole 1 MiB of zeros as video and never parked again (its demuxer
+///   reached the target by reading forward, with no seek for the release to
+///   end on), MKV logged a resync across them;
+/// - neither ended the file, even with the release 300 ms before the seek.
+struct PlayerSource {
+    runtime: tokio::runtime::Handle,
+    reader: PlayerReader,
+    len: u64,
+    cancel: Arc<CancelFlag>,
+    label: String,
+}
+
+impl ByteSource for PlayerSource {
+    fn size(&mut self) -> Option<u64> {
+        Some(self.len)
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        assert_off_runtime("read")?;
+        if self.cancel.is_cancelled() {
+            return Err(format!("{}: read cancelled", self.label));
+        }
+        let cancel = Arc::clone(&self.cancel);
+        let reader = &mut self.reader;
+        let label = &self.label;
+        self.runtime.block_on(async move {
+            let outcome = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(format!("{label}: read cancelled")),
+                r = reader.read(buf) => r.map_err(|e| format!("{label}: read failed: {e}"))?,
+            };
+            match outcome {
+                ReadOutcome::Data(n) => Ok(n),
+                ReadOutcome::Eof => Ok(0),
+                // The reader stays where it is: mpv's seek repositions it.
+                ReadOutcome::Released(_) => Err(format!("{label}: released for a seek, the piece under the read is missing")),
+            }
+        })
+    }
+
+    fn seek(&mut self, pos: u64) -> Result<u64, String> {
+        assert_off_runtime("seek")?;
+        if pos > self.len {
+            return Err(format!("{}: seek past EOF ({pos} > {})", self.label, self.len));
+        }
+        let cancel = Arc::clone(&self.cancel);
+        let reader = &mut self.reader;
+        let label = &self.label;
+        self.runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(format!("{label}: seek cancelled")),
+                r = reader.seek(pos) => r.map_err(|e| format!("{label}: seek to {pos} failed: {e}")),
+            }
+        })
+    }
+
+    fn canceller(&self) -> Option<Arc<CancelFlag>> {
+        Some(Arc::clone(&self.cancel))
+    }
+}
+
+/// A librqbit `FileStream` driven synchronously from an mpv thread (the
+/// colour prober's reads, [`ProbeSources`]).
 ///
 /// Generic over the stream type so this module never has to name librqbit
 /// (the desktop crate depends on the streaming server, not on librqbit).
@@ -1108,6 +1188,468 @@ mod tests {
         // Sticky: a read issued after the cancel must not sneak through.
         let err = source.read(&mut buf).expect_err("cancel must be sticky");
         assert!(err.contains("cancelled"), "unexpected error: {err}");
+    }
+
+    // -----------------------------------------------------------------------
+    // MEASUREMENT: what mpv does with a released parked read (holes.rs)
+    // -----------------------------------------------------------------------
+
+    /// How a released read of the "missing" range answers.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Answer {
+        Zeros,
+        Error,
+    }
+
+    /// When the release happens relative to the seek.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Order {
+        /// No release at all: the bug as shipped.
+        Never,
+        /// Right after `time-pos` is set (what the shell can do at once).
+        RightAfterSeek,
+        /// The release first, the seek 300 ms later (the order to avoid).
+        BeforeSeek,
+        /// As RightAfterSeek, to a target INSIDE the missing range.
+        IntoTheHole,
+    }
+
+    #[derive(Default)]
+    struct ParkState {
+        released: std::sync::Mutex<bool>,
+        wake: std::sync::Condvar,
+        parked_now: AtomicBool,
+        parks: AtomicU64,
+        zero_bytes: AtomicU64,
+        error_reads: AtomicU64,
+        seeks: AtomicU64,
+    }
+
+    impl ParkState {
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
+    }
+
+    /// A local media file whose bytes `hole` behave like a missing piece:
+    /// a read there parks until released, then answers per `answer` until
+    /// the next seek (exactly the PlayerReader contract).
+    struct ParkingSource {
+        file: std::fs::File,
+        len: u64,
+        pos: u64,
+        hole: std::ops::Range<u64>,
+        answer: Answer,
+        state: Arc<ParkState>,
+        cancel: Arc<CancelFlag>,
+    }
+
+    impl ByteSource for ParkingSource {
+        fn size(&mut self) -> Option<u64> {
+            Some(self.len)
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+            if self.hole.contains(&self.pos) {
+                let mut released = self.state.released.lock().unwrap();
+                if !*released {
+                    self.state.parks.fetch_add(1, Ordering::SeqCst);
+                }
+                while !*released {
+                    if self.cancel.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    self.state.parked_now.store(true, Ordering::SeqCst);
+                    released = self.state.wake.wait_timeout(released, Duration::from_millis(50)).unwrap().0;
+                }
+                self.state.parked_now.store(false, Ordering::SeqCst);
+                drop(released);
+                return match self.answer {
+                    Answer::Zeros => {
+                        let n = ((self.hole.end - self.pos) as usize).min(buf.len());
+                        buf[..n].fill(0);
+                        self.pos += n as u64;
+                        self.file.seek(SeekFrom::Start(self.pos)).map_err(|e| e.to_string())?;
+                        self.state.zero_bytes.fetch_add(n as u64, Ordering::SeqCst);
+                        Ok(n)
+                    }
+                    Answer::Error => {
+                        self.state.error_reads.fetch_add(1, Ordering::SeqCst);
+                        Err("released: the piece is missing".into())
+                    }
+                };
+            }
+            let room = if self.pos < self.hole.start { (self.hole.start - self.pos) as usize } else { buf.len() };
+            let want = buf.len().min(room);
+            let n = self.file.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+            self.pos += n as u64;
+            Ok(n)
+        }
+        fn seek(&mut self, pos: u64) -> Result<u64, String> {
+            self.state.seeks.fetch_add(1, Ordering::SeqCst);
+            *self.state.released.lock().unwrap() = false;
+            self.pos = self.file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+            Ok(self.pos)
+        }
+        fn canceller(&self) -> Option<Arc<CancelFlag>> {
+            Some(Arc::clone(&self.cancel))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ArmResult {
+        stalled_at: f64,
+        target: f64,
+        /// From the seek (or the release when it comes first) to playing at
+        /// the target (time-pos past it by PLAYING_PROOF, which includes
+        /// that much playback).
+        seek_latency: Option<Duration>,
+        /// Playback kept going for a second after landing.
+        plays_on: bool,
+        end_file: Option<(c_int, c_int)>,
+        parks: u64,
+        zero_bytes: u64,
+        error_reads: u64,
+        warn_lines: Vec<String>,
+        cache_state: Option<String>,
+    }
+
+    fn drain(mpv: &Mpv, out: &mut ArmResult) {
+        loop {
+            match mpv.wait_event(0.0) {
+                crate::mpv::MpvEvent::Empty => return,
+                crate::mpv::MpvEvent::EndFile { reason, error, .. } => out.end_file = Some((reason, error)),
+                crate::mpv::MpvEvent::LogMessage { prefix, level, text } => {
+                    if out.warn_lines.len() < 12 {
+                        out.warn_lines.push(format!("[{level}] {prefix}: {text}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn poll_until(mpv: &Mpv, out: &mut ArmResult, timeout: Duration, mut ok: impl FnMut(&Mpv) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            drain(mpv, out);
+            if ok(mpv) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn run_arm(dll: &std::path::Path, media: &std::path::Path, answer: Answer, order: Order) -> ArmResult {
+        let mut out = ArmResult::default();
+        let len = std::fs::metadata(media).unwrap().len();
+        // One 1 MiB "piece" missing, in the middle of the file.
+        let hole = len / 2..len / 2 + 1024 * 1024;
+        let state = Arc::new(ParkState::default());
+        let mpv = Mpv::load(dll).expect("load libmpv");
+        {
+            let (media, state) = (media.to_path_buf(), Arc::clone(&state));
+            let hole = hole.clone();
+            register(&mpv, move |_ih: &str, _idx: u32| {
+                Ok(Box::new(ParkingSource {
+                    file: std::fs::File::open(&media).map_err(|e| e.to_string())?,
+                    len,
+                    pos: 0,
+                    hole: hole.clone(),
+                    answer,
+                    state: Arc::clone(&state),
+                    cancel: Arc::new(CancelFlag::new()),
+                }) as Box<dyn ByteSource>)
+            })
+            .expect("register");
+        }
+        // The shell's own options that matter here: none of the cache ones
+        // are set, so mpv's defaults apply (as in the app).
+        for (k, v) in [("vo", "null"), ("ao", "null"), ("hwdec", "no"), ("idle", "yes"), ("config", "no"), ("terminal", "no")] {
+            mpv.set_option(k, v).unwrap();
+        }
+        mpv.initialize().expect("mpv_initialize");
+        mpv.request_log_messages("warn").unwrap();
+        mpv.command(&["loadfile", &format_url(IH, 0)]).unwrap();
+        assert!(poll_until(&mpv, &mut out, Duration::from_secs(15), |m| prop_f64(m, "duration").is_some_and(|d| d > 1.0)), "no duration");
+        let duration = prop_f64(&mpv, "duration").unwrap();
+        let hole_time = hole.start as f64 / len as f64 * duration;
+        mpv.command(&["seek", &format!("{}", hole_time - 6.0), "absolute"]).unwrap();
+        // Play into the hole until the read parks and the clock stops.
+        let mut last = (0.0, std::time::Instant::now());
+        let stalled = poll_until(&mpv, &mut out, Duration::from_secs(30), |m| {
+            let t = prop_f64(m, "time-pos").unwrap_or(0.0);
+            if (t - last.0).abs() > 0.01 {
+                last = (t, std::time::Instant::now());
+            }
+            state.parked_now.load(Ordering::SeqCst) && last.1.elapsed() > Duration::from_secs(1)
+        });
+        assert!(stalled, "playback never stalled on the parked range");
+        out.stalled_at = prop_f64(&mpv, "time-pos").unwrap_or(f64::NAN);
+        out.cache_state = mpv.get_property_string("demuxer-cache-state");
+        // Past the hole (1 MiB at about 1.1 Mbit/s is about 7.6 s), or 3 s into it.
+        out.target = if order == Order::IntoTheHole { hole_time + 3.0 } else { hole_time + 10.0 };
+        let target = format!("{:.3}", out.target);
+
+        let started = std::time::Instant::now();
+        match order {
+            Order::Never => mpv.set_property("time-pos", &target).unwrap(),
+            Order::RightAfterSeek | Order::IntoTheHole => {
+                mpv.set_property("time-pos", &target).unwrap();
+                state.release();
+            }
+            Order::BeforeSeek => {
+                state.release();
+                std::thread::sleep(Duration::from_millis(300));
+                mpv.set_property("time-pos", &target).unwrap();
+            }
+        }
+        // mpv reports `time-pos` as the target as soon as a seek is queued,
+        // even one that never runs, so "landed" means PLAYING there: the
+        // clock past the target by PLAYING_PROOF.
+        const PLAYING_PROOF: f64 = 0.25;
+        let goal = out.target + PLAYING_PROOF;
+        if poll_until(&mpv, &mut out, Duration::from_secs(8), |m| prop_f64(m, "time-pos").is_some_and(|t| t >= goal)) {
+            out.seek_latency = Some(started.elapsed());
+            let landed = prop_f64(&mpv, "time-pos").unwrap();
+            out.plays_on = poll_until(&mpv, &mut out, Duration::from_secs(5), |m| prop_f64(m, "time-pos").is_some_and(|t| t > landed + 1.0));
+        }
+        drain(&mpv, &mut out);
+        out.parks = state.parks.load(Ordering::SeqCst);
+        out.zero_bytes = state.zero_bytes.load(Ordering::SeqCst);
+        out.error_reads = state.error_reads.load(Ordering::SeqCst);
+        // Unblock a still-parked read so terminate does not wait on it.
+        state.release();
+        drop(mpv);
+        out
+    }
+
+    /// The evidence behind the release mechanism (holes.rs, shell.rs). Runs
+    /// headless CPU-only mpv (`vo=null`, `ao=null`, `hwdec=no`) against
+    /// generated media; needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA (a folder
+    /// with hole.mkv and hole.mp4), hence ignored by default.
+    #[test]
+    #[ignore = "measurement: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA"]
+    fn measure_release_arms_on_mkv_and_mp4() {
+        let dll = dev_dll().expect("RILLIO_LIBMPV");
+        let media_dir = PathBuf::from(std::env::var("RILLIO_HOLE_MEDIA").expect("RILLIO_HOLE_MEDIA"));
+        let arms = [
+            (Answer::Zeros, Order::Never),
+            (Answer::Zeros, Order::RightAfterSeek),
+            (Answer::Error, Order::RightAfterSeek),
+            (Answer::Zeros, Order::BeforeSeek),
+            (Answer::Error, Order::BeforeSeek),
+            (Answer::Zeros, Order::IntoTheHole),
+            (Answer::Error, Order::IntoTheHole),
+        ];
+        for container in ["mkv", "mp4"] {
+            let media = media_dir.join(format!("hole.{container}"));
+            for (answer, order) in arms {
+                let r = run_arm(&dll, &media, answer, order);
+                eprintln!(
+                    "[arm] {container} {answer:?} {order:?}: stalled_at={:.2} target={:.2} latency={:?} plays_on={} end_file={:?} parks={} zero_bytes={} error_reads={}",
+                    r.stalled_at, r.target, r.seek_latency, r.plays_on, r.end_file, r.parks, r.zero_bytes, r.error_reads
+                );
+                eprintln!("[arm]   cache_state={:?}", r.cache_state.as_deref().map(|s| &s[..s.len().min(300)]));
+                for line in &r.warn_lines {
+                    eprintln!("[arm]   {line}");
+                }
+            }
+        }
+    }
+
+    /// How a released HTTP response answers the missing range.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum HttpAnswer {
+        /// Zeros to the end of the range, then the file goes on.
+        Zeros,
+        /// The body is cut (what a read error is on HTTP).
+        Cut,
+    }
+
+    #[derive(Default)]
+    struct HttpHole {
+        requests: AtomicU64,
+        parks: AtomicU64,
+        parked_now: AtomicBool,
+        zero_bytes: AtomicU64,
+        cuts: AtomicU64,
+    }
+
+    /// The HTTP fallback, measured the same way: a loopback range server
+    /// (like the stream route) whose bytes `hole` park until released; a
+    /// response is released when the generation moved on after it started
+    /// (like PlayerReader: a later request starts unreleased).
+    fn run_http_arm(dll: &std::path::Path, media: &std::path::Path, answer: HttpAnswer, order: Order) -> (ArmResult, u64, u64) {
+        use axum::body::Body;
+        use axum::http::{header, HeaderMap, StatusCode};
+        let data = Arc::new(std::fs::read(media).unwrap());
+        let len = data.len() as u64;
+        let hole = len / 2..len / 2 + 1024 * 1024;
+        let stats = Arc::new(HttpHole::default());
+        let (generation, _) = tokio::sync::watch::channel(0u64);
+        let generation = Arc::new(generation);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        {
+            let (data, stats, generation, hole) = (Arc::clone(&data), Arc::clone(&stats), Arc::clone(&generation), hole.clone());
+            let app = axum::Router::new().route(
+                "/media",
+                axum::routing::get(move |headers: HeaderMap| {
+                    let (data, stats, generation, hole) = (Arc::clone(&data), Arc::clone(&stats), Arc::clone(&generation), hole.clone());
+                    async move {
+                        stats.requests.fetch_add(1, Ordering::SeqCst);
+                        let start: u64 = headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("bytes="))
+                            .and_then(|v| v.split('-').next())
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        let mut rx = generation.subscribe();
+                        let born = *rx.borrow_and_update();
+                        const CHUNK: u64 = 64 * 1024;
+                        let body = futures_util::stream::unfold(start, move |pos| {
+                            let (data, stats, hole) = (Arc::clone(&data), Arc::clone(&stats), hole.clone());
+                            let mut rx = rx.clone();
+                            async move {
+                                if pos >= len {
+                                    return None;
+                                }
+                                if hole.contains(&pos) {
+                                    if *rx.borrow() == born {
+                                        stats.parks.fetch_add(1, Ordering::SeqCst);
+                                        stats.parked_now.store(true, Ordering::SeqCst);
+                                        while *rx.borrow_and_update() == born {
+                                            if rx.changed().await.is_err() {
+                                                return None;
+                                            }
+                                        }
+                                        stats.parked_now.store(false, Ordering::SeqCst);
+                                    }
+                                    return match answer {
+                                        HttpAnswer::Zeros => {
+                                            let n = (hole.end - pos).min(CHUNK);
+                                            stats.zero_bytes.fetch_add(n, Ordering::SeqCst);
+                                            Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0u8; n as usize])), pos + n))
+                                        }
+                                        HttpAnswer::Cut => {
+                                            stats.cuts.fetch_add(1, Ordering::SeqCst);
+                                            Some((Err(std::io::Error::other("released")), len))
+                                        }
+                                    };
+                                }
+                                let end = if pos < hole.start { hole.start.min(pos + CHUNK) } else { len.min(pos + CHUNK) };
+                                Some((Ok(axum::body::Bytes::copy_from_slice(&data[pos as usize..end as usize])), end))
+                            }
+                        });
+                        let status = if start > 0 { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+                        let mut response = axum::response::Response::new(Body::from_stream(body));
+                        *response.status_mut() = status;
+                        let h = response.headers_mut();
+                        h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                        h.insert(header::CONTENT_LENGTH, (len - start).to_string().parse().unwrap());
+                        h.insert(header::CONTENT_TYPE, "application/octet-stream".parse().unwrap());
+                        if start > 0 {
+                            h.insert(header::CONTENT_RANGE, format!("bytes {start}-{}/{len}", len - 1).parse().unwrap());
+                        }
+                        response
+                    }
+                }),
+            );
+            rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        }
+
+        let mut out = ArmResult::default();
+        let mpv = Mpv::load(dll).expect("load libmpv");
+        for (k, v) in [("vo", "null"), ("ao", "null"), ("hwdec", "no"), ("idle", "yes"), ("config", "no"), ("terminal", "no"), ("network-timeout", "600")] {
+            mpv.set_option(k, v).unwrap();
+        }
+        mpv.initialize().expect("mpv_initialize");
+        mpv.request_log_messages("warn").unwrap();
+        mpv.command(&["loadfile", &format!("http://127.0.0.1:{port}/media")]).unwrap();
+        assert!(poll_until(&mpv, &mut out, Duration::from_secs(15), |m| prop_f64(m, "duration").is_some_and(|d| d > 1.0)), "no duration");
+        let duration = prop_f64(&mpv, "duration").unwrap();
+        let hole_time = hole.start as f64 / len as f64 * duration;
+        // Refused until playback has started (as in thumbs.rs): retry.
+        let start_at = format!("{}", hole_time - 6.0);
+        assert!(poll_until(&mpv, &mut out, Duration::from_secs(15), |m| m.command(&["seek", &start_at, "absolute"]).is_ok()), "seek refused");
+        let mut last = (0.0, std::time::Instant::now());
+        let stalled = poll_until(&mpv, &mut out, Duration::from_secs(30), |m| {
+            let t = prop_f64(m, "time-pos").unwrap_or(0.0);
+            if (t - last.0).abs() > 0.01 {
+                last = (t, std::time::Instant::now());
+            }
+            stats.parked_now.load(Ordering::SeqCst) && last.1.elapsed() > Duration::from_secs(1)
+        });
+        assert!(stalled, "playback never stalled on the parked range");
+        out.stalled_at = prop_f64(&mpv, "time-pos").unwrap_or(f64::NAN);
+        out.cache_state = mpv.get_property_string("demuxer-cache-state");
+        out.target = if order == Order::IntoTheHole { hole_time + 3.0 } else { hole_time + 10.0 };
+        let cached = crate::hole_skip::cached(out.cache_state.as_deref(), out.target);
+        let target = format!("{:.3}", out.target);
+        let release = || generation.send_modify(|g| *g += 1);
+        let requests_before = stats.requests.load(Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        match order {
+            Order::Never => mpv.set_property("time-pos", &target).unwrap(),
+            Order::RightAfterSeek | Order::IntoTheHole => {
+                mpv.set_property("time-pos", &target).unwrap();
+                release();
+            }
+            Order::BeforeSeek => {
+                release();
+                std::thread::sleep(Duration::from_millis(300));
+                mpv.set_property("time-pos", &target).unwrap();
+            }
+        }
+        const PLAYING_PROOF: f64 = 0.25;
+        let goal = out.target + PLAYING_PROOF;
+        if poll_until(&mpv, &mut out, Duration::from_secs(8), |m| prop_f64(m, "time-pos").is_some_and(|t| t >= goal)) {
+            out.seek_latency = Some(started.elapsed());
+            let landed = prop_f64(&mpv, "time-pos").unwrap();
+            out.plays_on = poll_until(&mpv, &mut out, Duration::from_secs(5), |m| prop_f64(m, "time-pos").is_some_and(|t| t > landed + 1.0));
+        }
+        drain(&mpv, &mut out);
+        out.parks = stats.parks.load(Ordering::SeqCst);
+        out.zero_bytes = stats.zero_bytes.load(Ordering::SeqCst);
+        out.error_reads = stats.cuts.load(Ordering::SeqCst);
+        assert!(!cached, "the target was outside the demuxer cache (a stream seek)");
+        release();
+        drop(mpv);
+        drop(rt);
+        (out, requests_before, stats.requests.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    #[ignore = "measurement: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA"]
+    fn measure_http_release_arms_on_mkv_and_mp4() {
+        let dll = dev_dll().expect("RILLIO_LIBMPV");
+        let media_dir = PathBuf::from(std::env::var("RILLIO_HOLE_MEDIA").expect("RILLIO_HOLE_MEDIA"));
+        let arms = [
+            (HttpAnswer::Zeros, Order::Never),
+            (HttpAnswer::Zeros, Order::RightAfterSeek),
+            (HttpAnswer::Cut, Order::RightAfterSeek),
+            (HttpAnswer::Zeros, Order::IntoTheHole),
+            (HttpAnswer::Cut, Order::IntoTheHole),
+        ];
+        for container in ["mkv", "mp4"] {
+            let media = media_dir.join(format!("hole.{container}"));
+            for (answer, order) in arms {
+                let (r, before, after) = run_http_arm(&dll, &media, answer, order);
+                eprintln!(
+                    "[http] {container} {answer:?} {order:?}: stalled_at={:.2} target={:.2} latency={:?} plays_on={} end_file={:?} parks={} zero_bytes={} cuts={} requests {before}->{after}",
+                    r.stalled_at, r.target, r.seek_latency, r.plays_on, r.end_file, r.parks, r.zero_bytes, r.error_reads
+                );
+                for line in &r.warn_lines {
+                    eprintln!("[http]   {line}");
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

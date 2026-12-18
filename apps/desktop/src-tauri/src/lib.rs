@@ -7,6 +7,7 @@
 mod autosync;
 mod colour;
 mod file_facts;
+mod hole_skip;
 mod probe;
 mod error_chain;
 pub mod mpv;
@@ -2660,6 +2661,8 @@ fn start_streaming_server(app: &tauri::AppHandle) {
         }
         let base_url = advertised.to_string();
         tracing::info!("streaming server bound at {addr} (advertising {base_url})");
+        // Moves the player past holes the engine reports (crate::hole_skip).
+        shell::spawn_hole_skipper(app_handle.clone(), engine.clone(), tokio::runtime::Handle::current());
         app_handle.state::<ServerHandle>().set(ServerState {
             engine,
             router,

@@ -89,6 +89,17 @@ impl NativePlayer {
             NativePlayer::Mpv(ctrl) => ctrl.mpv.set_property(name, value),
         }
     }
+    /// Seek to `target` seconds, releasing a read parked on a missing piece
+    /// so the seek happens now ([`crate::hole_skip::seek_releasing`]).
+    fn seek(&self, app: &AppHandle, target: f64) -> Result<(), String> {
+        use tauri::Manager;
+        let server = app.state::<crate::ServerHandle>().get();
+        match self {
+            NativePlayer::Mpv(ctrl) => {
+                crate::hole_skip::seek_releasing(&ctrl.mpv, server.as_ref().map(|s| &s.engine), target).map(|_| ())
+            }
+        }
+    }
     fn observe_property(&self, name: &str) -> Result<(), String> {
         match self {
             NativePlayer::Mpv(ctrl) => ctrl.mpv.observe_property(name),
@@ -835,8 +846,12 @@ impl Controller {
             // or stripped build that returned None would let that one load play
             // untracked - a knowingly accepted cost, chosen over refusing
             // playback on such a build.
-            let entry = self.mpv.command_entry(&["loadfile", url, "replace"])?;
-            self.colour.lock().unwrap_or_else(|e| e.into_inner()).loaded(url);
+            // The local HTTP stream marks its response as the player's
+            // (`player=1`, see crate::hole_skip::player_url). The colour
+            // store gets the url mpv got: it matches mpv's `path` against it.
+            let played = crate::hole_skip::player_url(url);
+            let entry = self.mpv.command_entry(&["loadfile", &played, "replace"])?;
+            self.colour.lock().unwrap_or_else(|e| e.into_inner()).loaded(&played);
             tracing::debug!("mpv loadfile url={url} start={start:?} entry={entry:?} load={load_id:?}");
             match (entry, load_id) {
                 (Some(entry), Some(load_id)) => loads.record(entry, load_id),
@@ -986,6 +1001,94 @@ fn spawn_event_loop(ctrl: Arc<Controller>, app: AppHandle) {
             }
         })
         .expect("spawn mpv-events thread");
+}
+
+/// The skipper: for the app's lifetime, take the engine's hole reports and
+/// move the player past each hole in the file it is playing
+/// ([`crate::hole_skip::plan`]), telling the viewer (`rillio-hole-skipped`).
+/// A plain thread: it blocks on the engine's runtime, never on a worker.
+pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server::Engine, runtime: tokio::runtime::Handle) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut holes = engine.subscribe_holes();
+    let spawned = std::thread::Builder::new().name("hole-skipper".into()).spawn(move || {
+        let mut last: Option<crate::hole_skip::Landing> = None;
+        loop {
+            let event = match runtime.block_on(holes.recv()) {
+                Ok(event) => event,
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!("holes: the skipper missed {missed} hole reports");
+                    continue;
+                }
+                Err(RecvError::Closed) => return,
+            };
+            skip_hole(&app, &engine, &event, &mut last);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::error!("holes: could not start the skipper thread: {e}");
+    }
+}
+
+fn skip_hole(
+    app: &AppHandle,
+    engine: &rillio_streaming_server::Engine,
+    event: &rillio_streaming_server::holes::HoleEvent,
+    last: &mut Option<crate::hole_skip::Landing>,
+) {
+    use crate::hole_skip::{plan, seek_releasing, Plan};
+    use tauri::Manager;
+    let ctrl = {
+        let state = app.state::<ShellState>();
+        let guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(NativePlayer::Mpv(ctrl)) => Arc::clone(ctrl),
+            None => return,
+        }
+    };
+    let mpv = &ctrl.mpv;
+    let Some(path) = mpv.get_property_string("path") else {
+        tracing::info!("holes: {}#{} reported with nothing playing", event.info_hash, event.file_idx);
+        return;
+    };
+    let Some(playing) = playing_file(engine, &path) else {
+        tracing::info!("holes: {}#{} reported while {path} plays", event.info_hash, event.file_idx);
+        return;
+    };
+    let number = |name: &str| mpv.get_property_string(name).and_then(|v| v.parse::<f64>().ok());
+    let (Some(duration), Some(position)) = (number("duration"), number("time-pos")) else {
+        tracing::warn!("holes: {}#{}: the player reports no duration or position; not skipping", event.info_hash, event.file_idx);
+        return;
+    };
+    match plan(event, (playing.0.as_str(), playing.1), duration, position, last.as_ref()) {
+        Plan::Seek { target, skipped, landing } => {
+            tracing::warn!(
+                "holes: {}#{}: no peer has bytes {}..{}; skipping from {position:.1}s to {target:.1}s",
+                event.info_hash,
+                event.file_idx,
+                event.gap_start,
+                event.gap_end
+            );
+            if let Err(e) = seek_releasing(mpv, Some(engine), target) {
+                tracing::error!("holes: the skip to {target:.1}s failed: {e}");
+                return;
+            }
+            *last = Some(landing);
+            emit(app, "rillio-hole-skipped", serde_json::json!({ "skippedSeconds": skipped }));
+        }
+        Plan::Stay(reason) => tracing::warn!("holes: {}#{}: not skipping: {reason}", event.info_hash, event.file_idx),
+    }
+}
+
+/// The torrent file the player has open: `(info hash, file index)` of a
+/// `rillio://` or local stream url; the stream that names no file (`-1`)
+/// is the file the engine streams for it.
+fn playing_file(engine: &rillio_streaming_server::Engine, path: &str) -> Option<(String, usize)> {
+    let (ih, idx) = crate::colour::torrent_file_of(path)?;
+    let idx = match usize::try_from(idx) {
+        Ok(idx) => idx,
+        Err(_) => engine.main_file(&ih)?,
+    };
+    Some((ih, idx))
 }
 
 fn emit(app: &AppHandle, event: &str, payload: Value) {
@@ -1724,6 +1827,16 @@ pub fn shell_send(
             let value = json_to_mpv_str(list.get(1).unwrap_or(&Value::Null));
             let player = state.ensure(&app)?;
             tracing::debug!("mpv set-prop {name} = {value}");
+            // A seek must happen even while the read is parked on a missing
+            // piece (crate::hole_skip).
+            if name == "time-pos" {
+                let target: f64 = value.parse().map_err(|_| format!("mpv-set-prop time-pos: {value:?} is not a time"))?;
+                if let Err(e) = player.seek(&app, target) {
+                    // As any refused set-prop below (e.g. nothing loaded yet).
+                    tracing::warn!("mpv seek to {target} failed: {e}");
+                }
+                return Ok(());
+            }
             if let Err(e) = player.set_property(name, &value) {
                 // A minimal build may reject a prop (e.g. vo=gpu-next); log but
                 // don't fail the whole load sequence.
