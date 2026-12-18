@@ -326,7 +326,9 @@ impl EngineEnv {
     /// nothing read from the environment: the listener (when the rule opens
     /// it) is on the loopback address, on a port the system picks, with no
     /// UPnP; no DHT; no bundled public tracker on any add or search; a
-    /// source's own trackers only on loopback. Tests and tools build engines
+    /// source's own trackers only on loopback, a magnet's and a `.torrent`
+    /// blob's alike (a blob's web seeds and DHT nodes are left out). Tests
+    /// and tools build engines
     /// this way, so no test binary ever listens on the network, raises a
     /// firewall prompt, asks the router for a mapping, or talks to anything
     /// off the machine (tests/local_only_stays_local.rs).
@@ -3018,9 +3020,59 @@ impl Engine {
     /// Add a raw `.torrent` blob (`POST /create`), downloading only `pick`.
     /// Metadata is immediate. Re-adding a managed torrent returns it untouched.
     pub async fn add_blob(&self, bytes: Vec<u8>, pick: Pick<'_>) -> anyhow::Result<Handle> {
+        let bytes = match self.tracker_reach {
+            crate::trackers::TrackerReach::LoopbackOnly => self.loopback_only_blob(&bytes).await?,
+            // The app's blobs keep their own list (an open item of review
+            // round 3: they are not vetted like a magnet's trackers yet).
+            crate::trackers::TrackerReach::Public => bytes,
+        };
         // A user's add: a probe torrent it finds becomes theirs, inside the
         // registration step (see `add_source`).
         self.add_source(AddTorrent::from_bytes(bytes), pick, Owner::User).await
+    }
+
+    /// A local-only engine's copy of a `.torrent` blob: the same info dict
+    /// (so the same infohash), and of its own trackers only those
+    /// [`Engine::vetted_trackers`] keeps (and the engine's defaults it
+    /// names), as `announce` and a one-tier-each `announce-list`. Everything
+    /// else outside the info dict is left out, web seeds and DHT nodes
+    /// included: nothing in a blob reaches off this machine (review round 3,
+    /// F7; [`EngineEnv::local_only`]).
+    async fn loopback_only_blob(&self, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes_ext::<ByteBuf>(bytes)
+            .context("parsing the torrent's metadata")?;
+        let own: Vec<String> =
+            parsed.meta.iter_announce().map(|t| String::from_utf8_lossy(t.as_ref()).into_owned()).collect();
+        let vetted = self.vetted_trackers(&own).await;
+        let mut kept: Vec<&String> = Vec::new();
+        for t in &own {
+            if (vetted.contains(t) || self.default_trackers.iter().any(|d| d == t)) && !kept.contains(&t) {
+                kept.push(t);
+            }
+        }
+        let refused: Vec<&String> = own.iter().filter(|t| !kept.contains(t)).collect();
+        if !refused.is_empty() {
+            tracing::info!("local-only engine: a .torrent's trackers {refused:?} are not announced to");
+        }
+        let mut out = b"d".to_vec();
+        if let Some(first) = kept.first() {
+            out.extend_from_slice(format!("8:announce{}:{first}13:announce-listl", first.len()).as_bytes());
+            for t in &kept {
+                out.extend_from_slice(format!("l{}:{t}e", t.len()).as_bytes());
+            }
+            out.push(b'e');
+        }
+        out.extend_from_slice(b"4:info");
+        out.extend_from_slice(parsed.info_bytes.as_ref());
+        out.push(b'e');
+        let rebuilt = torrent_from_bytes::<ByteBuf>(&out).context("bug: the rebuilt .torrent does not parse")?;
+        anyhow::ensure!(
+            rebuilt.info_hash == parsed.meta.info_hash,
+            "bug: the rebuilt .torrent changed the infohash ({} to {})",
+            parsed.meta.info_hash.as_string(),
+            rebuilt.info_hash.as_string()
+        );
+        Ok(out)
     }
 
     /// The one place a torrent enters the session. The selection is set AT ADD

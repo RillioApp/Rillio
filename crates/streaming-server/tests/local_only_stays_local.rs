@@ -31,6 +31,12 @@ const PIECE: usize = 16_384;
 const OBSERVE: Duration = Duration::from_secs(15);
 
 fn torrent_with_tracker(name: &str, data: &[u8], tracker: &str) -> Vec<u8> {
+    torrent_with_trackers(name, data, &[tracker])
+}
+
+/// A `.torrent` whose `announce` is the first of `trackers` and whose
+/// `announce-list` names each, one tier apiece.
+fn torrent_with_trackers(name: &str, data: &[u8], trackers: &[&str]) -> Vec<u8> {
     let mut info = Vec::new();
     info.extend_from_slice(format!("d6:lengthi{}e", data.len()).as_bytes());
     info.extend_from_slice(format!("4:name{}:{name}", name.len()).as_bytes());
@@ -42,7 +48,11 @@ fn torrent_with_tracker(name: &str, data: &[u8], tracker: &str) -> Vec<u8> {
         info.extend_from_slice(&h.finish());
     }
     info.extend_from_slice(b"e");
-    let mut t = format!("d8:announce{}:{tracker}4:info", tracker.len()).into_bytes();
+    let mut t = format!("d8:announce{}:{}13:announce-listl", trackers[0].len(), trackers[0]).into_bytes();
+    for tracker in trackers {
+        t.extend_from_slice(format!("l{}:{tracker}e", tracker.len()).as_bytes());
+    }
+    t.extend_from_slice(b"e4:info");
     t.extend_from_slice(&info);
     t.extend_from_slice(b"e");
     t
@@ -91,6 +101,21 @@ async fn a_local_only_engine_reaches_nothing_off_this_machine() {
     let trackers: Vec<String> = handle.shared().trackers.iter().map(|t| t.to_string()).collect();
     if trackers != vec![tracker_url.clone()] {
         wrong.push(format!("a `.torrent` add announces to {} trackers, not just its own loopback one: {trackers:?}", trackers.len()));
+    }
+    // A `.torrent` whose own list also names a tracker off this machine
+    // (review round 3, F7): only the loopback one is announced to. 0.0.0.0
+    // stands for any address off the machine; a packet for it never leaves
+    // the machine, so the run that showed this check failing sent nothing.
+    let off_machine = "udp://0.0.0.0:6969/announce";
+    let other: Vec<u8> = data.iter().map(|b| b ^ 0x5a).collect();
+    let mixed = engine
+        .add_blob(torrent_with_trackers("mixed.bin", &other, &[off_machine, &tracker_url]), Pick::Files(vec![0]))
+        .await
+        .unwrap();
+    mixed.wait_until_initialized().await.unwrap();
+    let trackers: Vec<String> = mixed.shared().trackers.iter().map(|t| t.to_string()).collect();
+    if trackers != vec![tracker_url.clone()] {
+        wrong.push(format!("a `.torrent` naming a tracker off this machine announces to {trackers:?}, not just its loopback one"));
     }
     let _player = engine.player_reader(&handle, 0, Role::Player).unwrap();
     engine.apply_incoming().await;
