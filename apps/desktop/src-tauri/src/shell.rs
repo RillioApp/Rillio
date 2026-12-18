@@ -90,13 +90,16 @@ impl NativePlayer {
         }
     }
     /// Seek to `target` seconds, releasing a read parked on a missing piece
-    /// so the seek happens now ([`crate::hole_skip::seek_releasing`]).
+    /// so the seek happens now ([`crate::hole_skip::Seeks`]). Under the
+    /// player's seek lock, which the hole skipper holds across a whole look.
     fn seek(&self, app: &AppHandle, target: f64) -> Result<(), String> {
         use tauri::Manager;
         let server = app.state::<crate::ServerHandle>().get();
         match self {
             NativePlayer::Mpv(ctrl) => {
-                crate::hole_skip::seek_releasing(&ctrl.mpv, server.as_ref().map(|s| &s.engine), target).map(|_| ())
+                let mut seeks = ctrl.seeks.lock().unwrap_or_else(|e| e.into_inner());
+                let load = ctrl.load_count.load(std::sync::atomic::Ordering::SeqCst);
+                seeks.seek(&ctrl.mpv, server.as_ref().map(|s| &s.engine), load, target).map(|_| ())
             }
         }
     }
@@ -182,7 +185,14 @@ pub struct Controller {
     colour: Mutex<crate::colour::Measurement>,
     /// Counts `loadfile`s: the hole skipper forgets what it knew of the
     /// previous load when this moves on (crate::hole_skip::Skipper).
+    /// Moves only under `seeks`.
     load_count: std::sync::atomic::AtomicU64,
+    /// The player's seeks (crate::hole_skip::Seeks): the viewer's seek and
+    /// the hole skipper's whole look (what it read, then its seek) are made
+    /// under this lock, and so is each `loadfile`, so a landing decided
+    /// before a viewer's seek or a new load is never made after it (review
+    /// round 4, B7).
+    seeks: Mutex<crate::hole_skip::Seeks>,
 }
 
 /// The web player's load ids by mpv playlist entry. ShellVideo sends each
@@ -752,6 +762,7 @@ impl Controller {
             loads: Mutex::new(LoadIds::default()),
             colour: Mutex::new(crate::colour::Measurement::default()),
             load_count: std::sync::atomic::AtomicU64::new(0),
+            seeks: Mutex::new(crate::hole_skip::Seeks::default()),
         })
     }
 
@@ -854,8 +865,14 @@ impl Controller {
             // (`player=1`, see crate::hole_skip::player_url). The colour
             // store gets the url mpv got: it matches mpv's `path` against it.
             let played = crate::hole_skip::player_url(url);
-            self.load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The seek lock spans the new load: a seek or a landing for the
+            // previous one is made before it or not at all (it then sees a
+            // load it was not decided for).
+            let mut seeks = self.seeks.lock().unwrap_or_else(|e| e.into_inner());
+            let load = self.load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let entry = self.mpv.command_entry(&["loadfile", &played, "replace"])?;
+            seeks.loaded(load, start);
+            drop(seeks);
             self.colour.lock().unwrap_or_else(|e| e.into_inner()).loaded(&played);
             tracing::debug!("mpv loadfile url={url} start={start:?} entry={entry:?} load={load_id:?}");
             match (entry, load_id) {
@@ -1041,7 +1058,7 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
                 Some(Err(RecvError::Closed)) => return,
                 None => {}
             }
-            look(&app, &engine, &mut skipper);
+            look(&app, &engine, &runtime, &mut skipper);
         }
     });
     if let Err(e) = spawned {
@@ -1049,9 +1066,10 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
     }
 }
 
-/// One look of the skipper at the player ([`crate::hole_skip::look`]); the
-/// viewer is told once playback runs past a landing.
-fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut crate::hole_skip::Skipper) {
+/// One look of the skipper at the player ([`crate::hole_skip::look`]), under
+/// the player's seek lock; the viewer is told once playback runs past a
+/// landing.
+fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, runtime: &tokio::runtime::Handle, skipper: &mut crate::hole_skip::Skipper) {
     use crate::hole_skip::Looked;
     use std::sync::atomic::Ordering;
     use tauri::Manager;
@@ -1070,8 +1088,11 @@ fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut
         skipper.forget("no player");
         return;
     };
+    let mut seeks = ctrl.seeks.lock().unwrap_or_else(|e| e.into_inner());
     let load = ctrl.load_count.load(Ordering::SeqCst);
-    if let Looked::Skipped { skipped } = crate::hole_skip::look(&ctrl.mpv, engine, load, skipper) {
+    let looked = crate::hole_skip::look(&ctrl.mpv, engine, runtime, &mut seeks, load, skipper);
+    drop(seeks);
+    if let Looked::Skipped { skipped } = looked {
         emit(app, "rillio-hole-skipped", serde_json::json!({ "skippedSeconds": skipped }));
     }
 }

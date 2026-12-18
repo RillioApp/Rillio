@@ -23,6 +23,7 @@ pub mod colour;
 pub mod config;
 pub mod engine;
 pub mod holes;
+pub mod keyframes;
 pub mod location;
 pub mod storage;
 pub mod trackers;

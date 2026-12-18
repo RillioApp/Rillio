@@ -52,7 +52,10 @@
 //!    playback is actually stuck there; a read the embedder marked bypassed
 //!    (its player answered a seek from its cache into data the read does not
 //!    feed, [`crate::Engine::bypass_player_reads`]) is not where playback
-//!    waits, and its hole is never reported or open. A piece some peer has (however slow
+//!    waits, and its hole is never reported or open until the player seeks
+//!    back into its data ([`crate::Engine::unbypass_player_reads`]). Where a
+//!    landing past a hole is stuck, [`crate::Engine::player_hole`] answers
+//!    from the park's own verdict only. A piece some peer has (however slow
 //!    or choked) is never a hole, nor is anything while no peer with known
 //!    pieces is connected ("no peers"), nor a gap that runs to the end of
 //!    the file (there is nothing to land on).
@@ -315,8 +318,31 @@ struct ParkFlags {
     /// Playback no longer waits on this read: the player answered a seek
     /// from its cache, into data this read does not feed
     /// ([`HoleHub::bypass_player_reads`]). Never reported or skipped as a
-    /// hole; still released by a seek. Ends with the park.
+    /// hole; still released by a seek. Ends with the park, or when the
+    /// player seeks back into the data it feeds
+    /// ([`HoleHub::unbypass_player_reads`]).
     bypassed: bool,
+    /// How many parks the reader has had: the current one's number while it
+    /// is parked (a [`ParkId`]). Never reset.
+    parks: u64,
+}
+
+/// One park of one player reader: which read a bypass marked, so that only
+/// that same park (not a later one of the same reader) is ever unmarked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkId {
+    pub reader: u64,
+    /// The reader's park count at that park.
+    pub park: u64,
+}
+
+/// A player read parked on a gap its own latest verdict calls a hole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedHole {
+    /// Where the read is parked (file offset).
+    pub at: u64,
+    /// The gap, as file offsets.
+    pub gap: Range<u64>,
 }
 
 impl ParkFlags {
@@ -352,7 +378,6 @@ impl ParkFlags {
 struct Slot {
     info_hash: String,
     file_idx: usize,
-    geometry: Geometry,
     role: Role,
     park: Mutex<ParkFlags>,
     /// Wakes the reader's park (a release).
@@ -460,46 +485,64 @@ impl HoleHub {
     /// older cached range). Playback then stalls at the end of that range,
     /// not at the parked read, so the read's hole must not be skipped from
     /// there: every parked player read of the torrent is marked bypassed
-    /// until it returns. Returns how many were marked.
-    pub(crate) fn bypass_player_reads(&self, info_hash: &str) -> usize {
+    /// until it returns (or [`Self::unbypass_player_reads`]). Returns the
+    /// parks marked.
+    pub(crate) fn bypass_player_reads(&self, info_hash: &str) -> Vec<ParkId> {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-        let mut bypassed = 0;
-        for slot in readers.values().filter(|s| s.role == Role::Player && s.info_hash == info_hash) {
+        let mut bypassed = Vec::new();
+        for (&reader, slot) in readers.iter().filter(|(_, s)| s.role == Role::Player && s.info_hash == info_hash) {
             let mut park = slot.park();
             if let Some(at) = park.at {
                 park.bypassed = true;
                 park.hole = None;
-                bypassed += 1;
+                bypassed.push(ParkId { reader, park: park.parks });
                 tracing::info!("holes {info_hash}: playback left the player's read parked at byte {at} (a seek answered from the cache); its hole is not skipped");
             }
         }
         bypassed
     }
 
-    /// Where a player read of `info_hash`'s file `file_idx` is parked inside
-    /// `gap` (file offsets) on a piece no peer is known to have and with no
-    /// peer left to try, unless it is bypassed: a landing that fell inside a
-    /// gap waits there for good. `None` when no such read is parked (it
-    /// moved on, or its piece is had or claimed, or a peer may still bring
-    /// it).
-    pub(crate) fn player_parked_in(&self, handle: &Handle, info_hash: &str, file_idx: usize, gap: Range<u64>) -> Option<u64> {
-        let slots: Vec<Arc<Slot>> = self
-            .readers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|s| s.role == Role::Player && s.info_hash == info_hash && s.file_idx == file_idx)
-            .cloned()
-            .collect();
-        slots.iter().find_map(|slot| {
-            let at = {
+    /// The player seeked back, from its cache, into the data the reads of
+    /// `parks` feed (review round 4, B6): playback waits on them again, so
+    /// they are unmarked, but only if every one of them is still that same
+    /// park, still bypassed. Otherwise nothing changes and the answer is
+    /// false: a read that returned since may have been followed by one that
+    /// feeds other data.
+    pub(crate) fn unbypass_player_reads(&self, info_hash: &str, parks: &[ParkId]) -> bool {
+        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Option<Vec<&Arc<Slot>>> = parks
+            .iter()
+            .map(|id| {
+                let slot = readers.get(&id.reader).filter(|s| s.role == Role::Player && s.info_hash == info_hash)?;
                 let park = slot.park();
-                park.at.filter(|at| !park.bypassed && gap.contains(at))?
-            };
-            let piece = slot.geometry.piece_at(at);
-            let picture = handle.piece_picture(piece..piece + 1).ok()?;
-            (picture.unclaimed > 0 && picture.untried_peers == 0).then_some(at)
-        })
+                (park.at.is_some() && park.parks == id.park && park.bypassed).then_some(slot)
+            })
+            .collect();
+        let Some(slots) = slots.filter(|s| !s.is_empty()) else { return false };
+        for slot in slots {
+            slot.park().bypassed = false;
+        }
+        tracing::info!("holes {info_hash}: playback is back in the data of {} bypassed player read(s); their holes count again", parks.len());
+        true
+    }
+
+    /// Where the player's read of `info_hash`'s file `file_idx` is parked,
+    /// and on which gap, while that park's own latest verdict is a hole
+    /// (review round 4, B3: never on a picture alone; the verdict holds for
+    /// a peer still to try, a search still settling, and "no peers"). Never a
+    /// bypassed read. The newest such reader when there are several.
+    pub(crate) fn player_hole(&self, info_hash: &str, file_idx: usize) -> Option<ParkedHole> {
+        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers
+            .iter()
+            .filter(|(_, s)| s.role == Role::Player && s.info_hash == info_hash && s.file_idx == file_idx)
+            .filter_map(|(&reader, slot)| {
+                let park = slot.park();
+                let gap = park.hole.clone().filter(|_| !park.bypassed)?;
+                Some((reader, ParkedHole { at: park.at?, gap }))
+            })
+            .max_by_key(|(reader, _)| *reader)
+            .map(|(_, hole)| hole)
     }
 
     /// Ask for a search of `handle`'s swarm unless one was asked for less
@@ -538,12 +581,11 @@ impl HoleHub {
         (round.generation >= asked && round.ran).then_some(round.at)
     }
 
-    fn register(&self, info_hash: &str, file_idx: usize, geometry: Geometry, role: Role) -> (u64, Arc<Slot>) {
+    fn register(&self, info_hash: &str, file_idx: usize, role: Role) -> (u64, Arc<Slot>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(Slot {
             info_hash: info_hash.to_owned(),
             file_idx,
-            geometry,
             role,
             park: Mutex::new(ParkFlags::default()),
             wake: Notify::new(),
@@ -652,7 +694,7 @@ impl PlayerReader {
         };
         let stream = Arc::clone(handle).stream(file_idx)?;
         let info_hash = handle.info_hash().as_string();
-        let (id, slot) = hub.register(&info_hash, file_idx, geometry, role);
+        let (id, slot) = hub.register(&info_hash, file_idx, role);
         Ok(Self {
             stream: Box::new(stream),
             handle: Arc::clone(handle),
@@ -741,6 +783,7 @@ impl PlayerReader {
             return Ok(self.got(read?));
         }
         let _unparked = Unparked(Arc::clone(&self.slot));
+        self.slot.park().parks += 1;
         loop {
             let piece = self.geometry.piece_at(self.pos);
             let release_due;
@@ -810,6 +853,12 @@ impl PlayerReader {
             return;
         };
         let park = self.park.as_mut().expect("a parked read has a park");
+        if bypassed {
+            // Not reported while bypassed, so the first hole verdict once
+            // playback is back on this read is reported (review round 4,
+            // B6).
+            park.reported = false;
+        }
         match judgement {
             Judgement::Wait => {}
             Judgement::Search => self.hub.search(&self.handle, &info_hash),

@@ -3815,20 +3815,69 @@ impl Engine {
     /// The player answered a seek from its own cache, into data the parked
     /// read of `info_hash` does not feed: that read is not where playback
     /// waits, so its hole is never reported or skipped (it is still released
-    /// by a seek). Ends when the read returns. Returns how many parked player
-    /// reads were marked. See [`crate::holes`].
-    pub fn bypass_player_reads(&self, info_hash: &str) -> usize {
+    /// by a seek). Ends when the read returns, or with
+    /// [`Self::unbypass_player_reads`]. Returns the parks marked. See
+    /// [`crate::holes`].
+    pub fn bypass_player_reads(&self, info_hash: &str) -> Vec<crate::holes::ParkId> {
         self.holes.bypass_player_reads(&info_hash.to_ascii_lowercase())
     }
 
-    /// Where a player read of `info_hash`'s file `file_idx` is parked inside
-    /// `gap` (file offsets) on a piece no peer is known to have and with no
-    /// untried peer left, unless it is bypassed; `None` otherwise. What a
-    /// player's landing inside a gap looks like: it will not move on its own.
-    pub fn player_parked_in(&self, info_hash: &str, file_idx: usize, gap: std::ops::Range<u64>) -> Option<u64> {
-        let info_hash = info_hash.to_ascii_lowercase();
-        let handle = self.get(&info_hash)?;
-        self.holes.player_parked_in(&handle, &info_hash, file_idx, gap)
+    /// The player seeked back, from its cache, into the data the parks
+    /// `parks` (from [`Self::bypass_player_reads`]) feed: they count again,
+    /// if every one is still that same park. False, changing nothing, when
+    /// any of them returned since.
+    pub fn unbypass_player_reads(&self, info_hash: &str, parks: &[crate::holes::ParkId]) -> bool {
+        self.holes.unbypass_player_reads(&info_hash.to_ascii_lowercase(), parks)
+    }
+
+    /// Where the player's read of `info_hash`'s file `file_idx` is parked
+    /// and the gap, while that park's own latest verdict is a hole (and it is
+    /// not bypassed); `None` otherwise. What a player's landing inside a gap
+    /// looks like once the engine is sure: it will not move on its own.
+    pub fn player_hole(&self, info_hash: &str, file_idx: usize) -> Option<crate::holes::ParkedHole> {
+        self.holes.player_hole(&info_hash.to_ascii_lowercase(), file_idx)
+    }
+
+    /// The earliest keyframe of `info_hash`'s file `file_idx` whose reads
+    /// all start at or past byte `from`, by the file's own index (Matroska
+    /// Cues, MP4 sample tables; [`crate::keyframes`]), when the index is
+    /// here. Reads only pieces this side has; never waits for one. Async
+    /// only because librqbit's file stream is made inside a runtime.
+    pub async fn keyframe_from(&self, info_hash: &str, file_idx: usize, from: u64) -> Option<crate::keyframes::Keyframe> {
+        use futures_util::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let handle = self.get(&info_hash.to_ascii_lowercase())?;
+        let (offset, len, piece_len) = handle
+            .with_metadata(|m| {
+                let file = m.file_infos.get(file_idx)?;
+                Some((file.offset_in_torrent, file.len, m.lengths.default_piece_length() as u64))
+            })
+            .ok()
+            .flatten()?;
+        let mut stream = Arc::clone(&handle).stream(file_idx).ok()?;
+        let mut read = |at: u64, n: usize| -> Option<Vec<u8>> {
+            let n = (n as u64).min(len.checked_sub(at)?) as usize;
+            if n == 0 {
+                return Some(Vec::new());
+            }
+            let pieces = ((offset + at) / piece_len) as u32..((offset + at + n as u64 - 1) / piece_len) as u32 + 1;
+            if !pieces.into_iter().all(|p| handle.piece_picture(p..p + 1).is_ok_and(|pic| pic.first_is_had())) {
+                return None;
+            }
+            // Had pieces answer at once; anything else is no index.
+            stream.seek(std::io::SeekFrom::Start(at)).now_or_never()?.ok()?;
+            let mut buf = vec![0u8; n];
+            let mut got = 0;
+            while got < n {
+                match stream.read(&mut buf[got..]).now_or_never()?.ok()? {
+                    0 => return None,
+                    k => got += k,
+                }
+            }
+            Some(buf)
+        };
+        let keyframes = crate::keyframes::matroska(len, &mut read).or_else(|| crate::keyframes::mp4(len, &mut read))?;
+        crate::keyframes::first_from(&keyframes, from)
     }
 
     /// What the swarm delivered to this torrent so far, in bytes (the cost

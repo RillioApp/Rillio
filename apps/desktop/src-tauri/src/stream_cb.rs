@@ -1836,8 +1836,8 @@ mod tests {
                 mpv.set_property("time-pos", &target).unwrap();
                 out.released = release();
             }
-            // As hole_skip::seek_releasing: a target the demuxer holds is
-            // not released.
+            // As hole_skip::Seeks: a target the demuxer holds is not
+            // released.
             Order::WithinBuffer => {
                 mpv.set_property("time-pos", &target).unwrap();
                 out.released = !cached && release();
