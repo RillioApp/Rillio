@@ -12,41 +12,55 @@
 //! resumed from the skipped-to spot).
 //!
 //! Three things live here, for both transports (the `rillio://` byte plane
-//! in the desktop shell and the HTTP stream route in [`crate::stream`]):
+//! in the desktop shell and the HTTP stream route in [`crate::stream`]), and
+//! for the player's readers only ([`Role::Player`]; any other reader parks
+//! like a plain `FileStream`):
 //!
-//! 1. RELEASE. [`PlayerReader`] wraps the `FileStream`. A released reader
-//!    answers a read of a missing piece at once ([`ReadOutcome::Released`])
-//!    instead of parking, until its next [`PlayerReader::seek`]. The embedder
-//!    releases the player's readers ([`crate::Engine::release_player_reads`])
-//!    once the player has queued a seek that must reopen the stream, so the
-//!    demuxer thread comes back and executes it. Nothing is written to the
-//!    cache and no piece is marked as had: what a released read hands out
-//!    goes to that reader only, and the piece downloads normally if a peer
-//!    with it ever shows up.
-//! 2. LOOK HARDER. While a player's read is parked and no connected peer
-//!    advertises the piece (or one does but it has not arrived in
-//!    [`SLOW_PIECE_SEARCH_AFTER`]), the engine searches for peers now: every
-//!    tracker of the torrent is announced to again, the bundled public
-//!    trackers are added, and a new DHT search starts (vendored librqbit,
-//!    Change 8). At most once per [`MIN_SEARCH_INTERVAL`] per torrent.
-//! 3. HOLE VERDICT. A hole is a missing piece that NO connected peer
-//!    advertises once a search round has had [`SEARCH_SETTLE`] to bring
-//!    peers in and the peers it turned up are no longer being dialed (or
-//!    [`DIALS_PATIENCE`] has passed). Then a [`HoleEvent`] names the gap
-//!    (the run of such pieces) and where it ends; the embedder moves the
-//!    player past it. A piece some peer has but sends slowly is never a hole,
-//!    nor is anything while no peer is connected at all (that is "no peers",
-//!    which the player's slow-download screen already covers), nor a gap
-//!    that runs to the end of the file (there is nothing to land on).
+//! 1. RELEASE. The embedder releases the player's readers of a torrent
+//!    ([`crate::Engine::release_player_reads`]) once the player has queued a
+//!    seek that must reopen the stream. A release answers the read that is
+//!    parked at that moment ([`ReadOutcome::Released`]), and any read again
+//!    at that same offset for [`RELEASE_WINDOW`], so the demuxer thread comes
+//!    back and runs the seek; once the reader seeks or moves, or the window
+//!    is over, a read waits for its piece again. A reader that is not parked
+//!    is not released, and a release never reaches another offset, so a seek
+//!    that mpv answers without a stream seek (inside its stream buffer)
+//!    cannot carry it to a later read. Nothing is written to the cache and no piece is
+//!    marked as had: what a released read hands out goes to that reader
+//!    only, and the piece downloads normally if a peer with it shows up.
+//! 2. LOOK HARDER. While a player's read is parked on a piece no peer is
+//!    known to have, the engine asks for a peer search (vendored librqbit,
+//!    Change 8): a new DHT lookup, and a first announce to the bundled public
+//!    trackers not announced to yet. It never re-announces to a tracker ahead
+//!    of the tracker's interval, and never searches a private torrent (it
+//!    finds peers on its tracker's schedule only). At most once per
+//!    [`MIN_SEARCH_INTERVAL`] per torrent.
+//! 3. HOLE VERDICT. A hole is a run of missing pieces no peer is known to
+//!    have (no live peer advertises them, no peer librqbit still retries
+//!    advertised them when it dropped), judged only after the first search
+//!    round that began after the read parked has run and had [`SEARCH_SETTLE`] to
+//!    bring peers in, with every peer whose pieces are not known yet heard
+//!    from (or [`DIALS_PATIENCE`] past). The verdict is re-made every
+//!    [`WATCH_TICK`] while the read stays parked; a [`HoleEvent`] names the
+//!    gap the first time, and [`crate::Engine::open_hole`] answers whether
+//!    it is still one now. The embedder moves the player past it only when
+//!    playback is actually stuck there. A piece some peer has (however slow
+//!    or choked) is never a hole, nor is anything while no peer with known
+//!    pieces is connected ("no peers"), nor a gap that runs to the end of
+//!    the file (there is nothing to land on).
+//!
+//! Known limit: a super-seeding peer reveals its pieces one by one; once it
+//! has revealed some, it looks like a peer that has only those. A live peer
+//! that has revealed nothing yet counts as not known.
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use librqbit::PiecePicture;
+use librqbit::{PiecePicture, PieceStop};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::{broadcast, Notify};
@@ -56,8 +70,8 @@ use crate::engine::Handle;
 /// How often a parked player read re-reads the swarm picture. librqbit has
 /// no signal for "a peer's bitfield changed", so the policy polls. One second
 /// is an order of magnitude under [`SEARCH_SETTLE`], so polling adds at most
-/// a second to any verdict, and a picture costs one walk of at most 128 live
-/// peers' bitfields.
+/// a second to any verdict; a picture is one walk of the peer table that
+/// stops at the first piece some peer has.
 pub const WATCH_TICK: Duration = Duration::from_secs(1);
 
 /// How long a search round's results get before they count. A UDP tracker
@@ -68,37 +82,56 @@ pub const WATCH_TICK: Duration = Duration::from_secs(1);
 /// byte about 1 s after live. Ten seconds covers that.
 pub const SEARCH_SETTLE: Duration = Duration::from_secs(10);
 
-/// How long past [`SEARCH_SETTLE`] the verdict waits for peers still being
-/// dialed. A dial that is never answered is dropped at the engine's connect
-/// timeout (10 s, `PeerConnectionOptions::connect_timeout`), and the dials run
-/// 128 at a time, so three connect timeouts lets a few hundred queued
-/// addresses be tried. Past it the verdict is made on the peers that did
-/// connect: a swarm that keeps feeding dead addresses must not freeze the
-/// player forever, which is the bug this module exists for.
+/// How long past [`SEARCH_SETTLE`] the verdict waits for peers whose pieces
+/// are not known yet (queued, being dialed, waiting to be redialed, or live
+/// with nothing advertised). A dial that is never answered is dropped at the
+/// engine's connect timeout (10 s, `PeerConnectionOptions::connect_timeout`),
+/// and the dials run 128 at a time, so three connect timeouts lets a few
+/// hundred queued addresses be tried. Past it the verdict is made on the
+/// peers that are known: a swarm that keeps feeding dead addresses must not
+/// freeze the player forever, which is the bug this module exists for. A
+/// peer that advertised the piece when it dropped holds the verdict for as
+/// long as librqbit retries it (its backoff gives up after a day), patience
+/// or not: a holder that may come back is never a hole. Measured 2026-12-18
+/// (tests/torrent_holes.rs): a loopback swarm already holds a few such
+/// unanswered addresses (some the trackers and the DHT hand back, this
+/// side's own among them), so a hole is reported about SEARCH_SETTLE +
+/// DIALS_PATIENCE (40 s) after the read parks.
 pub const DIALS_PATIENCE: Duration = Duration::from_secs(30);
 
-/// A piece some connected peer has, still missing after this long, also
-/// triggers a search (for more or faster peers); it is never a hole. Longer
-/// than one 4 MiB piece (a common size for video torrents) takes from a single
-/// peer at 1 MB/s, so a healthy swarm never trips it.
-pub const SLOW_PIECE_SEARCH_AFTER: Duration = Duration::from_secs(10);
+/// The least time between two searches of one torrent. A search is a DHT
+/// lookup (and a first announce to trackers not announced to yet), and a
+/// new one ends the previous lookup, so one runs at a time. A verdict needs
+/// a search that began after its read parked, so this is also the longest a
+/// new park (the viewer seeked back to the same gap) waits for its search:
+/// twice SEARCH_SETTLE keeps that wait short while a stuck playhead costs at
+/// most three lookups a minute.
+pub const MIN_SEARCH_INTERVAL: Duration = Duration::from_secs(20);
 
-/// The least time between two searches of one torrent. A search re-announces
-/// to every tracker ahead of the interval the tracker asked for (often many
-/// minutes); once a minute while the playhead is stuck is the pace of a
-/// person pressing "force re-announce" in a desktop client, and keeps the DHT
-/// queries modest.
-pub const MIN_SEARCH_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a release holds for reads at the offset it was granted at. A
+/// demuxer may read the released offset more than once before it gets back
+/// to the queued seek: measured 2026-12-18 (desktop stream_cb
+/// `measure_release_arms_on_mkv_and_mp4`), MKV reads it three times in all
+/// before it runs the seek, and a release that answered only one read left
+/// the second parked with the seek still queued behind it (MP4 seeked after
+/// one). With this window a seek past the gap played in 221-231 ms, also
+/// with the release 300 ms before the seek, and one back inside mpv's
+/// stream buffer played and then parked at the gap again (no end of file
+/// anywhere). The demuxer rereads at once, so half a second is a wide margin;
+/// it is short so that a seek mpv answers without a stream seek (inside its
+/// stream buffer) cannot carry the release far: past it, or once the reader
+/// seeks or moves, a read waits for its piece again.
+pub const RELEASE_WINDOW: Duration = Duration::from_millis(500);
 
 /// How many hole events wait for a slow subscriber before the oldest is
 /// dropped (the subscriber is told it lagged). A player reports at most one
 /// per parked read.
 const HOLE_EVENTS_CAPACITY: usize = 32;
 
-/// Who opened a reader. Only the player's readers are ever released: a
-/// released read is answered without the piece, which is right for a read the
-/// player is about to abandon for a seek and wrong for anything else (a seek
-/// preview, the colour prober, an external player on the HTTP route).
+/// Who opened a reader. Only the player's readers are watched and released:
+/// a released read is answered without the piece, which is right for a read
+/// the player is about to abandon for a seek and wrong for anything else (a
+/// seek preview, the colour prober, an external player on the HTTP route).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Player,
@@ -116,12 +149,13 @@ pub struct HoleEvent {
     /// Where the read is parked.
     pub at: u64,
     /// The gap: from the start of the first missing piece (clipped to the
-    /// file) to the start of the first piece after it that this side has or a
-    /// connected peer advertises.
+    /// file) to the start of the first piece after it that this side has or
+    /// a peer is known to have.
     pub gap_start: u64,
     pub gap_end: u64,
     pub file_len: u64,
-    /// Connected peers when the verdict was made; none of them has the gap.
+    /// Live peers with known pieces when the verdict was made; none of them
+    /// has the gap.
     pub live_peers: usize,
 }
 
@@ -130,10 +164,11 @@ pub struct HoleEvent {
 pub enum ReadOutcome {
     /// `n` bytes of the file, from the swarm or the cache.
     Data(usize),
-    /// The reader is released and the piece under it is missing: up to `n`
-    /// bytes (to the end of that piece, at most the buffer) are NOT there. The
-    /// reader has not moved; the transport either hands out a stand-in for
-    /// them and calls [`PlayerReader::advance_released`], or fails the read.
+    /// The read was parked and got released: up to `n` bytes (to the end of
+    /// that piece, at most the buffer) are NOT there. The reader has not
+    /// moved; the transport either hands out a stand-in for them and calls
+    /// [`PlayerReader::advance_released`], or fails the read. The next read
+    /// waits for its piece again.
     Released(usize),
     /// End of file.
     Eof,
@@ -146,51 +181,51 @@ pub(crate) enum Judgement {
     Wait,
     /// Keep waiting, and search for peers (rate-limited by the caller).
     Search,
-    /// A hole: pieces `gap` (absolute indices) are missing and advertised by
-    /// no connected peer; `gap.end` is had or advertised.
+    /// A hole: pieces `gap` (absolute indices) are missing and no peer is
+    /// known to have them; `gap.end` is had or claimed.
     Hole { gap: Range<u32> },
-    /// No connected peer has the piece and nothing after it in the file is
-    /// had or advertised: there is no place to land, keep waiting.
+    /// No peer is known to have the piece and nothing after it in the file
+    /// is had or claimed: there is no place to land; keep waiting.
     NoLanding,
 }
 
-/// The clocks the verdict reads: how long the read has been parked on this
-/// piece, and how long ago the latest search round of the torrent began.
+/// The clocks the verdict reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clocks {
+    /// How long the read has been parked on this piece.
     pub parked_for: Duration,
-    pub round_age: Option<Duration>,
+    /// How long ago the first search round that was asked for at or after
+    /// the park was taken up, if one was and it ran (a round from before the
+    /// park, or one that found nothing to search with, does not count).
+    pub round: Option<Duration>,
 }
 
-/// The policy, pure: `picture` starts at the parked piece and runs to the
-/// file's last piece.
+/// The policy, pure: `picture` starts at the parked piece and runs at most to
+/// the file's last piece.
 pub(crate) fn judge(picture: &PiecePicture, clocks: Clocks) -> Judgement {
-    let (Some(&have), Some(&holders)) = (picture.have.first(), picture.holders.first()) else {
-        return Judgement::Wait;
-    };
-    if have {
-        // Arrived between the park and the picture.
+    if picture.unclaimed == 0 {
+        // Had, or some peer has it, or had it and is being redialed: slow,
+        // choked or reconnecting, never a hole.
         return Judgement::Wait;
     }
-    if holders > 0 {
-        // A connected peer has it: slow, not a hole.
-        return if clocks.parked_for >= SLOW_PIECE_SEARCH_AFTER { Judgement::Search } else { Judgement::Wait };
-    }
-    // Nobody connected has it. Search, and judge only once a round settled.
-    let Some(round_age) = clocks.round_age else {
+    // Nobody is known to have it. Judge only after a round of our own.
+    let Some(round) = clocks.round else {
         return Judgement::Search;
     };
-    if picture.live_peers == 0 || round_age < SEARCH_SETTLE {
+    if clocks.parked_for < SEARCH_SETTLE || round < SEARCH_SETTLE {
+        return Judgement::Wait;
+    }
+    if picture.live_peers == 0 {
+        // No peer with known pieces at all: "no peers", not a hole.
         return Judgement::Search;
     }
-    if picture.dialing > 0 && round_age < SEARCH_SETTLE + DIALS_PATIENCE {
-        return Judgement::Search;
+    if picture.unknown_peers > 0 && round < SEARCH_SETTLE + DIALS_PATIENCE {
+        return Judgement::Wait;
     }
-    let run = picture.have.iter().zip(&picture.holders).take_while(|(have, holders)| !**have && **holders == 0).count();
-    if run == picture.have.len() {
-        return Judgement::NoLanding;
+    match picture.stop {
+        None => Judgement::NoLanding,
+        Some(PieceStop::Had | PieceStop::Claimed) => Judgement::Hole { gap: picture.first..picture.first + picture.unclaimed },
     }
-    Judgement::Hole { gap: picture.first..picture.first + run as u32 }
 }
 
 /// A file's place in its torrent's pieces.
@@ -221,31 +256,88 @@ impl Geometry {
     }
 }
 
+/// A player reader's park, as the hub sees it.
+#[derive(Debug, Default)]
+struct ParkFlags {
+    /// Where the read is parked right now.
+    at: Option<u64>,
+    /// A release: reads at this offset are answered without their piece
+    /// until the deadline ([`RELEASE_WINDOW`]), or until the reader seeks or
+    /// moves. Granted only to a read parked at that offset.
+    released: Option<(u64, Instant)>,
+    /// The gap, as file offsets, while the latest verdict on this park is a
+    /// hole.
+    hole: Option<Range<u64>>,
+}
+
+impl ParkFlags {
+    /// Whether a read at `pos` is released now; drops a release that no
+    /// longer applies.
+    fn take_release(&mut self, pos: u64) -> bool {
+        match self.released {
+            Some((at, until)) if at == pos && Instant::now() < until => true,
+            _ => {
+                self.released = None;
+                false
+            }
+        }
+    }
+}
+
 /// One registered reader, as the hub sees it.
 struct Slot {
     info_hash: String,
     role: Role,
-    released: AtomicBool,
+    park: Mutex<ParkFlags>,
     /// Wakes the reader's park (a release).
     wake: Notify,
+}
+
+impl Slot {
+    fn park(&self) -> std::sync::MutexGuard<'_, ParkFlags> {
+        self.park.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Clears a reader's park when its read returns or is dropped mid-park (a
+/// cancelled read, a closed HTTP response). A release outlives it (it ends
+/// on its own terms, see [`ParkFlags::released`]).
+struct Unparked(Arc<Slot>);
+
+impl Drop for Unparked {
+    fn drop(&mut self) {
+        let mut park = self.0.park();
+        park.at = None;
+        park.hole = None;
+    }
+}
+
+/// A search asked for.
+struct Search {
+    asked: Instant,
+    /// The request's generation; `None` when it was refused.
+    generation: Option<u64>,
 }
 
 /// The engine-wide state: who reads what, when each torrent was last
 /// searched, and the hole events.
 pub(crate) struct HoleHub {
     readers: Mutex<HashMap<u64, Arc<Slot>>>,
-    searches: Mutex<HashMap<String, Instant>>,
+    searches: Mutex<HashMap<String, Search>>,
     events: broadcast::Sender<HoleEvent>,
     next_id: AtomicU64,
-    /// The bundled public trackers a search adds (the engine's defaults).
+    /// The public trackers a search adds (the engine's bundled list).
     bundled: Vec<url::Url>,
 }
 
 impl HoleHub {
-    pub(crate) fn new(bundled: &[&str]) -> Self {
+    pub(crate) fn new<S: AsRef<str>>(bundled: &[S]) -> Self {
         let bundled = bundled
             .iter()
-            .map(|t| url::Url::parse(t).unwrap_or_else(|e| panic!("bundled tracker {t:?} is not a url: {e}")))
+            .map(|t| {
+                let t = t.as_ref();
+                url::Url::parse(t).unwrap_or_else(|e| panic!("bundled tracker {t:?} is not a url: {e}"))
+            })
             .collect();
         Self {
             readers: Mutex::new(HashMap::new()),
@@ -260,43 +352,68 @@ impl HoleHub {
         self.events.subscribe()
     }
 
-    /// Release every player reader of `info_hash`; returns how many there were.
+    /// Release the parked read of every player reader of `info_hash`;
+    /// returns how many there were.
     pub(crate) fn release_player_reads(&self, info_hash: &str) -> usize {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         let mut released = 0;
         for slot in readers.values().filter(|s| s.role == Role::Player && s.info_hash == info_hash) {
-            slot.released.store(true, Ordering::SeqCst);
-            // A permit if the reader is not waiting right now.
-            slot.wake.notify_one();
-            released += 1;
+            let mut park = slot.park();
+            if let Some(at) = park.at {
+                park.released = Some((at, Instant::now() + RELEASE_WINDOW));
+                slot.wake.notify_one();
+                released += 1;
+            }
         }
         released
     }
 
-    /// Search `handle`'s swarm now unless it was searched less than
-    /// [`MIN_SEARCH_INTERVAL`] ago. Returns when the latest round began.
-    pub(crate) fn search(&self, handle: &Handle, info_hash: &str) -> Instant {
-        let now = Instant::now();
-        let mut searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&at) = searches.get(info_hash) {
-            if now.duration_since(at) < MIN_SEARCH_INTERVAL {
-                return at;
-            }
+    /// The gap reader `reader` is parked on at `at`, while the verdict on it
+    /// is a hole (re-made every [`WATCH_TICK`]); `None` once the read moved
+    /// on, got its piece, or the verdict changed.
+    pub(crate) fn open_hole(&self, reader: u64, at: u64) -> Option<Range<u64>> {
+        let slot = Arc::clone(self.readers.lock().unwrap_or_else(|e| e.into_inner()).get(&reader)?);
+        let park = slot.park();
+        if park.at != Some(at) {
+            return None;
         }
-        if handle.search_peers_now(&self.bundled) {
-            tracing::info!("holes {info_hash}: the playing read is stuck, searching for peers now");
-            searches.insert(info_hash.to_owned(), now);
-            now
-        } else {
-            // Not live (paused, initializing): nothing searched. Not recorded,
-            // so the next tick asks again.
-            now
-        }
+        park.hole.clone()
     }
 
-    /// When the latest search round of `info_hash` began, if any.
-    fn last_round(&self, info_hash: &str) -> Option<Instant> {
-        self.searches.lock().unwrap_or_else(|e| e.into_inner()).get(info_hash).copied()
+    /// Ask for a search of `handle`'s swarm unless one was asked for less
+    /// than [`MIN_SEARCH_INTERVAL`] ago.
+    fn search(&self, handle: &Handle, info_hash: &str) {
+        let now = Instant::now();
+        let mut searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
+        if searches.get(info_hash).is_some_and(|s| now.duration_since(s.asked) < MIN_SEARCH_INTERVAL) {
+            return;
+        }
+        let generation = match handle.search_peers_now(&self.bundled) {
+            Ok(generation) => {
+                tracing::info!("holes {info_hash}: the playing read is stuck, searching for peers (round {generation})");
+                Some(generation)
+            }
+            Err(e) => {
+                tracing::warn!("holes {info_hash}: the playing read is stuck and no peer search can run: {e:#}");
+                None
+            }
+        };
+        searches.insert(info_hash.to_owned(), Search { asked: now, generation });
+    }
+
+    /// When the latest search round of `info_hash` was taken up, if it was
+    /// asked for at or after `since` and it ran.
+    fn round_since(&self, handle: &Handle, info_hash: &str, since: Instant) -> Option<Instant> {
+        let asked = {
+            let searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
+            let search = searches.get(info_hash)?;
+            if search.asked < since {
+                return None;
+            }
+            search.generation?
+        };
+        let round = handle.peer_search_round()?;
+        (round.generation >= asked && round.ran).then_some(round.at)
     }
 
     fn register(&self, info_hash: &str, role: Role) -> (u64, Arc<Slot>) {
@@ -304,7 +421,7 @@ impl HoleHub {
         let slot = Arc::new(Slot {
             info_hash: info_hash.to_owned(),
             role,
-            released: AtomicBool::new(false),
+            park: Mutex::new(ParkFlags::default()),
             wake: Notify::new(),
         });
         self.readers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::clone(&slot));
@@ -326,6 +443,18 @@ impl<T: AsyncRead + AsyncSeek + Send + Unpin> ByteStream for T {}
 struct Park {
     piece: u32,
     since: Instant,
+    /// When the first search round that counts for this park (asked for
+    /// after it, and it ran) was taken up. Kept once seen: a later round
+    /// (a peer dropped for a moment and a search was asked again) adds peers
+    /// but does not restart the settle and the patience. Measured on the
+    /// desktop end-to-end test (2026-12-18): reading only the latest round,
+    /// no verdict came in 90 s, because the one seeder's idle connection
+    /// dropped (the engine's 60 s peer read timeout is shorter than
+    /// librqbit's 120 s keep-alive), the next look saw no live peer and
+    /// searched again, and that new round restarted the clock just before
+    /// it ran out. Keeping the first round, the hole came 57 s after the
+    /// stall.
+    round: Option<Instant>,
     reported: bool,
     no_landing_logged: bool,
 }
@@ -388,13 +517,13 @@ impl PlayerReader {
         self.pos
     }
 
-    /// Reposition. Ends a release: what the player reads from here on is
-    /// waited for again.
+    /// Reposition.
     pub async fn seek(&mut self, pos: u64) -> std::io::Result<u64> {
         let at = self.stream.seek(SeekFrom::Start(pos)).await?;
         self.pos = at;
         self.park = None;
-        self.slot.released.store(false, Ordering::SeqCst);
+        // The seek a release was for ran: it ends here.
+        self.slot.park().released = None;
         Ok(at)
     }
 
@@ -408,9 +537,19 @@ impl PlayerReader {
         Ok(())
     }
 
+    fn got(&mut self, n: usize) -> ReadOutcome {
+        self.pos += n as u64;
+        self.park = None;
+        if n == 0 {
+            ReadOutcome::Eof
+        } else {
+            ReadOutcome::Data(n)
+        }
+    }
+
     /// Read at the current position. Parks while the piece under it is
-    /// missing (searching and judging as the module doc says) unless the
-    /// reader is or gets released.
+    /// missing; a player's read searches and judges while it does (as the
+    /// module doc says) and returns early if it is released.
     pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<ReadOutcome> {
         use futures_util::FutureExt;
         if self.pos >= self.geometry.len {
@@ -419,91 +558,110 @@ impl PlayerReader {
         if buf.is_empty() {
             return Ok(ReadOutcome::Data(0));
         }
+        if self.slot.role != Role::Player {
+            let n = self.stream.read(buf).await?;
+            return Ok(self.got(n));
+        }
+        // The piece is there: FileStream answers in this one poll.
+        if let Some(read) = self.stream.read(buf).now_or_never() {
+            return Ok(self.got(read?));
+        }
+        let _unparked = Unparked(Arc::clone(&self.slot));
         loop {
-            // The piece is there: FileStream answers in this one poll.
-            if let Some(read) = self.stream.read(buf).now_or_never() {
-                let n = read?;
-                self.pos += n as u64;
-                self.park = None;
-                return Ok(if n == 0 { ReadOutcome::Eof } else { ReadOutcome::Data(n) });
-            }
             let piece = self.geometry.piece_at(self.pos);
-            if self.slot.released.load(Ordering::SeqCst) {
-                let to_piece_end = self.geometry.piece_end(piece) - self.pos;
-                return Ok(ReadOutcome::Released((to_piece_end as usize).min(buf.len())));
+            {
+                let mut flags = self.slot.park();
+                flags.at = Some(self.pos);
+                if flags.take_release(self.pos) {
+                    drop(flags);
+                    if let Some(park) = &mut self.park {
+                        // Waited for again: a later verdict reports again.
+                        park.reported = false;
+                    }
+                    let to_piece_end = self.geometry.piece_end(piece) - self.pos;
+                    return Ok(ReadOutcome::Released((to_piece_end as usize).min(buf.len())));
+                }
             }
             if self.park.as_ref().map(|p| p.piece) != Some(piece) {
-                self.park = Some(Park { piece, since: Instant::now(), reported: false, no_landing_logged: false });
+                self.park = Some(Park { piece, since: Instant::now(), round: None, reported: false, no_landing_logged: false });
             }
             self.watch(piece);
             let notified = self.slot.wake.notified();
-            tokio::select! {
-                read = self.stream.read(buf) => {
-                    let n = read?;
-                    self.pos += n as u64;
-                    self.park = None;
-                    return Ok(if n == 0 { ReadOutcome::Eof } else { ReadOutcome::Data(n) });
-                }
-                () = notified => {}
-                () = tokio::time::sleep(WATCH_TICK) => {}
+            let read = tokio::select! {
+                read = self.stream.read(buf) => Some(read?),
+                () = notified => None,
+                () = tokio::time::sleep(WATCH_TICK) => None,
+            };
+            if let Some(n) = read {
+                return Ok(self.got(n));
             }
         }
     }
 
-    /// One look at the swarm for the parked piece: search, report a hole.
+    /// One look at the swarm for the parked piece: search, judge, report.
     fn watch(&mut self, piece: u32) {
         let info_hash = self.slot.info_hash.clone();
-        let picture = match self.handle.piece_picture(piece..self.geometry.last_piece() + 1) {
-            Ok(p) => p,
+        let verdict = match self.handle.piece_picture(piece..self.geometry.last_piece() + 1) {
+            Ok(picture) => {
+                let park = self.park.as_mut().expect("a parked read has a park");
+                if park.round.is_none() {
+                    park.round = self.hub.round_since(&self.handle, &info_hash, park.since);
+                }
+                let clocks = Clocks {
+                    parked_for: park.since.elapsed(),
+                    round: park.round.map(|at| at.elapsed()),
+                };
+                Some((judge(&picture, clocks), picture.live_peers))
+            }
             // Paused or initializing: no swarm to judge; the read waits.
-            Err(_) => return,
+            Err(_) => None,
+        };
+        let hole = match &verdict {
+            Some((Judgement::Hole { gap }, _)) => Some(self.geometry.piece_start(gap.start)..self.geometry.piece_start(gap.end)),
+            _ => None,
+        };
+        self.slot.park().hole = hole.clone();
+        let Some((judgement, live_peers)) = verdict else {
+            return;
         };
         let park = self.park.as_mut().expect("a parked read has a park");
-        let now = Instant::now();
-        let clocks = Clocks {
-            parked_for: now.duration_since(park.since),
-            round_age: self.hub.last_round(&info_hash).map(|at| now.duration_since(at)),
-        };
-        match judge(&picture, clocks) {
+        match judgement {
             Judgement::Wait => {}
-            Judgement::Search => {
-                self.hub.search(&self.handle, &info_hash);
-            }
+            Judgement::Search => self.hub.search(&self.handle, &info_hash),
             Judgement::NoLanding => {
                 // Still look for peers; nothing to skip to yet.
                 self.hub.search(&self.handle, &info_hash);
                 if !park.no_landing_logged {
                     park.no_landing_logged = true;
                     tracing::warn!(
-                        "holes {info_hash}#{}: piece {piece} is missing and nothing after it is had or advertised \
-                         ({} live peers); waiting",
+                        "holes {info_hash}#{}: piece {piece} is missing and nothing after it is had or claimed \
+                         ({live_peers} live peers); waiting",
                         self.file_idx,
-                        picture.live_peers
                     );
                 }
             }
             Judgement::Hole { gap } => {
-                if park.reported || self.slot.role != Role::Player {
+                if park.reported {
                     return;
                 }
                 park.reported = true;
+                let bytes = hole.expect("a hole verdict has a gap");
                 let event = HoleEvent {
                     reader: self.id,
                     info_hash: info_hash.clone(),
                     file_idx: self.file_idx,
                     at: self.pos,
-                    gap_start: self.geometry.piece_start(gap.start),
-                    gap_end: self.geometry.piece_start(gap.end),
+                    gap_start: bytes.start,
+                    gap_end: bytes.end,
                     file_len: self.geometry.len,
-                    live_peers: picture.live_peers,
+                    live_peers,
                 };
                 tracing::warn!(
-                    "holes {info_hash}#{}: no connected peer has pieces {gap:?} (bytes {}..{} of {}), {} live peers",
+                    "holes {info_hash}#{}: no peer is known to have pieces {gap:?} (bytes {}..{} of {}), {live_peers} live peers",
                     self.file_idx,
                     event.gap_start,
                     event.gap_end,
                     event.file_len,
-                    event.live_peers
                 );
                 // No subscriber is not an error: nobody to move a player.
                 let _ = self.hub.events.send(event);
@@ -522,54 +680,84 @@ impl Drop for PlayerReader {
 mod tests {
     use super::*;
 
-    fn picture(have: &[bool], holders: &[u32], live_peers: usize, dialing: usize) -> PiecePicture {
-        PiecePicture { first: 10, have: have.to_vec(), holders: holders.to_vec(), live_peers, dialing }
+    /// From piece 10: `unclaimed` pieces nobody is known to have, then
+    /// `stop`.
+    fn picture(unclaimed: u32, stop: Option<PieceStop>, live_peers: usize, unknown_peers: usize) -> PiecePicture {
+        PiecePicture { first: 10, unclaimed, stop, live_peers, unknown_peers }
     }
 
-    fn settled() -> Clocks {
-        Clocks { parked_for: SEARCH_SETTLE, round_age: Some(SEARCH_SETTLE) }
+    fn clocks(parked_for: Duration, round: Option<Duration>) -> Clocks {
+        Clocks { parked_for, round }
     }
+
+    const LONG: Duration = Duration::from_secs(3600);
 
     #[test]
     fn a_piece_some_peer_has_is_never_a_hole() {
-        let p = picture(&[false, false], &[1, 0], 3, 0);
-        assert_eq!(judge(&p, Clocks { parked_for: Duration::ZERO, round_age: None }), Judgement::Wait);
-        assert_eq!(judge(&p, Clocks { parked_for: Duration::from_secs(3600), round_age: Some(Duration::from_secs(3600)) }), Judgement::Search, "slow: look for more peers, never skip");
+        // The first piece is claimed: a live holder that is slow or chokes
+        // us, or a holder that dropped and is being redialed (the vendored
+        // picture counts both). Whatever the clocks say.
+        let claimed = picture(0, Some(PieceStop::Claimed), 3, 0);
+        for c in [clocks(Duration::ZERO, None), clocks(LONG, Some(LONG)), clocks(LONG, None)] {
+            assert_eq!(judge(&claimed, c), Judgement::Wait, "{c:?}");
+        }
+        let had = picture(0, Some(PieceStop::Had), 3, 0);
+        assert_eq!(judge(&had, clocks(LONG, Some(LONG))), Judgement::Wait);
     }
 
     #[test]
-    fn nobody_has_it_searches_first_and_judges_only_after_the_round_settles() {
-        let p = picture(&[false, true], &[0, 0], 1, 0);
-        assert_eq!(judge(&p, Clocks { parked_for: Duration::ZERO, round_age: None }), Judgement::Search);
-        assert_eq!(judge(&p, Clocks { parked_for: Duration::ZERO, round_age: Some(SEARCH_SETTLE - Duration::from_millis(1)) }), Judgement::Search);
-        assert_eq!(judge(&p, settled()), Judgement::Hole { gap: 10..11 });
+    fn nobody_has_it_searches_first_and_judges_only_after_its_own_round_settles() {
+        let p = picture(1, Some(PieceStop::Had), 1, 0);
+        // No round since the park (a round before it is not counted: the
+        // caller passes None), however long the read has been parked.
+        assert_eq!(judge(&p, clocks(Duration::ZERO, None)), Judgement::Search);
+        assert_eq!(judge(&p, clocks(LONG, None)), Judgement::Search);
+        // A round of its own, not settled yet.
+        assert_eq!(judge(&p, clocks(SEARCH_SETTLE, Some(SEARCH_SETTLE - Duration::from_millis(1)))), Judgement::Wait);
+        assert_eq!(judge(&p, clocks(SEARCH_SETTLE, Some(SEARCH_SETTLE))), Judgement::Hole { gap: 10..11 });
     }
 
     #[test]
-    fn no_connected_peer_at_all_is_not_a_hole() {
-        let p = picture(&[false, true], &[0, 0], 0, 0);
-        assert_eq!(judge(&p, Clocks { parked_for: Duration::from_secs(600), round_age: Some(Duration::from_secs(600)) }), Judgement::Search);
+    fn an_old_round_never_settles_a_new_park() {
+        // round > parked_for: the round began before the park. The caller
+        // never passes one (round_since), and if it did the park's own clock
+        // still holds the verdict.
+        let p = picture(1, Some(PieceStop::Had), 1, 0);
+        assert_eq!(judge(&p, clocks(Duration::from_millis(5), Some(LONG))), Judgement::Wait);
+        assert_eq!(judge(&p, clocks(SEARCH_SETTLE - Duration::from_millis(1), Some(LONG))), Judgement::Wait);
     }
 
     #[test]
-    fn peers_still_being_dialed_hold_the_verdict_until_the_patience_runs_out() {
-        let p = picture(&[false, true], &[0, 0], 1, 5);
-        assert_eq!(judge(&p, settled()), Judgement::Search);
-        let late = Clocks { parked_for: SEARCH_SETTLE + DIALS_PATIENCE, round_age: Some(SEARCH_SETTLE + DIALS_PATIENCE) };
-        assert_eq!(judge(&p, late), Judgement::Hole { gap: 10..11 });
+    fn no_peer_with_known_pieces_is_not_a_hole() {
+        let p = picture(1, Some(PieceStop::Had), 0, 0);
+        assert_eq!(judge(&p, clocks(LONG, Some(LONG))), Judgement::Search);
+        let only_unknown = picture(1, Some(PieceStop::Had), 0, 4);
+        assert_eq!(judge(&only_unknown, clocks(LONG, Some(LONG))), Judgement::Search);
     }
 
     #[test]
-    fn the_gap_runs_to_the_first_piece_had_or_advertised() {
-        // 10, 11, 12 missing and unadvertised; 13 advertised.
-        let p = picture(&[false, false, false, false, true], &[0, 0, 0, 2, 0], 2, 0);
-        assert_eq!(judge(&p, settled()), Judgement::Hole { gap: 10..13 });
+    fn peers_not_heard_from_hold_the_verdict_until_the_patience_runs_out() {
+        // Queued, connecting, waiting to be redialed, or live with nothing
+        // advertised yet.
+        let p = picture(1, Some(PieceStop::Had), 1, 5);
+        assert_eq!(judge(&p, clocks(SEARCH_SETTLE, Some(SEARCH_SETTLE))), Judgement::Wait);
+        let just_before = SEARCH_SETTLE + DIALS_PATIENCE - Duration::from_millis(1);
+        assert_eq!(judge(&p, clocks(just_before, Some(just_before))), Judgement::Wait);
+        let late = SEARCH_SETTLE + DIALS_PATIENCE;
+        assert_eq!(judge(&p, clocks(late, Some(late))), Judgement::Hole { gap: 10..11 });
+    }
+
+    #[test]
+    fn the_gap_runs_to_the_first_piece_had_or_claimed() {
+        // 10, 11, 12 unclaimed; 13 claimed by a peer.
+        let p = picture(3, Some(PieceStop::Claimed), 2, 0);
+        assert_eq!(judge(&p, clocks(SEARCH_SETTLE, Some(SEARCH_SETTLE))), Judgement::Hole { gap: 10..13 });
     }
 
     #[test]
     fn a_gap_to_the_end_of_the_file_has_no_landing() {
-        let p = picture(&[false, false], &[0, 0], 2, 0);
-        assert_eq!(judge(&p, settled()), Judgement::NoLanding);
+        let p = picture(2, None, 2, 0);
+        assert_eq!(judge(&p, clocks(SEARCH_SETTLE, Some(SEARCH_SETTLE))), Judgement::NoLanding);
     }
 
     #[test]

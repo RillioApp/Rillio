@@ -205,18 +205,20 @@ async fn handle_stream(
 /// body. A read parks until its piece is verified, and the seek
 /// re-prioritizes the download (librqbit FileStream; spec §4).
 ///
-/// A player reader that gets released answers a missing piece with ZEROS
-/// (never written to the cache, never marked as had: this response only).
-/// Zeros, not a cut body (the HTTP form of the read error the `rillio://`
-/// byte plane answers with). Measured 2026-12-18 (desktop
+/// A player reader that gets released answers that one read of a missing
+/// piece with ZEROS (never written to the cache, never marked as had: this
+/// response only); the next read waits for its piece again. Zeros, not a
+/// cut body (the HTTP form of the read error the `rillio://` byte plane
+/// answers with). Measured 2026-12-18 (desktop
 /// `stream_cb::tests::measure_http_release_arms_on_mkv_and_mp4`, production
-/// libmpv, MKV and MP4): with zeros a seek past the gap plays at its target
-/// 230-233 ms after the seek, and a seek into the gap parks again on a new
-/// request; a cut body never lets the seek happen, because ffmpeg reconnects
-/// at the very offset that is missing ("Will reconnect at ...") and parks
-/// the demuxer thread again. The player releases only after it queued a
-/// seek that reopens the stream, so its demuxer discards what this
-/// connection still delivers.
+/// libmpv, MKV and MP4; the test asserts it): with zeros a seek past the gap
+/// plays at its target 232-234 ms after the seek, and a seek into the gap
+/// parks again on a new request; a cut body never lets the seek happen,
+/// because ffmpeg reconnects at the very offset that is missing ("Will
+/// reconnect at ...") and parks the demuxer thread again. The player
+/// releases only after it queued a seek that reopens the stream (a target
+/// its demuxer cache holds is not released), so its demuxer discards what
+/// this connection still delivers.
 async fn open_body(
     engine: &Engine,
     handle: &Handle,

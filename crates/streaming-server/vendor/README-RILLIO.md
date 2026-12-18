@@ -43,29 +43,62 @@ starts.
 ### Change 8: what the swarm holds, and a peer search on demand
 
 `src/torrent_state/mod.rs`, `src/torrent_state/live/mod.rs`,
-`src/session.rs`, `src/lib.rs`. Ours, not an upstream port.
+`src/torrent_state/live/peer/mod.rs`, `src/session.rs`, `src/lib.rs`.
+Ours, not an upstream port.
 
 The engine needs two things 8.1.1 does not offer, to tell a hole (a piece
-no connected peer has) from a slow piece, and to look harder for peers
+no peer is known to have) from a slow piece, and to look harder for peers
 while the player waits on one (`crates/streaming-server/src/holes.rs`):
 
-- `ManagedTorrent::piece_picture(pieces)` -> `PiecePicture`: for each piece
-  of the range, whether this side has it and how many LIVE peers advertise
-  it (their bitfields, `TorrentStateLive::swarm_holders`), plus how many
-  peers are live and how many are queued or being dialed. Read-only; an
-  error when the torrent is not live.
-- `ManagedTorrent::search_peers_now(extra_trackers)`: adds the given
-  trackers to the torrent's own (not for a private torrent; kept in
-  `extra_trackers`, in memory only) and bumps `peer_search`, a watch
-  channel the peer adder (`spawn_peer_adder`) now also selects on. A bump
-  does what Change 7 does for a port change, with the port unchanged:
-  `make_peer_rx_managed_torrent` builds a fresh peer stream, which
-  announces to every tracker (its own plus the extras,
-  `announce_trackers`) at once and starts a new DHT search; dropping the
-  old stream ends the old one's. Returns false when the torrent is not
-  live (nothing searched).
+- `ManagedTorrent::piece_picture(pieces)` -> `PiecePicture`: from the
+  first piece of the range, how many pieces in a row are neither had here
+  nor claimed by a peer (`unclaimed`), what ends that run (`PieceStop::Had`,
+  `PieceStop::Claimed`, or the range's end), how many peers are live with
+  known pieces and how many are not known yet. One walk of the peer table
+  (`TorrentStateLive::swarm_view`) that scans each bitfield only up to the
+  earliest claimed piece found so far, and stops at the first piece had,
+  so a parked read pays for its gap, not for the rest of the file.
+  Read-only; an error when the torrent is not live.
+  - Claimed: a live peer's bitfield has it, or a peer that librqbit will
+    redial advertised it the last time it was live (`Peer::last_advertised`,
+    set in `on_peer_died` when a retry is scheduled, kept across redials
+    that fail, cleared when the peer is no longer needed, gone with the
+    peer when its backoff gives up after a day). So a holder that chokes,
+    is slow, or keeps dropping and reconnecting is never taken for nobody.
+  - Not known yet: live with an empty bitfield (no bitfield yet, or a
+    super-seeder that revealed nothing; one that revealed some pieces
+    looks like a peer with only those, a known limit), queued, being
+    dialed, or an outgoing peer waiting out its backoff. An incoming peer
+    that died is never redialed and does not count.
+- `ManagedTorrent::search_peers_now(extra_trackers) -> Result<u64>`: asks
+  the peer adder (`spawn_peer_adder`, which now also selects on
+  `peer_search`) for a search and returns the request's generation. It
+  fails, and nothing is asked, when the torrent is private, when whether
+  it is private is not known (fail closed), when it is not live, or when no
+  peer adder runs. A search is NOT a re-announce: the adder starts a new
+  DHT lookup (the previous search's lookup ends; each ends after
+  `SEARCH_DHT_LOOKUP_SPAN`, two minutes, at the latest) and a first announce to
+  those of the extra trackers that no stream of this torrent announces to
+  yet (`Session::make_search_rx`); each of those then keeps its own
+  interval. Trackers already announced to are left on their schedule, so
+  no tracker is announced to ahead of its interval or min interval, and a
+  private torrent finds peers on its tracker's schedule only. In the app
+  the extras are the bundled public trackers, which every add already
+  announces to, so a search is in practice the DHT lookup.
+- `ManagedTorrent::peer_search_round()` -> `PeerSearchRound { generation,
+  ran, at }`: the adder's answer to the latest request it took up
+  (requests that arrive together are run as one, under the latest
+  generation). `ran` is false when there was nothing to search with (no
+  DHT, no new tracker: logged as a warning). holes.rs counts a round only
+  if its generation answers a request made after the read parked and it
+  ran, so a search that did not run cannot settle a verdict.
 
 The rate of searches is the caller's (`MIN_SEARCH_INTERVAL` in holes.rs).
+Tests: `crates/streaming-server/tests/torrent_holes.rs` (the torrent's own
+UDP tracker answers with a 1800 s interval and hears nothing more after the
+park; a search tracker hears one first announce; a holder that serves a
+corrupt piece and is redialed is never a hole while watched past the
+patience).
 
 ### Change 7: incoming connections open and close on a live session
 

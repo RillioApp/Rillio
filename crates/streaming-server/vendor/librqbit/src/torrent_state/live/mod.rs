@@ -118,11 +118,19 @@ struct InflightPiece {
     started: Instant,
 }
 
-/// RILLIO (Change 8): see [`TorrentStateLive::swarm_holders`].
-pub(crate) struct SwarmHolders {
-    pub holders: Vec<u32>,
+/// RILLIO (Change 8): see [`TorrentStateLive::swarm_view`].
+pub(crate) struct SwarmView {
+    /// The first piece of the range some peer is known to have (a live
+    /// peer advertises it, or a peer waiting to be redialed advertised it
+    /// when it dropped); `None`: none in the range.
+    pub first_claimed: Option<u32>,
+    /// Live peers that have advertised at least one piece.
     pub live_peers: usize,
-    pub dialing: usize,
+    /// Peers whose pieces are not known yet: queued (to dial, or behind the
+    /// connection limit), connecting, dropped and waiting to be redialed,
+    /// and live peers that have advertised nothing yet (no bitfield yet, a
+    /// peer starting empty, or a super-seeder that has not revealed a piece).
+    pub unknown_peers: usize,
 }
 
 fn make_piece_bitfield(lengths: &Lengths) -> BF {
@@ -711,31 +719,48 @@ impl TorrentStateLive {
         let _ = self.have_broadcast_tx.send(index);
     }
 
-    /// RILLIO (vendor/README-RILLIO.md, Change 8): how many live peers there
-    /// are, how many are still being dialed (queued or connecting), and for
-    /// each piece of `pieces`, how many live peers advertise it (their
-    /// bitfield plus every `have` since). Walks the peer table only, never
-    /// under the live-state lock (Change 1's lock order).
-    pub(crate) fn swarm_holders(&self, pieces: std::ops::Range<u32>) -> SwarmHolders {
-        let mut out = SwarmHolders {
-            holders: vec![0u32; pieces.len()],
+    /// RILLIO (vendor/README-RILLIO.md, Change 8): the first piece of
+    /// `pieces` some peer is known to have, and how many peers are live and
+    /// known or not known yet (see [`SwarmView`]). One walk of the peer
+    /// table; each peer's bits are scanned only up to the earliest claimed
+    /// piece found so far, so a caller that wants the run of unclaimed pieces
+    /// from a parked read pays for that run, not for the rest of the file.
+    /// Never under the live-state lock (Change 1's lock order).
+    pub(crate) fn swarm_view(&self, pieces: std::ops::Range<u32>) -> SwarmView {
+        let mut out = SwarmView {
+            first_claimed: None,
             live_peers: 0,
-            dialing: 0,
+            unknown_peers: 0,
+        };
+        let mut end = pieces.end;
+        let claim = |bf: &BF, end: &mut u32, first_claimed: &mut Option<u32>| {
+            let hi = (*end as usize).min(bf.len());
+            let lo = pieces.start as usize;
+            if lo >= hi {
+                return;
+            }
+            if let Some(i) = bf[lo..hi].first_one() {
+                *end = pieces.start + i as u32;
+                *first_claimed = Some(*end);
+            }
         };
         for peer in self.peers.states.iter() {
-            let live = match peer.value().get_state() {
-                PeerState::Live(live) => live,
-                PeerState::Queued | PeerState::Connecting(_) => {
-                    out.dialing += 1;
-                    continue;
+            let peer = peer.value();
+            match peer.get_state() {
+                PeerState::Live(live) if live.bitfield.any() => {
+                    out.live_peers += 1;
+                    claim(&live.bitfield, &mut end, &mut out.first_claimed);
                 }
+                PeerState::Live(_) => out.unknown_peers += 1,
+                PeerState::Queued | PeerState::Connecting(_) => out.unknown_peers += 1,
+                // Outgoing: waiting out its backoff to be redialed (a peer
+                // whose backoff ran out is dropped from the table).
+                // Incoming: never redialed by us, gone.
+                PeerState::Dead if peer.outgoing_address.is_some() => out.unknown_peers += 1,
                 PeerState::Dead | PeerState::NotNeeded => continue,
-            };
-            out.live_peers += 1;
-            for (slot, piece) in out.holders.iter_mut().zip(pieces.clone()) {
-                if live.bitfield.get(piece as usize).is_some_and(|b| *b) {
-                    *slot += 1;
-                }
+            }
+            if let Some(bf) = &peer.last_advertised {
+                claim(bf, &mut end, &mut out.first_claimed);
             }
         }
         out
@@ -1256,10 +1281,14 @@ impl PeerHandler {
             }
         };
         let prev = pe.value_mut().take_state(peers);
+        // RILLIO (Change 8): what a live peer advertised, kept below if it is
+        // retried (`Peer::last_advertised`).
+        let mut advertised: Option<BF> = None;
 
         match prev {
             PeerState::Connecting(_) => {}
-            PeerState::Live(live) => {
+            PeerState::Live(mut live) => {
+                advertised = Some(std::mem::take(&mut live.bitfield)).filter(|bf| bf.any());
                 let mut g = self.state.lock_write("mark_chunk_requests_canceled");
                 // RILLIO (Change 9, backport of upstream rqbit 9.x
                 // `release_pieces_owned_by`): the pieces this peer was
@@ -1332,6 +1361,12 @@ impl PeerHandler {
         }
 
         let backoff = pe.value_mut().stats.backoff.next_backoff();
+        if let (Some(_), Some(advertised)) = (backoff, advertised) {
+            // RILLIO (Change 8): it will be redialed; until then its pieces
+            // are not "nobody's". A redial that fails (no bitfield this
+            // time) keeps what it advertised before.
+            pe.value_mut().last_advertised = Some(advertised);
+        }
 
         // Prevent deadlocks.
         drop(pe);

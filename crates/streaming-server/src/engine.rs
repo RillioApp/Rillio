@@ -268,6 +268,10 @@ pub struct EngineEnv {
     /// Where a source's own trackers may point ([`crate::trackers`]):
     /// public addresses in the app; loopback too for a local-only engine.
     pub tracker_reach: crate::trackers::TrackerReach,
+    /// The trackers a peer search for a stuck playback adds ([`crate::holes`]):
+    /// the bundled public list in the app; none for a local-only engine (it
+    /// reaches no public tracker of its own accord; a test sets its own).
+    pub search_trackers: Vec<String>,
 }
 
 impl EngineEnv {
@@ -292,6 +296,7 @@ impl EngineEnv {
             incoming_ports: INCOMING_PORTS,
             upnp: !incoming_bind.is_loopback(),
             tracker_reach: crate::trackers::TrackerReach::Public,
+            search_trackers: DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect(),
         })
     }
 
@@ -308,6 +313,7 @@ impl EngineEnv {
             incoming_ports: LOCAL_ONLY_PORTS,
             upnp: false,
             tracker_reach: crate::trackers::TrackerReach::PublicAndLoopback,
+            search_trackers: Vec::new(),
         }
     }
 }
@@ -1814,6 +1820,7 @@ impl Engine {
         let session = Session::new_with_opts(cache_dir, opts).await?;
         let mut engine = Self::from_session(session, cache_root);
         engine.tracker_reach = env.tracker_reach;
+        engine.holes = Arc::new(crate::holes::HoleHub::new(&env.search_trackers));
         engine.cache_lock = Arc::new(Mutex::new(Some(cache_lock)));
         {
             // The lock belongs to the running session, not to the last clone of
@@ -3692,11 +3699,11 @@ impl Engine {
         crate::holes::PlayerReader::open(&self.holes, handle, file_idx, role)
     }
 
-    /// Release every player reader of `info_hash`: a read of a missing piece
-    /// returns at once instead of parking, until the reader's next seek. Call
-    /// it only once the player has queued a seek that reopens the stream (its
-    /// demuxer then discards whatever the released read gave). Returns how
-    /// many player readers there were.
+    /// Release the parked read of every player reader of `info_hash`: that
+    /// one read returns at once without its piece; the reader's next read
+    /// waits again. Call it only once the player has queued a seek that
+    /// reopens the stream (its demuxer then discards whatever the released
+    /// read gave). Returns how many parked player reads were released.
     pub fn release_player_reads(&self, info_hash: &str) -> usize {
         self.holes.release_player_reads(&info_hash.to_ascii_lowercase())
     }
@@ -3704,6 +3711,14 @@ impl Engine {
     /// Holes the player's reads are parked on, as they are found.
     pub fn subscribe_holes(&self) -> tokio::sync::broadcast::Receiver<crate::holes::HoleEvent> {
         self.holes.subscribe()
+    }
+
+    /// The gap (file offsets) player reader `reader` is parked on at `at`,
+    /// while the verdict on it is still a hole (re-made every
+    /// [`crate::holes::WATCH_TICK`]); `None` once the read moved on, got its
+    /// piece, or a peer is known to have it.
+    pub fn open_hole(&self, reader: u64, at: u64) -> Option<std::ops::Range<u64>> {
+        self.holes.open_hole(reader, at)
     }
 
     /// What the swarm delivered to this torrent so far, in bytes (the cost

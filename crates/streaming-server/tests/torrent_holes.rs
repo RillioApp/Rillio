@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use librqbit::{AddTorrent, AddTorrentOptions};
 use librqbit_sha1_wrapper::{ISha1, Sha1};
 use rillio_streaming_server::engine::{write_torrent_settings, EngineEnv, Handle, Pick};
-use rillio_streaming_server::holes::{ReadOutcome, Role, SEARCH_SETTLE, WATCH_TICK};
+use librqbit::PieceStop;
+use rillio_streaming_server::holes::{ReadOutcome, Role, DIALS_PATIENCE, RELEASE_WINDOW, SEARCH_SETTLE, WATCH_TICK};
 use rillio_streaming_server::types::TorrentSettings;
 use rillio_streaming_server::{router, Config, Engine};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -43,9 +44,18 @@ const HANG: Duration = Duration::from_secs(60);
 const PARK_PROOF: Duration = Duration::from_secs(3);
 /// The bound on "promptly": a seek while parked must take effect within it.
 const PROMPT: Duration = Duration::from_secs(1);
-/// The verdict needs a settled search round plus a tick or two of polling.
+/// The verdict needs a settled search round, and peers whose pieces are not
+/// known hold it up to DIALS_PATIENCE more (a swarm always has some: in this
+/// test, addresses the trackers and the DHT hand back that never answer,
+/// A's own among them), plus a few ticks of polling.
 fn verdict_bound() -> Duration {
-    SEARCH_SETTLE + WATCH_TICK * 5
+    SEARCH_SETTLE + DIALS_PATIENCE + WATCH_TICK * 5
+}
+
+/// How long a holder being redialed is watched not to be judged a hole:
+/// well past the latest a hole verdict could come ([`verdict_bound`]).
+fn redial_watch() -> Duration {
+    verdict_bound() + WATCH_TICK * 5
 }
 
 fn make_torrent(name: &str, data: &[u8]) -> Vec<u8> {
@@ -129,10 +139,14 @@ async fn seeder(dir: &Path, torrent: Vec<u8>, peer: u16) -> (Engine, Handle) {
     (engine, handle)
 }
 
-/// A UDP tracker (BEP 15) that answers connects and counts announces. It
-/// never answers an announce, so librqbit waits out its retry: every announce
-/// that arrives is one the engine sent of its own accord.
-async fn tracker(sock: tokio::net::UdpSocket, announces: tokio::sync::mpsc::UnboundedSender<Instant>) {
+/// The announce interval the test trackers ask for: far longer than any test
+/// runs, so every announce after the first is one the engine sent ahead of
+/// the tracker's schedule.
+const TRACKER_INTERVAL_SECS: u32 = 1800;
+
+/// A UDP tracker (BEP 15) that answers connects and announces (interval
+/// [`TRACKER_INTERVAL_SECS`], peers `peers`) and reports each announce.
+async fn tracker(sock: tokio::net::UdpSocket, peers: Vec<std::net::SocketAddrV4>, announces: tokio::sync::mpsc::UnboundedSender<Instant>) {
     let mut buf = [0u8; 2048];
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf).await else { return };
@@ -147,10 +161,29 @@ async fn tracker(sock: tokio::net::UdpSocket, announces: tokio::sync::mpsc::Unbo
             }
             (1, 98..) => {
                 let _ = announces.send(Instant::now());
+                let mut reply = 1u32.to_be_bytes().to_vec();
+                reply.extend_from_slice(tid);
+                reply.extend_from_slice(&TRACKER_INTERVAL_SECS.to_be_bytes());
+                reply.extend_from_slice(&0u32.to_be_bytes());
+                reply.extend_from_slice(&(peers.len() as u32).to_be_bytes());
+                for peer in &peers {
+                    reply.extend_from_slice(&peer.ip().octets());
+                    reply.extend_from_slice(&peer.port().to_be_bytes());
+                }
+                let _ = sock.send_to(&reply, from).await;
             }
             _ => {}
         }
     }
+}
+
+/// A tracker on a loopback port: its announce url and what it reports.
+async fn start_tracker(peers: Vec<std::net::SocketAddrV4>) -> (String, tokio::sync::mpsc::UnboundedReceiver<Instant>) {
+    let sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("udp://127.0.0.1:{}/announce", sock.local_addr().unwrap().port());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(tracker(sock, peers, tx));
+    (url, rx)
 }
 
 async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
@@ -161,8 +194,23 @@ async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
+/// Every peer of `handle`: address, state, errors, pieces fetched (for a
+/// failure message).
+fn peers(handle: &Handle) -> String {
+    let Some(live) = handle.live() else { return "not live".into() };
+    // Every state (librqbit's filter type is not exported; it deserializes).
+    let snapshot = live.per_peer_stats_snapshot(serde_json::from_str(r#"{"state":"All"}"#).unwrap());
+    let mut out: Vec<String> = snapshot
+        .peers
+        .iter()
+        .map(|(addr, p)| format!("{addr} {} errors={} pieces={}", p.state, p.counters.errors, p.counters.downloaded_and_checked_pieces))
+        .collect();
+    out.sort();
+    out.join("; ")
+}
+
 fn have(handle: &Handle, piece: usize) -> bool {
-    handle.piece_picture(piece as u32..piece as u32 + 1).map(|p| p.have[0]).unwrap_or(false)
+    handle.piece_picture(piece as u32..piece as u32 + 1).map(|p| p.first_is_had()).unwrap_or(false)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -171,17 +219,19 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     let data = payload();
     let bare = make_torrent(name, &data);
 
-    let sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let url = format!("udp://127.0.0.1:{}/announce", sock.local_addr().unwrap().port());
-    let (announce_tx, mut announces) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(tracker(sock, announce_tx));
+    // The torrent's own tracker, and one a search adds (as the app adds its
+    // bundled public trackers).
+    let (url, mut announces) = start_tracker(Vec::new()).await;
+    let (extra_url, mut extra_announces) = start_tracker(Vec::new()).await;
 
     let (a_dir, b_dir, c_dir) = (fresh_dir("a"), fresh_dir("b"), fresh_dir("c"));
     let _cleanup = Cleanup(vec![a_dir.clone(), b_dir.clone(), c_dir.clone()]);
 
     // A, the engine under test. Incoming on, so the seeders can dial it.
     write_torrent_settings(&a_dir, &TorrentSettings { listen_choice: Some(true), ..TorrentSettings::default() }).unwrap();
-    let a = Engine::new_with_env(a_dir, EngineEnv::local_only()).await.unwrap();
+    let a = Engine::new_with_env(a_dir, EngineEnv { search_trackers: vec![extra_url.clone()], ..EngineEnv::local_only() })
+        .await
+        .unwrap();
     let handle = a.add_blob(with_tracker(&bare, &url), Pick::Files(vec![0])).await.unwrap();
     tokio::time::timeout(HANG, handle.wait_until_initialized()).await.unwrap().unwrap();
     let ih = handle.info_hash().as_string();
@@ -202,7 +252,10 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     wait_for("A downloads B's pieces", || (0..PIECES).filter(|&p| p != MISSING).all(|p| have(&handle, p))).await;
     assert!(!have(&handle, MISSING));
     let picture = handle.piece_picture(MISSING as u32..MISSING as u32 + 1).unwrap();
-    assert_eq!((picture.holders[0], picture.live_peers), (0, 1), "B is connected and does not advertise the piece");
+    assert_eq!((picture.unclaimed, picture.live_peers, picture.stop), (1, 1, None), "B is connected and does not advertise the piece");
+    // The walk stops at the first piece had: the next one.
+    let picture = handle.piece_picture(MISSING as u32..PIECES as u32).unwrap();
+    assert_eq!((picture.unclaimed, picture.stop), (1, Some(PieceStop::Had)));
 
     // (a) BEFORE: a plain FileStream read parks on the piece and stays parked,
     // so a demuxer thread that would run a queued seek after this read never
@@ -215,28 +268,53 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     eprintln!("[before] a plain FileStream read of piece {MISSING} was still parked after {PARK_PROOF:?}; a seek queued behind it cannot run");
     drop(raw);
 
-    // Quiet the tracker channel: what arrives from here on is the search's.
+    // The torrent's own tracker heard A's first announce and set its
+    // interval; quiet both channels: what arrives from here on is the
+    // search's doing.
+    tokio::time::timeout(HANG, announces.recv()).await.expect("A announced to the torrent's tracker").unwrap();
     tokio::time::sleep(WATCH_TICK).await;
     while announces.try_recv().is_ok() {}
+    assert!(extra_announces.try_recv().is_err(), "the search's tracker is not announced to before a search");
+    assert_eq!(a.release_player_reads(&ih), 0, "no read is parked: nothing is released");
+    let round_before = handle.peer_search_round();
 
     // (b) AFTER: the player's read parks; the engine searches, then reports
     // the hole; the "shell" releases the read, which returns at once.
     player.seek((MISSING * PIECE) as u64).await.unwrap();
     let parked_at = Instant::now();
     let (outcome, (announced, event, released_at, released)) = tokio::join!(player.read(&mut buf), async {
-        let announced = tokio::time::timeout(HANG, announces.recv()).await.expect("the parked read searched").unwrap();
-        let event = tokio::time::timeout(verdict_bound(), holes.recv()).await.expect("a hole verdict").unwrap();
+        let announced = tokio::time::timeout(HANG, extra_announces.recv()).await.expect("the parked read searched").unwrap();
+        let event = tokio::time::timeout(verdict_bound(), holes.recv()).await.unwrap_or_else(|_| {
+            panic!(
+                "no hole verdict: picture {:?}, round {:?}, peers {}",
+                handle.piece_picture(MISSING as u32..PIECES as u32),
+                handle.peer_search_round(),
+                peers(&handle)
+            )
+        });
+        let event = event.unwrap();
+        let open = a.open_hole(event.reader, event.at);
+        assert_eq!(open, Some(event.gap_start..event.gap_end), "the read is still parked on the reported hole");
         let released_at = Instant::now();
         let released = a.release_player_reads(&ih);
         (announced, event, released_at, released)
     });
     let returned = Instant::now();
+    let round = handle.peer_search_round().expect("a search round ran");
     eprintln!(
-        "[after] search announce {:?} after the park; hole reported {:?} after the park: {event:?}",
+        "[after] search: round {round:?} (before the park: {round_before:?}), first announce to the added tracker {:?} after the park; hole reported {:?} after the park: {event:?}",
         announced.duration_since(parked_at),
         released_at.duration_since(parked_at)
     );
+    assert!(round.ran && round.at >= parked_at, "the round the verdict waited for ran, after the park");
     assert!(announced.duration_since(parked_at) < WATCH_TICK * 3, "the search starts as soon as no connected peer has the piece");
+    assert_eq!(event.reader, player.id(), "the player's reader reported it");
+    assert!(
+        released_at.duration_since(round.at) >= SEARCH_SETTLE,
+        "judged only after the round had SEARCH_SETTLE to bring peers in"
+    );
+    assert!(announces.try_recv().is_err(), "the torrent's own tracker is never announced to ahead of its interval");
+    assert!(extra_announces.try_recv().is_err(), "the added tracker hears one first announce, then its interval applies");
     assert_eq!(event.info_hash, ih);
     assert_eq!((event.file_idx, event.at), (0, (MISSING * PIECE) as u64));
     assert_eq!((event.gap_start, event.gap_end), ((MISSING * PIECE) as u64, ((MISSING + 1) * PIECE) as u64), "the gap is exactly the missing piece");
@@ -246,6 +324,11 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     eprintln!("[after] released parked read returned {outcome:?} after {release_latency:?}");
     assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE), "a released read of the missing piece answers at once, to the piece's end");
     assert!(release_latency < PROMPT, "a release frees the parked read promptly ({release_latency:?})");
+    // A demuxer that reads the same offset again before it runs the seek
+    // (MKV's resync does) is answered too, within the window.
+    let again = tokio::time::timeout(PROMPT, player.read(&mut buf)).await.expect("a reread at the released offset answers at once");
+    assert_eq!(again.unwrap(), ReadOutcome::Released(PIECE));
+    assert!(a.open_hole(event.reader, event.at).is_none(), "a read that returned is no longer parked on the hole");
 
     // The demuxer, back from its read, runs the queued seek: past the gap.
     let seek_started = Instant::now();
@@ -266,6 +349,17 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     assert!(
         tokio::time::timeout(PARK_PROOF, player.read(&mut buf)).await.is_err(),
         "after its seek a released reader parks on a missing piece again"
+    );
+    // A release with no seek after it (mpv answered the seek from its
+    // buffer) ends with its window: the offset is waited for again.
+    let (outcome, ()) = tokio::join!(player.read(&mut buf), async {
+        wait_for("the read parks", || a.release_player_reads(&ih) == 1).await;
+    });
+    assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE));
+    tokio::time::sleep(RELEASE_WINDOW).await;
+    assert!(
+        tokio::time::timeout(PARK_PROOF, player.read(&mut buf)).await.is_err(),
+        "past the release window, the same offset parks again"
     );
     while holes.try_recv().is_ok() {}
 
@@ -331,5 +425,118 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     drop(player);
     c.session().stop().await;
     b.session().stop().await;
+    a.session().stop().await;
+}
+
+/// A holder that keeps failing (here: it advertises the piece and serves it
+/// corrupt, so every try ends in a failed hash check, a disconnect and a
+/// redial after librqbit's backoff) is never judged a hole: while it is
+/// retried, the pieces it advertised are not "nobody's". Watched past
+/// SEARCH_SETTLE + DIALS_PATIENCE, after which a peer merely not heard from
+/// stops holding the verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_being_redialed_is_never_a_hole() {
+    let name = "holes-redial.bin";
+    let data: Vec<u8> = payload().iter().map(|b| b ^ 0x5A).collect();
+    let bare = make_torrent(name, &data);
+    let (a_dir, b_dir, c_dir) = (fresh_dir("ra"), fresh_dir("rb"), fresh_dir("rc"));
+    let _cleanup = Cleanup(vec![a_dir.clone(), b_dir.clone(), c_dir.clone()]);
+
+    // C: the whole file, listening, so A dials it (an outgoing peer is the
+    // one librqbit redials).
+    std::fs::write(c_dir.join(name), &data).unwrap();
+    let c = Engine::new_with_env(c_dir.clone(), EngineEnv::local_only()).await.unwrap();
+    let c_handle = c
+        .session()
+        .add_torrent(
+            AddTorrent::from_bytes(bare.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(c_dir.to_str().unwrap().to_owned()),
+                disable_trackers: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    tokio::time::timeout(HANG, c_handle.wait_until_initialized()).await.unwrap().unwrap();
+    assert_eq!(c_handle.stats().progress_bytes, data.len() as u64, "C has the whole file");
+    let c_port = c
+        .session()
+        .set_incoming(
+            Some(librqbit::IncomingConfig { bind: Ipv4Addr::LOCALHOST.into(), ports: 0..1, upnp: false }),
+            std::collections::HashSet::from([c_handle.info_hash()]),
+        )
+        .await
+        .unwrap()
+        .expect("C listens");
+    // C's copy of the piece goes bad after C verified it: C still advertises
+    // it and serves what is on disk.
+    {
+        use std::io::{Seek, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(c_dir.join(name)).unwrap();
+        f.seek(std::io::SeekFrom::Start((MISSING * PIECE) as u64)).unwrap();
+        f.write_all(&vec![0xEE; PIECE]).unwrap();
+    }
+
+    // A learns C's address from the torrent's tracker.
+    let (url, _announces) = start_tracker(vec![std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, c_port)]).await;
+    write_torrent_settings(&a_dir, &TorrentSettings { listen_choice: Some(true), ..TorrentSettings::default() }).unwrap();
+    let a = Engine::new_with_env(a_dir, EngineEnv::local_only()).await.unwrap();
+    let handle = a.add_blob(with_tracker(&bare, &url), Pick::Files(vec![0])).await.unwrap();
+    tokio::time::timeout(HANG, handle.wait_until_initialized()).await.unwrap().unwrap();
+    let ih = handle.info_hash().as_string();
+    let mut holes = a.subscribe_holes();
+    let mut player = a.player_reader(&handle, 0, Role::Player).unwrap();
+    a.apply_incoming().await;
+    let port = a.session().subscribe_incoming().borrow().port_for(&handle.info_hash()).expect("a read torrent listens");
+
+    // B: a live peer without the piece (so "no peers" is not why there is
+    // no hole).
+    write_all_but(&b_dir, name, &data, MISSING);
+    let (b, b_handle) = seeder(&b_dir, bare.clone(), port).await;
+    tokio::time::timeout(HANG, b_handle.wait_until_initialized()).await.unwrap().unwrap();
+    let deadline = Instant::now() + HANG;
+    while !(0..PIECES).filter(|&p| p != MISSING).all(|p| have(&handle, p)) {
+        assert!(
+            Instant::now() < deadline,
+            "A downloads everything else: not within {HANG:?}; had {:?}; peers {}",
+            (0..PIECES).filter(|&p| have(&handle, p)).collect::<Vec<_>>(),
+            peers(&handle)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The player parks on the piece only C has (corrupt).
+    player.seek((MISSING * PIECE) as u64).await.unwrap();
+    let watch = redial_watch();
+    let mut buf = vec![0u8; PIECE];
+    let parked = tokio::time::timeout(watch, async {
+        tokio::select! {
+            read = player.read(&mut buf) =>panic!("the corrupt piece never verifies: {read:?}"),
+            event = holes.recv() => panic!("a holder being redialed was judged a hole: {event:?}"),
+        }
+    })
+    .await;
+    assert!(parked.is_err());
+    let errors: u32 = handle
+        .live()
+        .expect("live")
+        .per_peer_stats_snapshot(serde_json::from_str(r#"{"state":"All"}"#).unwrap())
+        .peers
+        .values()
+        .map(|p| p.counters.errors)
+        .sum();
+    eprintln!("[redial] {ih}: no hole for {watch:?} while C failed and was redialed ({errors} peer errors): {}", peers(&handle));
+    assert!(errors >= 1, "C's corrupt piece made it fail at least once (else this proves nothing)");
+    let picture = handle.piece_picture(MISSING as u32..PIECES as u32).unwrap();
+    assert_eq!(picture.unclaimed, 0, "the piece C advertised is still claimed, live or waiting to be redialed: {picture:?}");
+    assert!(!have(&handle, MISSING), "the corrupt piece is never had");
+
+    drop(player);
+    b.session().stop().await;
+    c.session().stop().await;
     a.session().stop().await;
 }
