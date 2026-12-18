@@ -6,6 +6,67 @@ The published crate, copied from the crates.io package as it is, with the
 changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
 
+### Change 9: a dead or finished peer no longer strands a piece (upstream 9.x semantics)
+
+`src/torrent_state/live/mod.rs`, `src/torrent_state/live/peers/mod.rs`.
+The behaviour of upstream rqbit 9.x (read on main, 2026-12-18; there the
+code moved into `PieceTracker`), ported onto 8.1.1's layout. Three bugs,
+all seen together on one loopback swarm (`tests/torrent_holes.rs`, step d)
+and all on the path of a torrent stuck on its last pieces:
+
+- `on_peer_died`: a live peer's entries in `inflight_pieces` were left
+  behind (only its chunk requests were reset). A streamed piece stayed
+  reserved by a dead peer, so no live peer could take it through the
+  stream's priority list. Now the dead peer's pieces leave
+  `inflight_pieces` and go back to the queue (upstream
+  `release_pieces_owned_by`).
+- `try_steal_old_slow_piece` took the oldest in-flight piece without
+  asking whether the stealing peer has it, and then requested it from
+  that peer. A librqbit peer answers a request for a piece it lacks by
+  hanging up ("got request for a chunk that is not ready to upload"):
+  measured on the loopback swarm, the steal of the stranded piece cost
+  the torrent its only other peer. Now it steals only a piece its own
+  bitfield shows (upstream `peer_has_piece`). The bitfield is copied
+  before the state lock, keeping the lock order Change 1 relies on.
+- `task_peer_chunk_requester`: a finished torrent hung up on any peer that
+  was not (yet) interested. A leecher sends its bitfield before its
+  `interested`, so a librqbit seeder hung up on every leecher, at once,
+  and never dialed it again. Now it hangs up only on a peer that is not
+  interested AND has every piece (upstream
+  `is_peer_not_interested_and_has_full_torrent`).
+
+Before this change step d of `tests/torrent_holes.rs` failed: the full
+seeder that dialed in was hung up on at once, and the steal then dropped
+the other peer. After it, the missing piece arrives 62 ms after the seeder
+starts.
+
+### Change 8: what the swarm holds, and a peer search on demand
+
+`src/torrent_state/mod.rs`, `src/torrent_state/live/mod.rs`,
+`src/session.rs`, `src/lib.rs`. Ours, not an upstream port.
+
+The engine needs two things 8.1.1 does not offer, to tell a hole (a piece
+no connected peer has) from a slow piece, and to look harder for peers
+while the player waits on one (`crates/streaming-server/src/holes.rs`):
+
+- `ManagedTorrent::piece_picture(pieces)` -> `PiecePicture`: for each piece
+  of the range, whether this side has it and how many LIVE peers advertise
+  it (their bitfields, `TorrentStateLive::swarm_holders`), plus how many
+  peers are live and how many are queued or being dialed. Read-only; an
+  error when the torrent is not live.
+- `ManagedTorrent::search_peers_now(extra_trackers)`: adds the given
+  trackers to the torrent's own (not for a private torrent; kept in
+  `extra_trackers`, in memory only) and bumps `peer_search`, a watch
+  channel the peer adder (`spawn_peer_adder`) now also selects on. A bump
+  does what Change 7 does for a port change, with the port unchanged:
+  `make_peer_rx_managed_torrent` builds a fresh peer stream, which
+  announces to every tracker (its own plus the extras,
+  `announce_trackers`) at once and starts a new DHT search; dropping the
+  old stream ends the old one's. Returns false when the torrent is not
+  live (nothing searched).
+
+The rate of searches is the caller's (`MIN_SEARCH_INTERVAL` in holes.rs).
+
 ### Change 7: incoming connections open and close on a live session
 
 `src/rillio_incoming.rs` (new), `src/session.rs`, `src/torrent_state/mod.rs`,

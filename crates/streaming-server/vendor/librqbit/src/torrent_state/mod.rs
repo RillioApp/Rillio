@@ -207,6 +207,88 @@ pub struct ManagedTorrent {
     pub metadata: ArcSwapOption<TorrentMetadata>,
     pub(crate) state_change_notify: Notify,
     pub(crate) locked: RwLock<ManagedTorrentLocked>,
+    /// RILLIO (Change 8): peer searches asked for, by generation. The peer
+    /// adder of the live state watches it and starts a new search on a bump.
+    pub(crate) peer_search: tokio::sync::watch::Sender<u64>,
+    /// RILLIO (Change 8): trackers a search added on top of
+    /// `shared.trackers`. Kept for every later peer stream of this torrent
+    /// (a port change, an unpause), never persisted.
+    pub(crate) extra_trackers: RwLock<HashSet<url::Url>>,
+}
+
+/// RILLIO (vendor/README-RILLIO.md, Change 8): what this side has and what
+/// the connected swarm advertises, for a range of pieces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiecePicture {
+    /// The first piece described; `have[i]` and `holders[i]` are piece
+    /// `first + i`.
+    pub first: u32,
+    /// Verified and on disk here.
+    pub have: Vec<bool>,
+    /// How many live peers advertise the piece.
+    pub holders: Vec<u32>,
+    /// Live (handshaken) peers right now.
+    pub live_peers: usize,
+    /// Peers known but not yet live: queued for a dial or being dialed. A
+    /// search that is still turning up peers shows here before it shows in
+    /// `holders`.
+    pub dialing: usize,
+}
+
+impl ManagedTorrent {
+    /// RILLIO (Change 8): the piece picture for `pieces` (clipped to the
+    /// torrent). Fails unless the torrent is live: a paused or initializing
+    /// torrent has no swarm to describe.
+    pub fn piece_picture(&self, pieces: std::ops::Range<u32>) -> anyhow::Result<PiecePicture> {
+        let live = self.live().context("torrent is not live")?;
+        let total = self.with_metadata(|m| m.lengths.total_pieces())?;
+        let pieces = pieces.start.min(total)..pieces.end.min(total);
+        let have = self.with_chunk_tracker(|ct| {
+            let have = ct.get_have_pieces().as_slice();
+            pieces
+                .clone()
+                .map(|i| have.get(i as usize).is_some_and(|b| *b))
+                .collect::<Vec<bool>>()
+        })?;
+        let swarm = live.swarm_holders(pieces.clone());
+        Ok(PiecePicture {
+            first: pieces.start,
+            have,
+            holders: swarm.holders,
+            live_peers: swarm.live_peers,
+            dialing: swarm.dialing,
+        })
+    }
+
+    /// RILLIO (Change 8): search for peers now. `extra_trackers` join the
+    /// torrent's own for this and every later peer stream (ignored for a
+    /// private torrent, which keeps to its own tracker). The live state's peer
+    /// adder replaces its peer stream: every tracker is announced to again at
+    /// once and a new DHT search starts; peers already known are not dialed
+    /// twice. Returns false when the torrent is not live (no adder to ask).
+    pub fn search_peers_now(&self, extra_trackers: &[url::Url]) -> bool {
+        let is_private = self.with_metadata(|m| m.info.private).unwrap_or(false);
+        if !is_private && !extra_trackers.is_empty() {
+            self.extra_trackers.write().extend(extra_trackers.iter().cloned());
+        }
+        if self.live().is_none() {
+            return false;
+        }
+        self.peer_search.send_modify(|generation| *generation += 1);
+        true
+    }
+
+    /// RILLIO (Change 8): the trackers every peer stream of this torrent
+    /// announces to (its own, then any a search added).
+    pub(crate) fn announce_trackers(&self) -> Vec<url::Url> {
+        let mut all: Vec<url::Url> = self.shared.trackers.iter().cloned().collect();
+        for extra in self.extra_trackers.read().iter() {
+            if !self.shared.trackers.contains(extra) {
+                all.push(extra.clone());
+            }
+        }
+        all
+    }
 }
 
 impl ManagedTorrent {
@@ -382,6 +464,10 @@ impl ManagedTorrent {
                         // listening port changes.
                         let reannounce = Reannounce {
                             port_rx,
+                            // RILLIO (Change 8): subscribing marks the current
+                            // generation seen, so only searches asked for from
+                            // now on start one.
+                            search_rx: t.peer_search.subscribe(),
                             session: Arc::downgrade(&session),
                             torrent: Arc::downgrade(t),
                         };
@@ -638,6 +724,8 @@ pub(crate) struct PortWatch {
 /// replace its peer stream when this torrent's announced port changes.
 struct Reannounce {
     port_rx: PortWatch,
+    /// RILLIO (Change 8): [`ManagedTorrent::search_peers_now`]'s requests.
+    search_rx: tokio::sync::watch::Receiver<u64>,
     session: std::sync::Weak<Session>,
     torrent: std::sync::Weak<ManagedTorrent>,
 }
@@ -680,6 +768,30 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream, mut r
                                     reannounce.port_rx.announced = port;
                                 }
                                 None => debug!(?port, "announced port changed, no peer source to re-announce on"),
+                            }
+                            continue;
+                        }
+                        // RILLIO (Change 8): a search was asked for. Same move
+                        // as a port change, with the port unchanged: a fresh
+                        // stream announces to every tracker now and starts a
+                        // new DHT search; dropping the old one ends its.
+                        searched = reannounce.search_rx.changed() => {
+                            if searched.is_err() {
+                                // The torrent is gone.
+                                return Ok(());
+                            }
+                            reannounce.search_rx.borrow_and_update();
+                            let (Some(session), Some(torrent)) =
+                                (reannounce.session.upgrade(), reannounce.torrent.upgrade())
+                            else {
+                                return Ok(());
+                            };
+                            match session.make_peer_rx_managed_torrent(&torrent, reannounce.port_rx.announced) {
+                                Some(rx) => {
+                                    debug!("peer search asked for, re-announcing");
+                                    peer_rx = rx;
+                                }
+                                None => debug!("peer search asked for, no peer source to search on"),
                             }
                             continue;
                         }

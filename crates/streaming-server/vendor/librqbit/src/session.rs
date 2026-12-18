@@ -1279,6 +1279,9 @@ impl Session {
                 state_change_notify: Notify::new(),
                 shared: minfo,
                 metadata: ArcSwapOption::new(Some(metadata.clone())),
+                // RILLIO (Change 8).
+                peer_search: tokio::sync::watch::Sender::new(0),
+                extra_trackers: RwLock::new(Default::default()),
             });
 
             g.add_torrent(handle.clone(), id);
@@ -1417,7 +1420,9 @@ impl Session {
         let is_private = t.with_metadata(|m| m.info.private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
-            t.shared().trackers.iter().cloned().collect(),
+            // RILLIO (Change 8): the torrent's own trackers plus any a peer
+            // search added (empty for a private torrent).
+            t.announce_trackers(),
             announce_port,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),

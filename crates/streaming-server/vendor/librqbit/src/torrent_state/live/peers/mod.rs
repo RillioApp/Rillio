@@ -96,9 +96,22 @@ impl PeerStates {
         Some(p)
     }
 
-    pub fn is_peer_interested(&self, handle: PeerHandle) -> bool {
-        self.with_live(handle, |live| live.peer_interested)
-            .unwrap_or(false)
+    /// RILLIO (Change 9, backport of upstream rqbit 9.x
+    /// `is_peer_not_interested_and_has_full_torrent`, which replaced
+    /// `is_peer_interested` there too): a finished torrent may
+    /// hang up on a peer only when that peer wants nothing (not interested)
+    /// AND needs nothing (has every piece). Interest alone races: a leecher
+    /// sends its bitfield before its `interested`, so a seeder that checks
+    /// right after the bitfield hung up on every leecher that dialed it.
+    pub fn is_peer_not_interested_and_has_full_torrent(&self, handle: PeerHandle, total_pieces: usize) -> bool {
+        self.with_live(handle, |live| {
+            !live.peer_interested
+                && live
+                    .bitfield
+                    .get(..total_pieces)
+                    .is_some_and(|pieces| pieces.all())
+        })
+        .unwrap_or(false)
     }
 
     pub fn mark_peer_interested(&self, handle: PeerHandle, is_interested: bool) -> Option<bool> {
