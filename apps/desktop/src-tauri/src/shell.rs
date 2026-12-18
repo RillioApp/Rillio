@@ -1049,12 +1049,15 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
     }
 }
 
-/// One look of the skipper at the player.
+/// One look of the skipper at the player ([`crate::hole_skip::look`]); the
+/// viewer is told once playback runs past a landing.
 fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut crate::hole_skip::Skipper) {
-    use crate::hole_skip::{seek_releasing, stream_info_hash, Moment, Stall, Step};
+    use crate::hole_skip::Looked;
     use std::sync::atomic::Ordering;
     use tauri::Manager;
-    let Some(event) = skipper.pending().cloned() else { return };
+    if !skipper.waiting() {
+        return;
+    }
     let ctrl = {
         let state = app.state::<ShellState>();
         let guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1067,31 +1070,9 @@ fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut
         skipper.forget("no player");
         return;
     };
-    let mpv = &ctrl.mpv;
-    let now = Moment {
-        load: ctrl.load_count.load(Ordering::SeqCst),
-        torrent: mpv.get_property_string("path").as_deref().and_then(stream_info_hash),
-        duration: mpv.get_property_string("duration").and_then(|v| v.parse().ok()),
-        stall: Stall::from_player(mpv),
-    };
-    let tag = format!("{}#{}", event.info_hash, event.file_idx);
-    match skipper.step(&now, engine.open_hole(event.reader, event.at)) {
-        Step::Idle | Step::Wait(_) => {}
-        Step::Drop(reason) => tracing::info!("holes: {tag}: not skipping: {reason}"),
-        Step::Skip { target, skipped, landing } => {
-            let position = now.stall.position().unwrap_or(f64::NAN);
-            tracing::warn!(
-                "holes: {tag}: playback stuck at {position:.1}s, no peer has bytes {}..{}; skipping to {target:.1}s",
-                event.gap_start,
-                event.gap_end
-            );
-            if let Err(e) = seek_releasing(mpv, Some(engine), target) {
-                tracing::error!("holes: {tag}: the skip to {target:.1}s failed: {e}");
-                return;
-            }
-            skipper.landed(landing);
-            emit(app, "rillio-hole-skipped", serde_json::json!({ "skippedSeconds": skipped }));
-        }
+    let load = ctrl.load_count.load(Ordering::SeqCst);
+    if let Looked::Skipped { skipped } = crate::hole_skip::look(&ctrl.mpv, engine, load, skipper) {
+        emit(app, "rillio-hole-skipped", serde_json::json!({ "skippedSeconds": skipped }));
     }
 }
 

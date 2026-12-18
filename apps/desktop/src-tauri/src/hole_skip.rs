@@ -9,15 +9,21 @@
 //!    missing piece therefore held every seek until the file was closed.
 //!    Now each seek of the player ([`seek_releasing`]) releases the read of
 //!    the playing torrent that is parked at that moment: it returns at once,
-//!    and the demuxer thread runs the seek.
+//!    and the demuxer thread runs the seek. A seek mpv answers from its own
+//!    cache releases nothing; when it lands in another cached range than the
+//!    one the parked read feeds, that read is no longer where playback waits,
+//!    and the engine is told so (`Engine::bypass_player_reads`): its hole is
+//!    never skipped from the end of the other range.
 //! 2. SKIP THE HOLE. The engine reports a hole under the player's read
 //!    ([`HoleEvent`]); the read may be parked far ahead of the playhead
 //!    (mpv reads ahead; on HTTP minutes of it). The [`Skipper`] keeps the
 //!    report and moves the player past the gap only once playback is
-//!    actually stuck there ([`Stall`]) and the engine still calls it a hole;
-//!    the player then shows "Skipped 0:04, no peer has this part"
-//!    (`rillio-hole-skipped`). When unsure, it does not skip: a false skip
-//!    is worse than a stall, and the viewer's own seek always works.
+//!    actually stuck there ([`Stall`]) and the engine still calls it a hole.
+//!    It lands short rather than long ([`plan`]) and steps on from a landing
+//!    that fell inside the gap; the player shows "Skipped 0:04, no peer has
+//!    this part" (`rillio-hole-skipped`) only once playback runs past the
+//!    landing. When unsure, it does not skip: a false skip is worse than a
+//!    stall, and the viewer's own seek always works.
 //!
 //! What a released read hands mpv (a read error over `rillio://`, for any
 //! reread of the released offset within the release window; one read's worth
@@ -26,6 +32,7 @@
 //! measurements behind them.
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use rillio_streaming_server::holes::HoleEvent;
 use rillio_streaming_server::Engine;
@@ -33,32 +40,42 @@ use serde_json::Value;
 
 use crate::mpv::Mpv;
 
-/// How far past the estimated end of the gap (see [`plan`]) the first
-/// landing aims.
+/// How far past the estimated end of the gap (see [`plan`]) a landing aims.
 /// mpv's seek starts decoding at the keyframe at or before the target; a
 /// typical streaming encode puts one every 2 s (x264's default keyint is
 /// 250 frames, about 10 s, but scene cuts add many). Two seconds clears the
-/// common case; a landing that still falls in the gap is moved further
-/// ([`LANDING_STEP_SECS`]).
+/// common case; a landing whose keyframe still falls in the gap is stepped on
+/// from ([`LANDING_STEP_SECS`]).
 pub(crate) const LANDING_MARGIN_SECS: f64 = 2.0;
 
-/// The first step further when a landing fell in the same gap again; it
-/// doubles each time. The gap's length in time is estimated at the file's
-/// average bitrate, exact only for a constant-bitrate file; this is what
-/// corrects a landing that fell short. Known limit (measured 2026-12-18 on
-/// the end-to-end test, a seek whose keyframe lies in the gap): mpv then
-/// stays in its seek (`seeking` yes, `paused-for-cache` no, `time-pos` the
-/// target, past `cache-end`), which [`Stall::stalled_at_gap`] does not count
-/// as a stall, so no further landing is made and playback waits there; the
-/// viewer's own seek still works.
+/// The first step on from a landing that fell inside the gap; it doubles
+/// each time. The first landing errs short ([`plan`]), so a landing whose
+/// keyframe lies in the gap is expected where the gap's bitrate is under the
+/// one it was estimated at: mpv then stays in its seek (`seeking` yes,
+/// `time-pos` the target), its read parked in the gap (measured 2026-12-18
+/// on the end-to-end tests). Four seconds is two keyframe intervals of a
+/// typical encode.
 pub(crate) const LANDING_STEP_SECS: f64 = 4.0;
 
 /// Landings tried for one gap before the skipper gives up on it (with the
 /// doubling above, 4 + 8 + 16 + 32 + 64 s past the first try). Past that
 /// the estimate is far off and skipping blindly through more of the video
-/// is worse than waiting: playback stays where it is, and the viewer's own
-/// seek still works.
+/// is worse than waiting: playback stays where it is, no notice is shown,
+/// and the viewer's own seek still works.
 pub(crate) const MAX_LANDINGS: u32 = 6;
+
+/// How long a landing's seek must have been under way, its read parked in
+/// the gap on a piece nobody has, before the skipper calls it stuck and
+/// steps on. A landing on data that is there plays within a quarter second
+/// (measured: 211 to 231 ms); and a seek releases a read that close to its
+/// jump only once `rillio_streaming_server::holes::JUMP_GRACE` is over, so a
+/// step any sooner would wait for that anyway.
+pub(crate) const LANDING_STUCK: Duration = rillio_streaming_server::holes::JUMP_GRACE;
+
+/// How far before its target playback may report itself and still be at the
+/// landing: mpv's precise seek resumes at the target, give or take a few
+/// frames at any common frame rate.
+pub(crate) const LANDED_SLACK_SECS: f64 = 0.25;
 
 /// A landing must leave at least this much of the file to play; a gap that
 /// runs this close to the end has nothing worth landing on.
@@ -74,11 +91,11 @@ pub(crate) const END_GUARD_SECS: f64 = 5.0;
 /// seconds covers audio and video packets ending at different times.
 pub(crate) const STALL_AT_GAP_SECS: f64 = 2.0;
 
-/// How often the skipper looks at the player while a report waits for the
-/// playhead to reach the gap: a stall is seen within this long. A quarter
-/// second is under the human sense of "it froze", and reading four mpv
-/// properties that often costs nothing.
-pub(crate) const SKIP_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+/// How often the skipper looks at the player while a report or a landing
+/// waits: a stall is seen within this long. A quarter second is under the
+/// human sense of "it froze", and reading a few mpv properties that often
+/// costs nothing.
+pub(crate) const SKIP_POLL: Duration = Duration::from_millis(250);
 
 /// The info hash of a player url the engine serves: `rillio://<ih>/<idx>`
 /// or the local server's `http://127.0.0.1:<port>/<ih>/<idx>...`. Lower
@@ -113,48 +130,84 @@ pub(crate) fn player_url(url: &str) -> String {
     }
 }
 
+/// `demuxer-cache-state`'s `seekable-ranges` and `cache-end`.
+fn cache_ranges(cache_state: Option<&str>) -> (Vec<(f64, f64)>, Option<f64>) {
+    let Some(state) = cache_state.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+        return (Vec::new(), None);
+    };
+    let ranges = state
+        .get("seekable-ranges")
+        .and_then(Value::as_array)
+        .map(|ranges| {
+            ranges
+                .iter()
+                .filter_map(|r| Some((r.get("start")?.as_f64()?, r.get("end")?.as_f64()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    (ranges, state.get("cache-end").and_then(Value::as_f64))
+}
+
 /// Whether `target` (seconds) is inside what mpv's demuxer already holds
 /// (`demuxer-cache-state` `seekable-ranges`). Such a seek is answered from
 /// memory with no stream seek, so a release would let the demuxer thread
 /// read stand-in bytes into its cache: it is not released.
 pub(crate) fn cached(cache_state: Option<&str>, target: f64) -> bool {
-    let Some(state) = cache_state.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
-        return false;
-    };
-    state
-        .get("seekable-ranges")
-        .and_then(Value::as_array)
-        .is_some_and(|ranges| {
-            ranges.iter().any(|r| {
-                let (Some(start), Some(end)) = (r.get("start").and_then(Value::as_f64), r.get("end").and_then(Value::as_f64)) else {
-                    return false;
-                };
-                start <= target && target <= end
-            })
-        })
+    cache_ranges(cache_state).0.iter().any(|&(start, end)| start <= target && target <= end)
 }
 
-/// Seek the player to `target` seconds; unless mpv answers it from its
-/// demuxer cache, release the read of the playing torrent that is parked
-/// now, so a read parked on a missing piece does not hold the seek (a read
-/// the reader jumped to, such as MKV's index read, only once it has been
-/// parked `rillio_streaming_server::holes::JUMP_GRACE`). Returns how many
-/// parked reads were released at once.
+/// Whether a seek to `target`, answered from the cache, stays in the range
+/// playback is in at `position`: the one the demuxer is reading into, fed by
+/// the read that may be parked. That range is the one with the latest start
+/// at or before `position` (mpv keeps its ranges apart, merging any that
+/// meet), and it holds data to `cache-end`, past its last seekable point
+/// (measured 2026-12-18, `hole_skip::e2e` over HTTP: the range read into
+/// listed as 36.0 to 37.958 s with `cache-end` 39.833 s and playback at
+/// 39.08 s). Unknown is "not the same range".
+pub(crate) fn same_range(cache_state: Option<&str>, position: Option<f64>, target: f64) -> bool {
+    let (ranges, cache_end) = cache_ranges(cache_state);
+    let Some(position) = position else { return false };
+    let current = ranges
+        .iter()
+        .filter(|&&(start, _)| start <= position)
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    current.is_some_and(|&(start, end)| start <= target && target <= end.max(cache_end.unwrap_or(end)))
+}
+
+/// Seek the player to `target` seconds. A seek mpv answers from its demuxer
+/// cache releases nothing; if it leaves the range the demuxer reads into,
+/// the parked read of the playing torrent is marked bypassed (its hole is
+/// not where playback will wait). Any other seek releases the read of the
+/// playing torrent that is parked now, so a read parked on a missing piece
+/// does not hold it (one within `rillio_streaming_server::holes::JUMP_GRACE`
+/// of the reader's jump only once that is over). Returns how many parked
+/// reads were released at once.
 pub(crate) fn seek_releasing(mpv: &Mpv, engine: Option<&Engine>, target: f64) -> Result<usize, String> {
-    let from_cache = cached(mpv.get_property_string("demuxer-cache-state").as_deref(), target);
+    let cache_state = mpv.get_property_string("demuxer-cache-state");
+    let from_cache = cached(cache_state.as_deref(), target);
     let torrent = mpv.get_property_string("path").as_deref().and_then(stream_info_hash);
+    let (Some(ih), Some(engine)) = (torrent, engine) else {
+        mpv.set_property("time-pos", &format!("{target:.3}"))?;
+        return Ok(0);
+    };
+    if from_cache {
+        let position = mpv.get_property_string("time-pos").and_then(|v| v.parse().ok());
+        // BEFORE the seek is queued: the skipper must never see a stall at
+        // the end of the other range as the parked read's.
+        if !same_range(cache_state.as_deref(), position, target) {
+            let bypassed = engine.bypass_player_reads(&ih);
+            tracing::debug!("holes: seek to {target:.3}s from the cache, into another range: {bypassed} parked player reads of {ih} bypassed");
+        }
+        mpv.set_property("time-pos", &format!("{target:.3}"))?;
+        return Ok(0);
+    }
     mpv.set_property("time-pos", &format!("{target:.3}"))?;
     // AFTER the seek is queued: released before it, the stand-in is read
     // and the read parks again before the seek is there to run (measured,
     // stream_cb::PlayerSource).
-    match (from_cache, torrent, engine) {
-        (false, Some(ih), Some(engine)) => {
-            let released = engine.release_player_reads(&ih);
-            tracing::debug!("holes: seek to {target:.3}s released {released} parked player reads of {ih}");
-            Ok(released)
-        }
-        _ => Ok(0),
-    }
+    let released = engine.release_player_reads(&ih);
+    tracing::debug!("holes: seek to {target:.3}s released {released} parked player reads of {ih}");
+    Ok(released)
 }
 
 /// The player's state, as the skipper reads it to tell "playback is stuck
@@ -192,10 +245,13 @@ impl Stall {
         position: Option<f64>,
         cache_state: Option<&str>,
     ) -> Self {
-        let cache_end = cache_state
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .and_then(|v| v.get("cache-end").and_then(Value::as_f64));
-        Self { user_paused: flag(pause), seeking: flag(seeking), paused_for_cache: flag(paused_for_cache), position, cache_end }
+        Self {
+            user_paused: flag(pause),
+            seeking: flag(seeking),
+            paused_for_cache: flag(paused_for_cache),
+            position,
+            cache_end: cache_ranges(cache_state).1,
+        }
     }
 
     pub(crate) fn from_player(mpv: &Mpv) -> Self {
@@ -251,10 +307,10 @@ impl Stall {
     }
 }
 
-/// What the skipper remembers of the gap it last landed past.
+/// A landing past a gap, from its seek until playback runs past it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Landing {
-    /// The player's load it happened in (a new `loadfile` forgets it).
+    /// The player's load it happened in (a new `loadfile` drops it).
     load: u64,
     info_hash: String,
     file_idx: usize,
@@ -264,83 +320,58 @@ pub(crate) struct Landing {
     stalled_at: f64,
     target: f64,
     landings: u32,
+    /// When its seek was made ([`Skipper::landed`]).
+    seeked_at: Instant,
 }
 
-/// What to do about a hole event, once playback is stuck at it.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Plan {
-    /// Seek to `target`; the viewer has skipped `skipped` seconds since the
-    /// stall.
-    Seek { target: f64, skipped: f64, landing: Landing },
-    /// Do not skip; the reason is logged.
-    Stay(String),
+impl Landing {
+    /// The bytes a read stuck on this landing may be parked in: from the
+    /// gap's start on (a landing that fell into a second gap after this one
+    /// is stuck all the same).
+    pub(crate) fn stuck_bytes(&self) -> Range<u64> {
+        self.gap.start..u64::MAX
+    }
+
+    pub(crate) fn info_hash(&self) -> &str {
+        &self.info_hash
+    }
+
+    pub(crate) fn file_idx(&self) -> usize {
+        self.file_idx
+    }
 }
 
-/// Where to land for `event` (its gap as the engine has it now), given the
-/// playing file's duration, the position playback is stuck at, the time the
-/// data the demuxer holds ends at (`held_until`, mpv's `cache-end`), the
-/// player's load, and the last landing (if any).
+/// Where the first landing past a hole aims, given the playing file's
+/// duration, the position playback is stuck at, the time the data the
+/// demuxer holds ends at (`held_until`, mpv's `cache-end`) and the playing
+/// bitrate (mpv's `video-bitrate` plus `audio-bitrate`, bits per second).
+/// `None`: nothing to land on.
 ///
-/// The first landing is anchored on the stall: the data the demuxer holds
-/// ends where the read is parked (`event.at`), so it lands the rest of the
-/// gap past `held_until`, mapped to time by the file's average bitrate
-/// (`(gap_end - at) / file_len * duration`), plus [`LANDING_MARGIN_SECS`].
-/// Only the gap's own bytes go through the average, so a file whose bitrate
-/// varies cannot turn a short gap into a long skip (mapping the gap's end
-/// from the start of the file did: review round 2, 39 s for a 3 s gap).
-/// The anchor is `held_until`, not the playhead: the playhead stops short
-/// of it by what the demuxer still holds ([`STALL_AT_GAP_SECS`] at most), and
-/// measured on the end-to-end test, a landing anchored on the playhead
-/// (29.58 s + 4 s) found its keyframe (32.0 s) inside the gap (to 32.3 s).
-/// Where the gap's bitrate is under the average the landing falls short,
-/// inside the gap, and the next landing moves further. It is the same gap
-/// again only when, in the same load and file, the read
-/// is parked inside the remembered gap and playback is at or past where it
-/// first stalled on it (the landing fell inside it); then it moves strictly
-/// further, [`LANDING_STEP_SECS`] doubled per try, so it can never loop on
-/// one spot. Anything else (another gap, or this one rewatched after a seek
-/// back) starts over.
-pub(crate) fn plan(event: &HoleEvent, duration: f64, position: f64, held_until: f64, load: u64, last: Option<&Landing>) -> Plan {
+/// The data the demuxer holds ends where the read is parked (`event.at`), so
+/// the landing is the rest of the gap past `held_until`, plus
+/// [`LANDING_MARGIN_SECS`]. The gap's bytes are turned into time at the
+/// higher of the file's average bitrate and the playing one: the estimate
+/// errs short, never long (review round 3, F3: a gap in a dense part
+/// converted at the average landed 3.1 s past the first keyframe after it,
+/// measured on `hole_skip::e2e` with vbr.mkv). A landing that falls short,
+/// inside the gap, is stepped on from ([`Skipper`]). Only the gap's own
+/// bytes are converted, so a bitrate that varies elsewhere in the file cannot
+/// turn a short gap into a long skip (review round 2). The anchor is
+/// `held_until`, not the playhead: the playhead stops short of it by what the
+/// demuxer still holds ([`STALL_AT_GAP_SECS`] at most).
+pub(crate) fn plan(event: &HoleEvent, duration: f64, position: f64, held_until: f64, bitrate: Option<f64>) -> Result<f64, String> {
     if !(duration.is_finite() && duration > 0.0) || event.file_len == 0 {
-        return Plan::Stay("the playing file has no duration".into());
+        return Err("the playing file has no duration".into());
     }
-    let rest_of_gap = event.gap_end.saturating_sub(event.at) as f64 / event.file_len as f64 * duration;
-    let estimate = held_until.max(position) + rest_of_gap + LANDING_MARGIN_SECS;
-    let again = last.filter(|l| {
-        l.load == load
-            && l.info_hash == event.info_hash
-            && l.file_idx == event.file_idx
-            && l.gap.contains(&event.at)
-            && position >= l.stalled_at
-    });
-    let (target, landing) = match again {
-        Some(l) if l.landings >= MAX_LANDINGS => {
-            return Plan::Stay(format!("{} landings past this gap fell inside it; staying", l.landings));
-        }
-        Some(l) => {
-            // landings is 1..MAX_LANDINGS here: steps 4, 8, 16, ... s.
-            let step = LANDING_STEP_SECS * 2f64.powi(l.landings as i32 - 1);
-            let target = estimate.max(l.target + step);
-            (target, Landing { target, landings: l.landings + 1, ..l.clone() })
-        }
-        None => {
-            let target = estimate.max(position + LANDING_STEP_SECS);
-            let landing = Landing {
-                load,
-                info_hash: event.info_hash.clone(),
-                file_idx: event.file_idx,
-                gap: event.gap_start..event.gap_end,
-                stalled_at: position,
-                target,
-                landings: 1,
-            };
-            (target, landing)
-        }
-    };
+    let average = event.file_len as f64 / duration;
+    let playing = bitrate.filter(|b| b.is_finite()).map_or(0.0, |b| b / 8.0);
+    let bytes_per_sec = average.max(playing);
+    let rest_of_gap = event.gap_end.saturating_sub(event.at) as f64 / bytes_per_sec;
+    let target = held_until.max(position) + rest_of_gap + LANDING_MARGIN_SECS;
     if target > duration - END_GUARD_SECS {
-        return Plan::Stay(format!("the gap runs to {target:.1}s of {duration:.1}s, nothing left to land on"));
+        return Err(format!("the gap runs to {target:.1}s of {duration:.1}s, nothing left to land on"));
     }
-    Plan::Seek { target, skipped: target - landing.stalled_at, landing }
+    Ok(target)
 }
 
 /// What the skipper reads of the player at one moment.
@@ -352,6 +383,24 @@ pub(crate) struct Moment {
     pub torrent: Option<String>,
     pub duration: Option<f64>,
     pub stall: Stall,
+    /// mpv's `video-bitrate` plus `audio-bitrate`, bits per second, when the
+    /// video's is known.
+    pub bitrate: Option<f64>,
+    pub at: Instant,
+}
+
+impl Moment {
+    pub(crate) fn from_player(mpv: &Mpv, load: u64) -> Self {
+        let num = |name: &str| mpv.get_property_string(name).and_then(|v| v.parse::<f64>().ok());
+        Self {
+            load,
+            torrent: mpv.get_property_string("path").as_deref().and_then(stream_info_hash),
+            duration: num("duration"),
+            stall: Stall::from_player(mpv),
+            bitrate: num("video-bitrate").map(|v| v + num("audio-bitrate").unwrap_or(0.0)),
+            at: Instant::now(),
+        }
+    }
 }
 
 /// What the skipper decided on one look.
@@ -359,20 +408,23 @@ pub(crate) struct Moment {
 pub(crate) enum Step {
     /// Nothing waits.
     Idle,
-    /// The report waits: playback is not stuck at the gap (yet).
+    /// The report or the landing waits.
     Wait(String),
-    /// The report is dropped.
+    /// The report or the landing is dropped; nothing is shown.
     Drop(String),
-    /// Seek past the gap; call [`Skipper::landed`] once the seek is made.
-    Skip { target: f64, skipped: f64, landing: Landing },
+    /// Seek to `target`; call [`Skipper::landed`] once the seek is made.
+    Land { target: f64, landing: Landing },
+    /// Playback runs past the landing: tell the viewer `skipped` seconds
+    /// were skipped since the stall.
+    Skipped { skipped: f64 },
 }
 
 /// The hole skipper's memory: the latest report waiting for the playhead,
-/// and the last landing.
+/// and the landing in flight.
 #[derive(Debug, Default)]
 pub(crate) struct Skipper {
     pending: Option<HoleEvent>,
-    last: Option<Landing>,
+    landing: Option<Landing>,
 }
 
 impl Skipper {
@@ -382,26 +434,43 @@ impl Skipper {
     }
 
     pub(crate) fn waiting(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.landing.is_some()
     }
 
     pub(crate) fn pending(&self) -> Option<&HoleEvent> {
         self.pending.as_ref()
     }
 
-    /// Drop the waiting report (there is no player to move).
+    /// Drop what waits (there is no player to move).
     pub(crate) fn forget(&mut self, why: &str) {
         if let Some(event) = self.pending.take() {
             tracing::info!("holes: {}#{}: not skipping: {why}", event.info_hash, event.file_idx);
+        }
+        if let Some(landing) = self.landing.take() {
+            tracing::info!("holes: {}#{}: landing at {:.1}s dropped: {why}", landing.info_hash, landing.file_idx, landing.target);
         }
     }
 
     /// One look. `open` is the engine's answer, now, for the pending
     /// report's read (`Engine::open_hole`): the gap while the read is still
-    /// parked where it was reported and the verdict is still a hole.
-    pub(crate) fn step(&mut self, now: &Moment, open: Option<Range<u64>>) -> Step {
-        if self.last.as_ref().is_some_and(|l| l.load != now.load) {
-            self.last = None;
+    /// parked where it was reported and the verdict is still a hole. `stuck`
+    /// is the engine's answer for the landing in flight
+    /// (`Engine::player_parked_in` over [`Landing::stuck_bytes`]): where a
+    /// player read is parked on a piece nobody has, if one is.
+    pub(crate) fn step(
+        &mut self,
+        now: &Moment,
+        open: impl FnOnce(&HoleEvent) -> Option<Range<u64>>,
+        stuck: impl FnOnce(&Landing) -> Option<u64>,
+    ) -> Step {
+        if let Some(landing) = &self.landing {
+            // A report from the landing's gap on is the landing's own read.
+            if self.pending.as_ref().is_some_and(|e| {
+                e.info_hash == landing.info_hash && e.file_idx == landing.file_idx && e.at >= landing.gap.start
+            }) {
+                self.pending = None;
+            }
+            return self.follow(now, stuck);
         }
         let Some(event) = self.pending.as_ref() else {
             return Step::Idle;
@@ -410,9 +479,9 @@ impl Skipper {
             self.pending = None;
             return Step::Drop("the player no longer plays that torrent".into());
         }
-        let Some(gap) = open else {
+        let Some(gap) = open(event) else {
             self.pending = None;
-            return Step::Drop("the read moved on, got its piece, or a peer has it now".into());
+            return Step::Drop("the read moved on, got its piece, a peer has it now, or playback left it".into());
         };
         if let Err(reason) = now.stall.stalled_at_gap() {
             return Step::Wait(reason);
@@ -420,17 +489,208 @@ impl Skipper {
         let (Some(duration), Some(position), Some(held_until)) = (now.duration, now.stall.position(), now.stall.held_until()) else {
             return Step::Wait("the player reports no duration, position or cache end".into());
         };
-        let event = HoleEvent { gap_start: gap.start, gap_end: gap.end, ..event.clone() };
-        self.pending = None;
-        match plan(&event, duration, position, held_until, now.load, self.last.as_ref()) {
-            Plan::Seek { target, skipped, landing } => Step::Skip { target, skipped, landing },
-            Plan::Stay(reason) => Step::Drop(reason),
+        let event = HoleEvent { gap_start: gap.start, gap_end: gap.end, ..self.pending.take().expect("checked above") };
+        match plan(&event, duration, position, held_until, now.bitrate) {
+            Ok(target) => Step::Land {
+                target,
+                landing: Landing {
+                    load: now.load,
+                    info_hash: event.info_hash,
+                    file_idx: event.file_idx,
+                    gap: event.gap_start..event.gap_end,
+                    stalled_at: position,
+                    target,
+                    landings: 1,
+                    seeked_at: now.at,
+                },
+            },
+            Err(reason) => Step::Drop(reason),
         }
     }
 
-    /// The seek of a [`Step::Skip`] was made.
-    pub(crate) fn landed(&mut self, landing: Landing) {
-        self.last = Some(landing);
+    /// The landing in flight: resumed past it, stuck in the gap, or left.
+    fn follow(&mut self, now: &Moment, stuck: impl FnOnce(&Landing) -> Option<u64>) -> Step {
+        let landing = self.landing.clone().expect("a landing in flight");
+        let landing = &landing;
+        if now.load != landing.load || now.torrent.as_deref() != Some(landing.info_hash.as_str()) {
+            self.landing = None;
+            return Step::Drop("the player moved on to another load".into());
+        }
+        let Some(position) = now.stall.position else {
+            return Step::Wait("position unknown".into());
+        };
+        let since = now.at.saturating_duration_since(landing.seeked_at);
+        // The seek was just queued: mpv may not report it yet.
+        if since < SKIP_POLL {
+            return Step::Wait("the landing's seek was just made".into());
+        }
+        match now.stall.seeking {
+            None => Step::Wait("seek state unknown".into()),
+            Some(false) => {
+                if position < landing.target - LANDED_SLACK_SECS {
+                    self.landing = None;
+                    return Step::Drop(format!("playback is at {position:.1}s, before the landing at {:.1}s: the viewer moved", landing.target));
+                }
+                // Playback runs past the gap, unless the read it needs is
+                // still parked in it.
+                if stuck(landing).is_some() {
+                    return Step::Wait("a read is still parked in the gap".into());
+                }
+                let skipped = landing.target - landing.stalled_at;
+                self.landing = None;
+                Step::Skipped { skipped }
+            }
+            Some(true) => {
+                // While a seek runs, time-pos is its target: another target
+                // is the viewer's own seek.
+                if (position - landing.target).abs() > LANDED_SLACK_SECS {
+                    self.landing = None;
+                    return Step::Drop(format!("a seek to {position:.1}s, not the landing at {:.1}s: the viewer moved", landing.target));
+                }
+                if since < LANDING_STUCK {
+                    return Step::Wait("the landing's seek is under way".into());
+                }
+                if now.stall.user_paused != Some(false) {
+                    return Step::Wait("paused by the viewer".into());
+                }
+                let Some(parked_at) = stuck(landing) else {
+                    return Step::Wait("the landing's seek waits on data a peer may bring".into());
+                };
+                if landing.landings >= MAX_LANDINGS {
+                    let landings = landing.landings;
+                    self.landing = None;
+                    return Step::Drop(format!("{landings} landings past this gap fell inside it; staying"));
+                }
+                // landings is 1..MAX_LANDINGS here: steps 4, 8, 16, ... s,
+                // from the last landing, never from where mpv is.
+                let target = landing.target + LANDING_STEP_SECS * 2f64.powi(landing.landings as i32 - 1);
+                if let Some(duration) = now.duration.filter(|d| target > d - END_GUARD_SECS) {
+                    self.landing = None;
+                    return Step::Drop(format!("the gap runs to {target:.1}s of {duration:.1}s, nothing left to land on"));
+                }
+                tracing::info!(
+                    "holes: {}#{}: the landing at {:.1}s is stuck (read parked at byte {parked_at}); landing at {target:.1}s",
+                    landing.info_hash,
+                    landing.file_idx,
+                    landing.target
+                );
+                let landing = Landing { target, landings: landing.landings + 1, seeked_at: now.at, ..landing.clone() };
+                self.landing = None;
+                Step::Land { target, landing }
+            }
+        }
+    }
+
+    /// The seek of a [`Step::Land`] was made at `at`.
+    pub(crate) fn landed(&mut self, landing: Landing, at: Instant) {
+        self.landing = Some(Landing { seeked_at: at, ..landing });
+    }
+}
+
+/// What one look of the skipper did.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Looked {
+    Nothing,
+    /// The player was moved to `target`.
+    Landed { target: f64, released: usize },
+    /// Playback runs past the landing: the viewer is told `skipped` seconds
+    /// were skipped.
+    Skipped { skipped: f64 },
+}
+
+/// One look of the skipper at the player of load `load`, the move made
+/// (the shell's skipper thread, and the end-to-end tests).
+pub(crate) fn look(mpv: &Mpv, engine: &Engine, load: u64, skipper: &mut Skipper) -> Looked {
+    if !skipper.waiting() {
+        return Looked::Nothing;
+    }
+    let now = Moment::from_player(mpv, load);
+    let step = skipper.step(
+        &now,
+        |event| engine.open_hole(event.reader, event.at),
+        |landing| engine.player_parked_in(landing.info_hash(), landing.file_idx(), landing.stuck_bytes()),
+    );
+    match step {
+        Step::Idle | Step::Wait(_) => Looked::Nothing,
+        Step::Drop(reason) => {
+            tracing::info!("holes: not skipping: {reason}");
+            Looked::Nothing
+        }
+        Step::Land { target, landing } => {
+            let position = now.stall.position().unwrap_or(f64::NAN);
+            tracing::warn!(
+                "holes: {}#{}: playback stuck at {position:.1}s, no peer has bytes {}..{}; landing at {target:.1}s",
+                landing.info_hash,
+                landing.file_idx,
+                landing.gap.start,
+                landing.gap.end
+            );
+            match seek_releasing(mpv, Some(engine), target) {
+                Ok(released) => {
+                    skipper.landed(landing, Instant::now());
+                    Looked::Landed { target, released }
+                }
+                Err(e) => {
+                    tracing::error!("holes: the landing at {target:.1}s failed: {e}");
+                    Looked::Nothing
+                }
+            }
+        }
+        Step::Skipped { skipped } => {
+            tracing::info!("holes: playback runs past the landing: skipped {skipped:.1}s");
+            Looked::Skipped { skipped }
+        }
+    }
+}
+
+/// The generated media the ignored playback tests and measurements read
+/// (here and in `stream_cb`), all from the folder `RILLIO_HOLE_MEDIA` names,
+/// next to `RILLIO_LIBMPV` (a `libmpv-2.dll`). Made with ffmpeg, from the
+/// folder itself:
+///
+/// ```text
+/// # hole.mkv, hole.mp4: a constant 1 Mb/s, a keyframe every 2 s
+/// ffmpeg -f lavfi -i testsrc2=size=640x360:rate=24:duration=60
+///   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=60
+///   -c:v libx264 -preset veryfast -b:v 1M -g 48 -c:a aac -b:a 96k hole.mkv
+/// (the same with -movflags +faststart before the name: hole.mp4)
+///
+/// # hole-g12.mkv, hole-g12.mp4: the same with a keyframe every half second
+/// (the same with -g 12: hole-g12.mkv, and with -movflags +faststart: hole-g12.mp4)
+///
+/// # vbr.mkv: 25 s at about 0.5 Mb/s, 20 s of noise at about 8 Mb/s, 15 s at
+/// # about 0.5 Mb/s; a keyframe every 2 s exactly
+/// ffmpeg -f lavfi -i testsrc2=size=640x360:rate=24:duration=25
+///   -f lavfi -i testsrc2=size=640x360:rate=24:duration=20
+///   -f lavfi -i testsrc2=size=640x360:rate=24:duration=15
+///   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=60
+///   -filter_complex "[1:v]noise=alls=60:allf=t+u[h];[0:v][h][2:v]concat=n=3:v=1:a=0[v]"
+///   -map "[v]" -map 3:a -c:v libx264 -preset veryfast -crf 26 -maxrate 8M -bufsize 8M
+///   -g 48 -keyint_min 48 -sc_threshold 0 -c:a aac -b:a 96k vbr.mkv
+///
+/// # vbr.packets.csv: "seconds,byte,flags" of each video packet of vbr.mkv
+/// # (a keyframe's flags start with K)
+/// ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,pos,flags
+///   -of csv=p=0 vbr.mkv > vbr.packets.csv
+/// ```
+#[cfg(test)]
+pub(crate) mod test_media {
+    use std::path::PathBuf;
+
+    /// `name` in the media folder; a missing variable or file fails with what
+    /// to make (see the module doc for the commands).
+    pub(crate) fn path(name: &str) -> PathBuf {
+        let dir = std::env::var("RILLIO_HOLE_MEDIA")
+            .unwrap_or_else(|_| panic!("RILLIO_HOLE_MEDIA is not set: the folder with {name} (commands: hole_skip::test_media)"));
+        let path = PathBuf::from(dir).join(name);
+        assert!(path.is_file(), "{} is missing: make it with the ffmpeg command in hole_skip::test_media", path.display());
+        path
+    }
+
+    pub(crate) fn libmpv() -> PathBuf {
+        let dll = PathBuf::from(std::env::var("RILLIO_LIBMPV").expect("RILLIO_LIBMPV is not set: a libmpv-2.dll"));
+        assert!(dll.is_file(), "RILLIO_LIBMPV {} is not a file", dll.display());
+        dll
     }
 }
 
@@ -475,8 +735,33 @@ mod tests {
         Stall::read(Some("no"), Some("no"), paused_for_cache, position, cache_state)
     }
 
+    /// mpv in a seek to `target` (what it reports while a landing's read is
+    /// parked in the gap).
+    fn seeking_to(target: f64) -> Stall {
+        Stall::read(Some("no"), Some("yes"), Some("no"), Some(target), Some(r#"{"cache-end":0.0}"#))
+    }
+
+    /// Playing at `position` after a landing.
+    fn resumed_at(position: f64) -> Stall {
+        playing(Some("no"), Some(position), Some(&format!(r#"{{"cache-end":{}}}"#, position + 5.0)))
+    }
+
+    fn t0() -> Instant {
+        Instant::now()
+    }
+
+    fn moment_at(load: u64, stall: Stall, at: Instant) -> Moment {
+        Moment { load, torrent: Some(IH.into()), duration: Some(100.0), stall, bitrate: None, at }
+    }
+
     fn moment(load: u64, stall: Stall) -> Moment {
-        Moment { load, torrent: Some(IH.into()), duration: Some(100.0), stall }
+        moment_at(load, stall, Instant::now())
+    }
+
+    /// A step with the engine answering "still a hole: `open`" and "no read
+    /// stuck".
+    fn step(skipper: &mut Skipper, now: &Moment, open: Option<Range<u64>>) -> Step {
+        skipper.step(now, |_| open, |_| None)
     }
 
     #[test]
@@ -508,6 +793,24 @@ mod tests {
         assert!(!cached(Some(state), 60.0));
         assert!(!cached(Some(r#"{"seekable-ranges":[]}"#), 30.0));
         assert!(!cached(None, 30.0), "no cache state: a stream seek");
+    }
+
+    #[test]
+    fn a_cached_seek_into_another_range_leaves_the_parked_read() {
+        // Measured (hole_skip::e2e over HTTP, review round 3, F1): playing
+        // at 39.08 s, stalled on the parked read; the range read into is
+        // listed to 37.958 s, its data held to 39.833 s.
+        let at_gap = r#"{"seekable-ranges":[{"end":37.958,"start":36.0},{"end":7.958,"start":0.0}],"cache-end":39.833}"#;
+        assert!(!same_range(Some(at_gap), Some(39.08), 2.0), "back into the older range");
+        assert!(same_range(Some(at_gap), Some(39.08), 37.0), "back inside the range the read feeds");
+        assert!(same_range(Some(at_gap), Some(39.08), 39.5), "inside it, past its last seekable point");
+        // The listed order does not matter.
+        let reordered = r#"{"seekable-ranges":[{"end":7.958,"start":0.0},{"end":37.958,"start":36.0}],"cache-end":39.833}"#;
+        assert!(!same_range(Some(reordered), Some(39.08), 2.0));
+        assert!(same_range(Some(reordered), Some(39.08), 37.0));
+        // Unknown is not the same range.
+        assert!(!same_range(Some(at_gap), None, 37.0));
+        assert!(!same_range(None, Some(39.08), 37.0));
     }
 
     #[test]
@@ -553,13 +856,18 @@ mod tests {
         // Parked at byte 400 of the gap 400..500 in a 1000-byte, 100 s file:
         // 100 bytes, 10 s at the average bitrate, past the data held (to
         // 39.75 s), with playback stuck at 39 s.
-        match plan(&event(500), 100.0, 39.0, 39.0 + HELD, 1, None) {
-            Plan::Seek { target, skipped, .. } => {
-                assert_eq!(target, 39.0 + HELD + 10.0 + LANDING_MARGIN_SECS);
-                assert_eq!(skipped, target - 39.0);
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(plan(&event(500), 100.0, 39.0, 39.0 + HELD, None), Ok(39.0 + HELD + 10.0 + LANDING_MARGIN_SECS));
+    }
+
+    #[test]
+    fn the_first_landing_errs_short_at_the_playing_bitrate() {
+        // Review round 3, F3. The file averages 10 bytes/s; it plays at 40
+        // bytes/s (320 b/s) here: the gap's 100 bytes are 2.5 s, not 10.
+        assert_eq!(plan(&event(500), 100.0, 39.0, 39.0 + HELD, Some(320.0)), Ok(39.0 + HELD + 2.5 + LANDING_MARGIN_SECS));
+        // Playing under the average: the average, the shorter of the two.
+        assert_eq!(plan(&event(500), 100.0, 39.0, 39.0 + HELD, Some(8.0)), Ok(39.0 + HELD + 10.0 + LANDING_MARGIN_SECS));
+        // Nonsense is ignored.
+        assert_eq!(plan(&event(500), 100.0, 39.0, 39.0 + HELD, Some(f64::NAN)), Ok(39.0 + HELD + 10.0 + LANDING_MARGIN_SECS));
     }
 
     #[test]
@@ -573,570 +881,161 @@ mod tests {
         let stall = 400.0 / 30.0;
         let gap_at_average_bitrate = 100.0 / 1000.0 * 100.0;
         let bound = HELD + gap_at_average_bitrate + LANDING_MARGIN_SECS;
-        match plan(&event(500), 100.0, stall, stall + HELD, 1, None) {
-            Plan::Seek { skipped, .. } => assert!(
-                skipped <= bound + 1e-9,
-                "skipped {skipped:.1}s for a gap of {gap_at_average_bitrate:.1}s at the average bitrate (bound {bound:.2}s)"
-            ),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_landing_inside_the_same_gap_moves_strictly_further_and_gives_up_at_last() {
-        let Plan::Seek { landing, target: first, .. } = plan(&event(500), 1000.0, 400.0, 400.0 + HELD, 1, None) else { panic!() };
-        let mut last = landing;
-        let mut previous = first;
-        for _ in 1..MAX_LANDINGS {
-            // The landing fell inside the gap: the read parks further in it,
-            // playback stuck at or after the first stall.
-            match plan(&event_at(450, 500), 1000.0, 401.0, 401.0 + HELD, 1, Some(&last)) {
-                Plan::Seek { target, skipped, landing } => {
-                    assert!(target > previous, "{target} must be past {previous}");
-                    assert_eq!(skipped, target - 400.0, "counted from the first stall");
-                    previous = target;
-                    last = landing;
-                }
-                other => panic!("{other:?}"),
-            }
-        }
-        assert!(matches!(plan(&event_at(450, 500), 1000.0, 401.0, 401.0 + HELD, 1, Some(&last)), Plan::Stay(_)), "never loops forever");
-    }
-
-    #[test]
-    fn an_earlier_gap_a_rewatch_or_a_new_load_starts_over() {
-        // Landed past gap B (600..700).
-        let Plan::Seek { landing: past_b, .. } = plan(&event_at(600, 700), 1000.0, 600.0, 600.0 + HELD, 1, None) else { panic!() };
-        // The viewer seeks back before gap A (400..500): A is a new gap.
-        match plan(&event(500), 1000.0, 390.0, 390.0 + HELD, 1, Some(&past_b)) {
-            Plan::Seek { target, landing, .. } => {
-                assert_eq!(target, 390.0 + HELD + 100.0 + LANDING_MARGIN_SECS, "A from its own estimate, not from B's landing");
-                assert_eq!(landing.landings, 1);
-            }
-            other => panic!("{other:?}"),
-        }
-        // B rewatched after a seek back to before where it first stalled.
-        match plan(&event_at(600, 700), 1000.0, 550.0, 550.0 + HELD, 1, Some(&past_b)) {
-            Plan::Seek { landing, .. } => assert_eq!(landing.landings, 1, "a rewatch is a first landing"),
-            other => panic!("{other:?}"),
-        }
-        // The same gap in a new load (the episode replayed).
-        match plan(&event_at(650, 700), 1000.0, 600.0, 600.0 + HELD, 2, Some(&past_b)) {
-            Plan::Seek { landing, .. } => assert_eq!(landing.landings, 1, "a new load forgets the last landing"),
-            other => panic!("{other:?}"),
-        }
+        let target = plan(&event(500), 100.0, stall, stall + HELD, None).unwrap();
+        let skipped = target - stall;
+        assert!(skipped <= bound + 1e-9, "skipped {skipped:.1}s for a gap of {gap_at_average_bitrate:.1}s at the average bitrate (bound {bound:.2}s)");
     }
 
     #[test]
     fn never_skips_backwards_or_off_the_end() {
-        // A gap shorter than the least step: the least step.
-        let Plan::Seek { target, .. } = plan(&event(401), 100.0, 30.0, 30.0 + HELD, 1, None) else { panic!() };
-        assert_eq!(target, 30.0 + LANDING_STEP_SECS);
         // A gap that, as reported, ends before the read (cannot happen; no
-        // negative skip if it did).
-        let Plan::Seek { target, .. } = plan(&event(100), 100.0, 30.0, 30.0 + HELD, 1, None) else { panic!() };
-        assert_eq!(target, 30.0 + LANDING_STEP_SECS);
-        assert!(matches!(plan(&event_at(400, 990), 100.0, 40.0, 40.0 + HELD, 1, None), Plan::Stay(_)), "nothing left to land on");
+        // negative skip if it did): past the data held by the margin.
+        assert_eq!(plan(&event(100), 100.0, 30.0, 30.0 + HELD, None), Ok(30.0 + HELD + LANDING_MARGIN_SECS));
+        assert!(plan(&event_at(400, 990), 100.0, 40.0, 40.0 + HELD, None).is_err(), "nothing left to land on");
+    }
+
+    /// A report for the gap 400..500, stuck at 39 s: the landing, made.
+    fn landed(skipper: &mut Skipper, at: Instant) -> f64 {
+        skipper.report(event(500));
+        let Step::Land { target, landing } = step(skipper, &moment_at(1, stuck_at(39.0), at), Some(400..500)) else { panic!() };
+        skipper.landed(landing, at);
+        target
     }
 
     #[test]
     fn a_report_waits_for_the_stall_and_is_dropped_once_stale() {
         let mut skipper = Skipper::default();
-        assert_eq!(skipper.step(&moment(1, stuck_at(39.0)), None), Step::Idle);
+        assert_eq!(step(&mut skipper, &moment(1, stuck_at(39.0)), None), Step::Idle);
         skipper.report(event(500));
         // The read is parked ahead; playback still plays.
         let ahead = playing(Some("no"), Some(20.0), Some(r#"{"cache-end":38.0}"#));
-        assert!(matches!(skipper.step(&moment(1, ahead), Some(400..500)), Step::Wait(_)));
+        assert!(matches!(step(&mut skipper, &moment(1, ahead), Some(400..500)), Step::Wait(_)));
         // The viewer paused at the gap.
         let paused = Stall::read(Some("yes"), Some("no"), Some("yes"), Some(39.0), Some(r#"{"cache-end":39.75}"#));
-        assert!(matches!(skipper.step(&moment(1, paused), Some(400..500)), Step::Wait(_)));
+        assert!(matches!(step(&mut skipper, &moment(1, paused), Some(400..500)), Step::Wait(_)));
         assert!(skipper.waiting(), "kept while it waits");
         // Stuck at the gap: the gap as the engine has it NOW is used.
-        match skipper.step(&moment(1, stuck_at(39.0)), Some(400..600)) {
-            Step::Skip { target, landing, .. } => {
-                // 200 bytes past the parked read: 20 s past the data held.
-                assert_eq!(target, 39.0 + HELD + 20.0 + LANDING_MARGIN_SECS);
-                skipper.landed(landing);
-            }
+        match step(&mut skipper, &moment(1, stuck_at(39.0)), Some(400..600)) {
+            // 200 bytes past the parked read: 20 s past the data held.
+            Step::Land { target, .. } => assert_eq!(target, 39.0 + HELD + 20.0 + LANDING_MARGIN_SECS),
             other => panic!("{other:?}"),
         }
-        assert!(!skipper.waiting());
 
-        // Stale reports are dropped: the read moved on or a peer has it ...
+        // Stale reports are dropped: the read moved on, a peer has it, or
+        // playback left it ...
         skipper.report(event(500));
-        assert!(matches!(skipper.step(&moment(1, stuck_at(39.0)), None), Step::Drop(_)));
+        assert!(matches!(step(&mut skipper, &moment(1, stuck_at(39.0)), None), Step::Drop(_)));
         // ... or the player plays something else.
         skipper.report(event(500));
         let elsewhere = Moment { torrent: None, ..moment(1, stuck_at(39.0)) };
-        assert!(matches!(skipper.step(&elsewhere, Some(400..500)), Step::Drop(_)));
+        assert!(matches!(step(&mut skipper, &elsewhere, Some(400..500)), Step::Drop(_)));
+        assert!(!skipper.waiting());
     }
 
     #[test]
-    fn a_new_load_forgets_the_last_landing() {
+    fn the_notice_comes_only_once_playback_runs_past_the_landing() {
+        // Review round 3, F2: "Skipped" only once playback resumes.
+        let start = t0();
         let mut skipper = Skipper::default();
-        skipper.report(event(500));
-        let Step::Skip { landing, .. } = skipper.step(&moment(1, stuck_at(39.0)), Some(400..500)) else { panic!() };
-        skipper.landed(landing);
-        // The episode is loaded again and stalls inside the same gap.
-        skipper.report(event_at(450, 500));
-        match skipper.step(&moment(2, stuck_at(40.0)), Some(450..500)) {
-            Step::Skip { landing, .. } => assert_eq!(landing.landings, 1),
+        let target = landed(&mut skipper, start);
+        assert!(skipper.waiting(), "a landing in flight is followed");
+        // The seek is under way, its read not stuck (yet).
+        let later = |ms: u64| start + Duration::from_millis(ms);
+        assert!(matches!(step(&mut skipper, &moment_at(1, seeking_to(target), later(300)), None), Step::Wait(_)));
+        // Playing at the landing, but its read still parked in the gap.
+        let still_parked = skipper.step(&moment_at(1, resumed_at(target), later(600)), |_| None, |_| Some(450));
+        assert!(matches!(still_parked, Step::Wait(_)), "{still_parked:?}");
+        // Playing past it.
+        match step(&mut skipper, &moment_at(1, resumed_at(target + 0.2), later(900)), None) {
+            Step::Skipped { skipped } => assert_eq!(skipped, target - 39.0, "counted from the stall"),
             other => panic!("{other:?}"),
         }
+        assert!(!skipper.waiting(), "done");
     }
 
-    // -----------------------------------------------------------------------
-    // END TO END: a real engine, a loopback swarm missing one piece, the
-    // production libmpv playing over rillio://, and this module's seek and
-    // skipper.
-    // -----------------------------------------------------------------------
-
-    mod e2e {
-        use super::super::*;
-        use std::net::{Ipv4Addr, SocketAddr};
-        use std::path::{Path, PathBuf};
-        use std::time::{Duration, Instant};
-
-        use librqbit::{AddTorrent, AddTorrentOptions};
-        use librqbit_sha1_wrapper::{ISha1, Sha1};
-        use rillio_streaming_server::engine::{write_torrent_settings, EngineEnv, Pick};
-        use rillio_streaming_server::holes::Role;
-        use rillio_streaming_server::types::TorrentSettings;
-
-        /// 256 KiB pieces: the 8 MiB test file has 32, a common streaming size.
-        const PIECE: usize = 256 * 1024;
-        /// Failure bound only: how long a broken build may hang.
-        const HANG: Duration = Duration::from_secs(90);
-        /// "Promptly": a seek while parked must be playing at its target within it.
-        const PROMPT: Duration = Duration::from_secs(1);
-        /// "Playing" at a spot: the clock past it by this much.
-        const PLAYING_PROOF: f64 = 0.25;
-        /// How long the skipper is watched to hold a report while the viewer
-        /// has paused at the gap (a few of its polls).
-        const HOLD_PROOF: Duration = Duration::from_secs(2);
-
-        fn make_torrent(name: &str, data: &[u8]) -> Vec<u8> {
-            let mut info = Vec::new();
-            info.extend_from_slice(format!("d6:lengthi{}e", data.len()).as_bytes());
-            info.extend_from_slice(format!("4:name{}:{name}", name.len()).as_bytes());
-            info.extend_from_slice(format!("12:piece lengthi{PIECE}e").as_bytes());
-            info.extend_from_slice(format!("6:pieces{}:", data.len().div_ceil(PIECE) * 20).as_bytes());
-            for chunk in data.chunks(PIECE) {
-                let mut h = Sha1::new();
-                h.update(chunk);
-                info.extend_from_slice(&h.finish());
-            }
-            info.extend_from_slice(b"e");
-            let mut t = b"d4:info".to_vec();
-            t.extend_from_slice(&info);
-            t.extend_from_slice(b"e");
-            t
-        }
-
-        fn fresh_dir(tag: &str) -> PathBuf {
-            let dir = std::env::temp_dir().join(format!("rillio-hole-e2e-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
-        }
-
-        fn num(mpv: &Mpv, name: &str) -> Option<f64> {
-            mpv.get_property_string(name)?.parse().ok()
-        }
-
-        fn until(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) -> Duration {
-            let started = Instant::now();
-            while !ok() {
-                assert!(started.elapsed() < timeout, "{what}: not within {timeout:?}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            started.elapsed()
-        }
-
-        /// Wait until playback is stuck: the clock still for a second.
-        fn stalled(mpv: &Mpv) -> f64 {
-            let mut last = (f64::NAN, Instant::now());
-            until("playback stalls on the missing piece", HANG, || {
-                let t = num(mpv, "time-pos").unwrap_or(f64::NAN);
-                if (t - last.0).abs() > 0.01 || last.0.is_nan() {
-                    last = (t, Instant::now());
+    #[test]
+    fn a_stuck_landing_steps_on_from_itself_and_gives_up_without_a_notice() {
+        // Review round 3, F2: the landing's keyframe lies in the gap, so mpv
+        // stays in its seek with its read parked there.
+        let start = t0();
+        let mut skipper = Skipper::default();
+        let first = landed(&mut skipper, start);
+        // A long file, so the steps do not reach its end first.
+        let long = |stall: Stall, at: Instant| Moment { duration: Some(1000.0), ..moment_at(1, stall, at) };
+        let mut at = start;
+        let mut previous = first;
+        let mut steps = Vec::new();
+        for n in 1..MAX_LANDINGS {
+            // Not stuck before LANDING_STUCK, nor while a peer may bring it.
+            let early = long(seeking_to(previous), at + LANDING_STUCK - SKIP_POLL);
+            assert!(matches!(skipper.step(&early, |_| None, |_| Some(450)), Step::Wait(_)));
+            let waiting = long(seeking_to(previous), at + LANDING_STUCK);
+            assert!(matches!(skipper.step(&waiting, |_| None, |_| None), Step::Wait(_)), "no read stuck: wait");
+            match skipper.step(&waiting, |_| None, |_| Some(450)) {
+                Step::Land { target, landing } => {
+                    assert_eq!(target, previous + LANDING_STEP_SECS * 2f64.powi(n as i32 - 1), "from the last landing, doubling");
+                    steps.push(target - previous);
+                    previous = target;
+                    at = waiting.at;
+                    skipper.landed(landing, at);
                 }
-                last.1.elapsed() > Duration::from_secs(1)
-            });
-            last.0
-        }
-
-        /// The announce interval the search tracker asks for: longer than the
-        /// test runs, so it hears one announce.
-        const TRACKER_INTERVAL_SECS: u32 = 1800;
-
-        /// A loopback UDP tracker (BEP 15) that knows no peers. A local-only
-        /// engine has no DHT, so the torrent gets one as its own (a torrent
-        /// with no peer source has nothing to search with) and A's search
-        /// another to announce to (a search with nothing new to search with
-        /// never runs, and a hole is judged only after a round of its own).
-        fn silent_tracker(rt: &tokio::runtime::Runtime) -> String {
-            rt.block_on(async {
-                let sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-                let url = format!("udp://127.0.0.1:{}/announce", sock.local_addr().unwrap().port());
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    while let Ok((n, from)) = sock.recv_from(&mut buf).await {
-                        if n < 16 {
-                            continue;
-                        }
-                        let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
-                        let mut reply = action.to_be_bytes().to_vec();
-                        reply.extend_from_slice(&buf[12..16]);
-                        match (action, n) {
-                            (0, _) => reply.extend_from_slice(&0x5EED_u64.to_be_bytes()),
-                            (1, 98..) => {
-                                reply.extend_from_slice(&TRACKER_INTERVAL_SECS.to_be_bytes());
-                                reply.extend_from_slice(&[0; 8]); // leechers, seeders; no peers follow
-                            }
-                            _ => continue,
-                        }
-                        let _ = sock.send_to(&reply, from).await;
-                    }
-                });
-                url
-            })
-        }
-
-        fn moment(mpv: &Mpv, load: u64) -> Moment {
-            Moment {
-                load,
-                torrent: mpv.get_property_string("path").as_deref().and_then(stream_info_hash),
-                duration: num(mpv, "duration"),
-                stall: Stall::from_player(mpv),
+                other => panic!("{other:?}"),
             }
         }
-
-        #[test]
-        #[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA (hole.mkv)"]
-        fn a_seek_while_parked_plays_at_once_and_the_hole_is_skipped_only_when_stuck_at_it() {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter("rillio_streaming_server::holes=debug,rillio_desktop_lib::hole_skip=debug")
-                .with_writer(std::io::stderr)
-                .try_init();
-            let dll = PathBuf::from(std::env::var("RILLIO_LIBMPV").expect("RILLIO_LIBMPV"));
-            let media = Path::new(&std::env::var("RILLIO_HOLE_MEDIA").expect("RILLIO_HOLE_MEDIA")).join("hole.mkv");
-            let data = std::fs::read(&media).unwrap();
-            let pieces = data.len().div_ceil(PIECE);
-            let missing = pieces / 2;
-            let name = "hole.mkv";
-            let torrent = make_torrent(name, &data);
-
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
-            let (a_dir, b_dir) = (fresh_dir("a"), fresh_dir("b"));
-
-            // A, the engine under test; incoming on so the seeder can dial it.
-            write_torrent_settings(&a_dir, &TorrentSettings { listen_choice: Some(true), ..TorrentSettings::default() }).unwrap();
-            let search_trackers = vec![silent_tracker(&rt)];
-            let own_tracker = silent_tracker(&rt);
-            let (a, ih) = rt.block_on(async {
-                let a = Engine::new_with_env(a_dir.clone(), EngineEnv { search_trackers, ..EngineEnv::local_only() }).await.unwrap();
-                // The announce goes outside the info dict: same infohash.
-                let mut with_tracker = format!("d8:announce{}:{own_tracker}", own_tracker.len()).into_bytes();
-                with_tracker.extend_from_slice(&torrent[1..]);
-                let handle = a.add_blob(with_tracker, Pick::Files(vec![0])).await.unwrap();
-                handle.wait_until_initialized().await.unwrap();
-                (a, Engine::info_hash_hex(&handle))
-            });
-            let mut holes = a.subscribe_holes();
-
-            // A reader opens A's port (not the player's: it never parks, so
-            // nothing searches before the player reaches the hole); B
-            // (everything but one piece) dials it, and A gets what B has
-            // before the player starts. (A player started before any peer
-            // parks on the first piece and searches then; a second search
-            // here has nothing new to search with, so the hole's park would
-            // never get a round of its own.)
-            let handle = a.get(&ih).unwrap();
-            let reachable = {
-                let _in_runtime = rt.enter();
-                a.player_reader(&handle, 0, Role::Other).unwrap()
-            };
-            rt.block_on(a.apply_incoming());
-            let port = a.session().subscribe_incoming().borrow().port_for(&handle.info_hash()).expect("a read torrent listens");
-            let mut part = data.clone();
-            part[missing * PIECE..((missing + 1) * PIECE).min(data.len())].fill(0);
-            std::fs::write(b_dir.join(name), part).unwrap();
-            let b = rt.block_on(async {
-                let b = Engine::new_with_env(b_dir.clone(), EngineEnv { listen_override: Some(false), ..EngineEnv::local_only() }).await.unwrap();
-                b.session()
-                    .add_torrent(
-                        AddTorrent::from_bytes(torrent.clone()),
-                        Some(AddTorrentOptions {
-                            overwrite: true,
-                            output_folder: Some(b_dir.to_str().unwrap().to_owned()),
-                            initial_peers: Some(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]),
-                            disable_trackers: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                b
-            });
-            let had = |p: usize| handle.piece_picture(p as u32..p as u32 + 1).is_ok_and(|pic| pic.first_is_had());
-            until("A gets everything B has", HANG, || (0..pieces).filter(|&p| p != missing).all(had));
-
-            // The player, as the shell builds it (CPU only, muted, no window).
-            let mpv = Mpv::load(&dll).expect("load libmpv");
-            crate::stream_cb::register(&mpv, crate::stream_cb::EngineSources::new(a.clone(), rt.handle().clone())).unwrap();
-            for (k, v) in [("vo", "null"), ("ao", "null"), ("hwdec", "no"), ("idle", "yes"), ("config", "no"), ("terminal", "no")] {
-                mpv.set_option(k, v).unwrap();
-            }
-            mpv.initialize().unwrap();
-            let load = 1;
-            mpv.command(&["loadfile", &crate::stream_cb::format_url(&ih, 0)]).unwrap();
-
-            until("mpv opens the file", HANG, || num(&mpv, "duration").is_some_and(|d| d > 1.0));
-            let duration = num(&mpv, "duration").unwrap();
-            let file_len = data.len() as u64;
-            let gap = (missing * PIECE) as u64..((missing + 1) * PIECE) as u64;
-            let gap_time = |byte: u64| byte as f64 / file_len as f64 * duration;
-            eprintln!("[e2e] {pieces} pieces of {PIECE}, piece {missing} missing: bytes {gap:?}, about {:.1}s..{:.1}s of {duration:.1}s", gap_time(gap.start), gap_time(gap.end));
-            eprintln!("[e2e] the player's cache over rillio://: cache={:?}, playing state {:?}", mpv.get_property_string("cache"), mpv.get_property_string("demuxer-cache-state"));
-
-            // 1. Play into the hole. (`seek` is refused until playback
-            // started.) The read parks; the engine searches and, once its
-            // round settled, reports the hole. (One park only: a second
-            // park's search would have nothing new to search with here.)
-            let start_at = format!("{:.3}", gap_time(gap.start) - 5.0);
-            until("mpv takes the seek", HANG, || mpv.command(&["seek", &start_at, "absolute"]).is_ok());
-            let stuck = stalled(&mpv);
-            eprintln!("[e2e] stalled at {stuck:.2}s: {:?}", Stall::from_player(&mpv));
-            let reported = Instant::now();
-            // Wait for the verdict, showing what the engine sees meanwhile.
-            let event = loop {
-                if let Ok(event) = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), holes.recv()).await }) {
-                    break event.unwrap();
-                }
-                let handle = a.get(&ih).unwrap();
-                eprintln!(
-                    "[e2e]   {:?} after the stall: {:?}, search round {:?}",
-                    reported.elapsed(),
-                    handle.piece_picture(missing as u32..pieces as u32),
-                    handle.peer_search_round().map(|r| (r.generation, r.ran, r.at.elapsed())),
-                );
-                assert!(reported.elapsed() < HANG, "a hole report within {HANG:?}");
-            };
-            eprintln!("[e2e] hole reported {:?} after the stall at {stuck:.2}s: bytes {}..{}", reported.elapsed(), event.gap_start, event.gap_end);
-            assert_eq!((event.gap_start, event.gap_end), (gap.start, gap.end), "the hole is exactly the missing piece");
-            assert_eq!(a.open_hole(event.reader, event.at), Some(gap.clone()), "still a hole, and the read still parked there");
-
-            // 2. The viewer has paused at the gap: the skipper holds the report.
-            let mut skipper = Skipper::default();
-            skipper.report(event.clone());
-            mpv.set_property("pause", "yes").unwrap();
-            let held_from = Instant::now();
-            while held_from.elapsed() < HOLD_PROOF {
-                let step = skipper.step(&moment(&mpv, load), a.open_hole(event.reader, event.at));
-                assert!(matches!(step, Step::Wait(_)), "paused by the viewer: {step:?}");
-                std::thread::sleep(SKIP_POLL);
-            }
-            mpv.set_property("pause", "no").unwrap();
-
-            // 3. Playing again and stuck at the gap: the skip, a seek while
-            // the read is parked (the same call as the viewer's own seek).
-            let mut step = Step::Idle;
-            until("the skipper decides once playback is stuck again", HANG, || {
-                step = skipper.step(&moment(&mpv, load), a.open_hole(event.reader, event.at));
-                !matches!(step, Step::Wait(_))
-            });
-            let Step::Skip { target, skipped, landing } = step else { panic!("the skipper did not skip: {step:?}") };
-            let position = num(&mpv, "time-pos").unwrap();
-            let started = Instant::now();
-            let released = seek_releasing(&mpv, Some(&a), target).unwrap();
-            skipper.landed(landing);
-            let took = until("the skip plays past the hole", HANG, || num(&mpv, "time-pos").is_some_and(|t| t >= target + PLAYING_PROOF));
-            eprintln!(
-                "[e2e] skipped {skipped:.1}s ({position:.2}s -> {target:.2}s) while parked: released {released} parked read(s), the clock past target + {PLAYING_PROOF}s after {took:?} [{:?} since the call]",
-                started.elapsed()
-            );
-            assert_eq!(released, 1, "the player's one parked read");
-            assert!(took < PROMPT + Duration::from_secs_f64(PLAYING_PROOF), "a seek while parked plays at once ({took:?})");
-            assert!(target > gap_time(gap.end), "the landing is past the gap");
-            let gap_secs = gap_time(gap.end) - gap_time(gap.start);
-            // The read is parked at the gap's start, so the skip is what the
-            // demuxer still held (STALL_AT_GAP_SECS at most), the gap (at the
-            // average bitrate) and the margin, or the least step.
-            let bound = (STALL_AT_GAP_SECS + gap_secs + LANDING_MARGIN_SECS).max(LANDING_STEP_SECS);
-            assert!(skipped <= bound + 1e-6, "the skip is the gap's length past the stall: {skipped:.2}s, bound {bound:.2}s");
-            let at = num(&mpv, "time-pos").unwrap();
-            until("playback goes on after the skip", HANG, || num(&mpv, "time-pos").is_some_and(|t| t > at + 1.0));
-            assert_eq!(a.open_hole(event.reader, event.at), None, "the read moved on: the old report is stale");
-
-            // Nothing played made the piece "had".
-            let have = a.get(&ih).unwrap().piece_picture(missing as u32..missing as u32 + 1).unwrap().first_is_had();
-            assert!(!have, "the missing piece is never marked as had");
-
-            drop(mpv);
-            {
-                let _in_runtime = rt.enter();
-                drop(reachable);
-            }
-            rt.block_on(async {
-                b.session().stop().await;
-                a.session().stop().await;
-            });
-            drop(rt);
-            let _ = std::fs::remove_dir_all(&a_dir);
-            let _ = std::fs::remove_dir_all(&b_dir);
+        assert_eq!(steps.len() as u32, MAX_LANDINGS - 1);
+        // The last landing is stuck too: give up, no notice.
+        match skipper.step(&long(seeking_to(previous), at + LANDING_STUCK), |_| None, |_| Some(450)) {
+            Step::Drop(_) => {}
+            other => panic!("{other:?}"),
         }
+        assert!(!skipper.waiting(), "given up: nothing waits, nothing is shown");
+        // A step that would land past the end gives up the same way.
+        let mut skipper = Skipper::default();
+        let first = landed(&mut skipper, start);
+        let short_file = Moment { duration: Some(first + END_GUARD_SECS + 1.0), ..moment_at(1, seeking_to(first), start + LANDING_STUCK) };
+        assert!(matches!(skipper.step(&short_file, |_| None, |_| Some(450)), Step::Drop(_)));
+    }
 
-        /// The Matroska Cues element's id.
-        const CUES_ID: [u8; 4] = [0x1C, 0x53, 0xBB, 0x6B];
+    #[test]
+    fn a_landing_the_viewer_leaves_is_dropped_without_a_notice() {
+        let start = t0();
+        let later = start + Duration::from_secs(1);
+        // A seek of the viewer's own, elsewhere.
+        let mut skipper = Skipper::default();
+        landed(&mut skipper, start);
+        assert!(matches!(step(&mut skipper, &moment_at(1, seeking_to(10.0), later), None), Step::Drop(_)));
+        assert!(!skipper.waiting());
+        // Playing before the landing (the viewer seeked back).
+        let mut skipper = Skipper::default();
+        landed(&mut skipper, start);
+        assert!(matches!(step(&mut skipper, &moment_at(1, resumed_at(20.0), later), None), Step::Drop(_)));
+        // Another load (the episode replayed or the next one).
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        assert!(matches!(step(&mut skipper, &moment_at(2, resumed_at(target), later), None), Step::Drop(_)));
+        assert!(!skipper.waiting());
+    }
 
-        /// Review round 2, N6: does a quick second seek release mpv's read of
-        /// the MKV index (Cues, at the end of the file) on a torrent whose end
-        /// has not arrived yet? The seeder lacks every piece from the Cues on,
-        /// so a read of them parks for as long as the measurement runs. The
-        /// engine's debug log (to stderr) names the offset of every release;
-        /// mpv's own log goes to `RILLIO_N6_MPV_LOG` when set.
-        #[test]
-        #[ignore = "measurement: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA (hole.mkv)"]
-        fn measure_a_quick_double_seek_before_the_index_arrived() {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter("rillio_streaming_server::holes=debug,rillio_desktop_lib::hole_skip=debug")
-                .with_writer(std::io::stderr)
-                .try_init();
-            let dll = PathBuf::from(std::env::var("RILLIO_LIBMPV").expect("RILLIO_LIBMPV"));
-            let media = Path::new(&std::env::var("RILLIO_HOLE_MEDIA").expect("RILLIO_HOLE_MEDIA")).join("hole.mkv");
-            let data = std::fs::read(&media).unwrap();
-            let pieces = data.len().div_ceil(PIECE);
-            // The last match: the element itself (the SeekHead near the start
-            // names its id too).
-            let cues_at = data.windows(CUES_ID.len()).rposition(|w| w == CUES_ID).expect("hole.mkv has Cues");
-            let first_missing = cues_at / PIECE;
-            eprintln!("[n6] {} bytes, {pieces} pieces; Cues at byte {cues_at} (piece {first_missing}); the seeder lacks pieces {first_missing}..{pieces}", data.len());
-            let name = "hole.mkv";
-            let torrent = make_torrent(name, &data);
-
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
-            let (a_dir, b_dir) = (fresh_dir("n6a"), fresh_dir("n6b"));
-            write_torrent_settings(&a_dir, &TorrentSettings { listen_choice: Some(true), ..TorrentSettings::default() }).unwrap();
-            let search_trackers = vec![silent_tracker(&rt)];
-            let own_tracker = silent_tracker(&rt);
-            let (a, ih) = rt.block_on(async {
-                let a = Engine::new_with_env(a_dir.clone(), EngineEnv { search_trackers, ..EngineEnv::local_only() }).await.unwrap();
-                let mut with_tracker = format!("d8:announce{}:{own_tracker}", own_tracker.len()).into_bytes();
-                with_tracker.extend_from_slice(&torrent[1..]);
-                let handle = a.add_blob(with_tracker, Pick::Files(vec![0])).await.unwrap();
-                handle.wait_until_initialized().await.unwrap();
-                (a, Engine::info_hash_hex(&handle))
-            });
-
-            let mpv = Mpv::load(&dll).expect("load libmpv");
-            crate::stream_cb::register(&mpv, crate::stream_cb::EngineSources::new(a.clone(), rt.handle().clone())).unwrap();
-            for (k, v) in [("vo", "null"), ("ao", "null"), ("hwdec", "no"), ("idle", "yes"), ("config", "no"), ("terminal", "no")] {
-                mpv.set_option(k, v).unwrap();
-            }
-            if let Ok(log) = std::env::var("RILLIO_N6_MPV_LOG") {
-                mpv.set_option("log-file", &log).unwrap();
-                mpv.set_option("msg-level", "all=debug").unwrap();
-            }
-            mpv.initialize().unwrap();
-            mpv.command(&["loadfile", &crate::stream_cb::format_url(&ih, 0)]).unwrap();
-
-            let port = {
-                let mut port = None;
-                until("A opens its port for the player's reader", HANG, || {
-                    rt.block_on(a.apply_incoming());
-                    let handle = a.get(&ih).unwrap();
-                    port = a.session().subscribe_incoming().borrow().port_for(&handle.info_hash());
-                    port.is_some()
-                });
-                port.unwrap()
-            };
-            let mut part = data.clone();
-            part[first_missing * PIECE..].fill(0);
-            std::fs::write(b_dir.join(name), part).unwrap();
-            let b = rt.block_on(async {
-                let b = Engine::new_with_env(b_dir.clone(), EngineEnv { listen_override: Some(false), ..EngineEnv::local_only() }).await.unwrap();
-                b.session()
-                    .add_torrent(
-                        AddTorrent::from_bytes(torrent.clone()),
-                        Some(AddTorrentOptions {
-                            overwrite: true,
-                            output_folder: Some(b_dir.to_str().unwrap().to_owned()),
-                            initial_peers: Some(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]),
-                            disable_trackers: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                b
-            });
-
-            let opened = Instant::now();
-            let open = std::iter::repeat_with(|| {
-                std::thread::sleep(Duration::from_millis(10));
-                num(&mpv, "duration")
-            })
-            .take_while(|_| opened.elapsed() < Duration::from_secs(20))
-            .find_map(|d| d.filter(|d| *d > 1.0));
-            eprintln!("[n6] mpv opened the file: duration {open:?} after {:?}", opened.elapsed());
-            let Some(duration) = open else {
-                panic!("mpv did not open the file in 20 s without its last pieces: the Cues are read at open, not deferred");
-            };
-            until("playback starts", HANG, || num(&mpv, "time-pos").is_some_and(|t| t > 0.5));
-
-            // Two seeks in quick succession, as a viewer clicking twice.
-            let (first, second) = (duration * 0.5, duration * 0.6);
-            let r1 = seek_releasing(&mpv, Some(&a), first).unwrap();
-            eprintln!("[n6] seek 1 to {first:.1}s released {r1} parked read(s)");
-            std::thread::sleep(Duration::from_millis(150));
-            let r2 = seek_releasing(&mpv, Some(&a), second).unwrap();
-            eprintln!("[n6] seek 2 to {second:.1}s, 150 ms later, released {r2} parked read(s)");
-            let started = Instant::now();
-            // A second seeder, with the whole file, a second later: the index
-            // arrives, as it does on a working swarm.
-            std::thread::sleep(Duration::from_secs(1));
-            let c_dir = fresh_dir("n6c");
-            std::fs::write(c_dir.join(name), &data).unwrap();
-            let c = rt.block_on(async {
-                let c = Engine::new_with_env(c_dir.clone(), EngineEnv { listen_override: Some(false), ..EngineEnv::local_only() }).await.unwrap();
-                c.session()
-                    .add_torrent(
-                        AddTorrent::from_bytes(torrent.clone()),
-                        Some(AddTorrentOptions {
-                            overwrite: true,
-                            output_folder: Some(c_dir.to_str().unwrap().to_owned()),
-                            initial_peers: Some(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]),
-                            disable_trackers: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                c
-            });
-            eprintln!("[n6] a seeder with the index joined {:?} after seek 2", started.elapsed());
-            while started.elapsed() < Duration::from_secs(10) {
-                eprintln!(
-                    "[n6]   +{:.1}s time-pos {:?} seeking {:?} paused-for-cache {:?}",
-                    started.elapsed().as_secs_f64(),
-                    num(&mpv, "time-pos"),
-                    mpv.get_property_string("seeking"),
-                    mpv.get_property_string("paused-for-cache"),
-                );
-                std::thread::sleep(Duration::from_secs(1));
-            }
-
-            drop(mpv);
-            rt.block_on(async {
-                c.session().stop().await;
-                b.session().stop().await;
-                a.session().stop().await;
-            });
-            drop(rt);
-            let _ = std::fs::remove_dir_all(&a_dir);
-            let _ = std::fs::remove_dir_all(&b_dir);
-            let _ = std::fs::remove_dir_all(&c_dir);
-        }
+    #[test]
+    fn a_report_from_the_landings_gap_on_is_the_landings_own() {
+        let start = t0();
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        // The landing's read parked in the gap and was judged a hole.
+        skipper.report(event_at(450, 500));
+        assert!(matches!(step(&mut skipper, &moment_at(1, seeking_to(target), start + SKIP_POLL), Some(450..500)), Step::Wait(_)));
+        assert!(skipper.pending().is_none(), "dropped: the landing handles it");
+        // A report before the gap waits for the landing to end.
+        skipper.report(event_at(100, 150));
+        assert!(matches!(step(&mut skipper, &moment_at(1, seeking_to(target), start + SKIP_POLL), None), Step::Wait(_)));
+        assert!(skipper.pending().is_some());
     }
 }
+
+/// END TO END: a real engine, a loopback swarm missing pieces, the
+/// production libmpv playing over `rillio://` or the HTTP route, and this
+/// module's seek and skipper. Ignored by default (they need libmpv and the
+/// media of [`test_media`]).
+#[cfg(test)]
+#[path = "hole_skip_e2e.rs"]
+mod e2e;

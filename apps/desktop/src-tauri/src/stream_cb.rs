@@ -1569,20 +1569,17 @@ mod tests {
     /// The evidence behind the release mechanism (holes.rs, shell.rs). Runs
     /// headless CPU-only mpv (`vo=null`, `ao=null`, `hwdec=no`) against
     /// generated media; needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA (a folder
-    /// with hole.mkv and hole.mp4), hence ignored by default. The media, as
-    /// measured (also for hole_skip's end-to-end test), made with ffmpeg:
-    ///
-    /// ```text
-    /// ffmpeg -f lavfi -i testsrc2=size=640x360:rate=24:duration=60
-    ///   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=60
-    ///   -c:v libx264 -preset veryfast -b:v 1M -g 48 -c:a aac -b:a 96k hole.mkv
-    /// (the same with -movflags +faststart hole.mp4)
-    /// ```
+    /// with hole.mkv, hole.mp4, hole-g12.mkv and hole-g12.mp4), hence
+    /// ignored by default. The ffmpeg commands for every file:
+    /// `hole_skip::test_media`.
     #[test]
-    #[ignore = "measurement: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA"]
+    #[ignore = "measurement: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole.mkv/.mp4 and hole-g12.mkv/.mp4 (commands: hole_skip::test_media)"]
     fn measure_release_arms_on_mkv_and_mp4() {
         let dll = dev_dll().expect("RILLIO_LIBMPV");
         let media_dir = PathBuf::from(std::env::var("RILLIO_HOLE_MEDIA").expect("RILLIO_HOLE_MEDIA"));
+        for name in ["hole.mkv", "hole.mp4", "hole-g12.mkv", "hole-g12.mp4"] {
+            crate::hole_skip::test_media::path(name);
+        }
         let arms = [
             ("hole", Answer::Error, Order::Never),
             ("hole", Answer::Zeros, Order::RightAfterSeek),
@@ -1811,9 +1808,14 @@ mod tests {
         mpv.set_property("pause", "no").unwrap();
         std::thread::sleep(Duration::from_millis(300));
         out.snapshots.push(("stalled, unpaused", player_snapshot(&mpv)));
+        // Back inside the range the demuxer holds, far enough that mpv has
+        // more than its `cache-pause-wait` (1 s) of data ahead and resumes:
+        // 0.5 s back left hole-g12.mp4 1.17 s of data (audio ending sooner)
+        // and mpv stayed paused for cache (measured 2026-12-18).
+        const WITHIN_BUFFER_BACK_SECS: f64 = 2.0;
         out.target = match order {
             Order::IntoTheHole => hole_time + 3.0,
-            Order::WithinBuffer => out.stalled_at - 0.5,
+            Order::WithinBuffer => out.stalled_at - WITHIN_BUFFER_BACK_SECS,
             _ => hole_time + 10.0,
         };
         let cached = crate::hole_skip::cached(out.cache_state.as_deref(), out.target);
@@ -1868,10 +1870,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "measurement: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA"]
+    #[ignore = "measurement: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole.mkv/.mp4 and hole-g12.mkv/.mp4 (commands: hole_skip::test_media)"]
     fn measure_http_release_arms_on_mkv_and_mp4() {
         let dll = dev_dll().expect("RILLIO_LIBMPV");
         let media_dir = PathBuf::from(std::env::var("RILLIO_HOLE_MEDIA").expect("RILLIO_HOLE_MEDIA"));
+        for name in ["hole.mkv", "hole.mp4", "hole-g12.mkv", "hole-g12.mp4"] {
+            crate::hole_skip::test_media::path(name);
+        }
         let arms = [
             ("hole", HttpAnswer::Zeros, Order::Never),
             ("hole", HttpAnswer::Zeros, Order::RightAfterSeek),
