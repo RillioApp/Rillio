@@ -3737,10 +3737,12 @@ impl Engine {
     }
 
     /// Release the parked read of every player reader of `info_hash`: that
-    /// one read returns at once without its piece; the reader's next read
-    /// waits again. Call it only once the player has queued a seek that
-    /// reopens the stream (its demuxer then discards whatever the released
-    /// read gave). Returns how many parked player reads were released.
+    /// one read returns at once without its piece (one the reader jumped to,
+    /// once it has been parked [`crate::holes::JUMP_GRACE`]); the reader's
+    /// next read waits again. Call it only once the player has queued a seek
+    /// that reopens the stream (its demuxer then discards whatever the
+    /// released read gave). Returns how many parked player reads were
+    /// released at once.
     pub fn release_player_reads(&self, info_hash: &str) -> usize {
         self.holes.release_player_reads(&info_hash.to_ascii_lowercase())
     }

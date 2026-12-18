@@ -28,7 +28,9 @@ use librqbit::{AddTorrent, AddTorrentOptions};
 use librqbit_sha1_wrapper::{ISha1, Sha1};
 use rillio_streaming_server::engine::{write_torrent_settings, EngineEnv, Handle, Pick};
 use librqbit::PieceStop;
-use rillio_streaming_server::holes::{ReadOutcome, Role, DIALS_PATIENCE, RELEASE_WINDOW, SEARCH_SETTLE, WATCH_TICK};
+use rillio_streaming_server::holes::{
+    PlayerReader, ReadOutcome, Role, DIALS_PATIENCE, JUMP_GRACE, MIN_SEARCH_INTERVAL, RELEASE_WINDOW, SEARCH_SETTLE, WATCH_TICK,
+};
 use rillio_streaming_server::types::TorrentSettings;
 use rillio_streaming_server::{router, Config, Engine};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -209,6 +211,25 @@ fn peers(handle: &Handle) -> String {
     out.join("; ")
 }
 
+/// How much of the file before a park the helper below reads, as a player
+/// does on its way to it.
+const LEAD: u64 = 1000;
+
+/// Read up to `offset` (from `LEAD` bytes before it), so that the next read
+/// there continues the reader's data, as a player's read at a hole does (one
+/// the reader jumped to is released only after JUMP_GRACE).
+async fn read_up_to(player: &mut PlayerReader, offset: u64) {
+    player.seek(offset - LEAD).await.unwrap();
+    let mut buf = vec![0u8; LEAD as usize];
+    while player.position() < offset {
+        let room = (offset - player.position()) as usize;
+        match player.read(&mut buf[..room]).await.unwrap() {
+            ReadOutcome::Data(_) => {}
+            other => panic!("the bytes before {offset} read: {other:?}"),
+        }
+    }
+}
+
 fn have(handle: &Handle, piece: usize) -> bool {
     handle.piece_picture(piece as u32..piece as u32 + 1).map(|p| p.first_is_had()).unwrap_or(false)
 }
@@ -280,7 +301,7 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
 
     // (b) AFTER: the player's read parks; the engine searches, then reports
     // the hole; the "shell" releases the read, which returns at once.
-    player.seek((MISSING * PIECE) as u64).await.unwrap();
+    read_up_to(&mut player, (MISSING * PIECE) as u64).await;
     let parked_at = Instant::now();
     let (outcome, (announced, event, released_at, released)) = tokio::join!(player.read(&mut buf), async {
         let announced = tokio::time::timeout(HANG, extra_announces.recv()).await.expect("the parked read searched").unwrap();
@@ -344,14 +365,24 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     assert!(!have(&handle, MISSING), "the missing piece is never marked as had");
     assert_eq!(handle.stats().progress_bytes, ((PIECES - 1) * PIECE) as u64, "progress excludes the missing piece");
 
-    // The release ended with the seek: the missing piece is waited for again.
+    // A seek ends a release: the missing piece is waited for again, even
+    // inside the window (where a reread without a seek is answered, above).
+    read_up_to(&mut player, (MISSING * PIECE) as u64).await;
+    let (outcome, released_at) = tokio::join!(player.read(&mut buf), async {
+        wait_for("the read parks", || a.release_player_reads(&ih) == 1).await;
+        Instant::now()
+    });
+    assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE));
     player.seek((MISSING * PIECE) as u64).await.unwrap();
+    let seeked_after = released_at.elapsed();
+    assert!(seeked_after < RELEASE_WINDOW, "the seek comes inside the release window ({seeked_after:?}), so the window cannot be what ends it");
     assert!(
         tokio::time::timeout(PARK_PROOF, player.read(&mut buf)).await.is_err(),
         "after its seek a released reader parks on a missing piece again"
     );
     // A release with no seek after it (mpv answered the seek from its
     // buffer) ends with its window: the offset is waited for again.
+    read_up_to(&mut player, (MISSING * PIECE) as u64).await;
     let (outcome, ()) = tokio::join!(player.read(&mut buf), async {
         wait_for("the read parks", || a.release_player_reads(&ih) == 1).await;
     });
@@ -361,6 +392,22 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
         tokio::time::timeout(PARK_PROOF, player.read(&mut buf)).await.is_err(),
         "past the release window, the same offset parks again"
     );
+
+    // A read the reader jumped to (a seek and no data since, as MKV's read
+    // of its index on a first seek) is not released at once: released, the
+    // player would lose its index. The seek that asked is let through once
+    // the read has been parked JUMP_GRACE, so a seek still always works.
+    player.seek((MISSING * PIECE) as u64 + 1).await.unwrap();
+    let jumped_at = Instant::now();
+    let (outcome, asked) = tokio::join!(player.read(&mut buf), async {
+        tokio::time::sleep(WATCH_TICK).await;
+        assert_eq!(a.release_player_reads(&ih), 0, "a read the reader jumped to is not released at once");
+        Instant::now()
+    });
+    let returned = jumped_at.elapsed();
+    eprintln!("[jump] a read jumped to, asked to be released {:?} after the jump, returned {outcome:?} after {returned:?}", asked.duration_since(jumped_at));
+    assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE - 1));
+    assert!(returned >= JUMP_GRACE && returned < JUMP_GRACE + PROMPT, "released once parked JUMP_GRACE ({returned:?})");
     while holes.try_recv().is_ok() {}
 
     // (b) over HTTP: the player's response (`?player=1`) is released, another
@@ -370,10 +417,18 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     let app = router(Config::local(a.cache_root().to_path_buf()), a.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
-    let range = format!("bytes={}-", MISSING * PIECE);
+    // From LEAD bytes before the piece, as a player plays into it.
+    let range = format!("bytes={}-", (MISSING * PIECE) as u64 - LEAD);
     let mut players = client.get(format!("{base}/{ih}/0?player=1")).header("Range", &range).send().await.unwrap();
     let mut preview = client.get(format!("{base}/{ih}/0")).header("Range", &range).send().await.unwrap();
     assert_eq!(players.status(), 206);
+    for response in [&mut players, &mut preview] {
+        let mut lead = 0;
+        while lead < LEAD as usize {
+            lead += tokio::time::timeout(HANG, response.chunk()).await.expect("the bytes before the piece").unwrap().unwrap().len();
+        }
+        assert_eq!(lead, LEAD as usize, "the bytes before the piece, and no more");
+    }
     assert!(tokio::time::timeout(PARK_PROOF, players.chunk()).await.is_err(), "the player's response parks on the missing piece");
     let released_at = Instant::now();
     a.release_player_reads(&ih);
@@ -563,5 +618,97 @@ async fn a_holder_being_redialed_is_never_a_hole() {
     drop(player);
     b.session().stop().await;
     c.session().stop().await;
+    a.session().stop().await;
+}
+
+/// A park abandoned before its verdict (the viewer seeked away and back)
+/// never lends its search round to the next park on the same piece. The
+/// second park comes inside MIN_SEARCH_INTERVAL, so it cannot search at once,
+/// and its later search has nothing new to search with (a local-only engine
+/// has no DHT, and the one search tracker was announced to already), so no
+/// round of its own ever runs: it must get no verdict at all. Were the first
+/// park's round counted, the hole would be reported once that round settled
+/// (at the latest SEARCH_SETTLE + DIALS_PATIENCE after it, `verdict_bound`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_parks_search_never_settles_a_new_park() {
+    let name = "holes-stale.bin";
+    let data: Vec<u8> = payload().iter().map(|b| b ^ 0xA5).collect();
+    let bare = make_torrent(name, &data);
+    // The torrent's own tracker (a torrent with no peer source at all has no
+    // peer adder to search with), and the one a search adds.
+    let (url, _announces) = start_tracker(Vec::new()).await;
+    let (search_url, mut search_announces) = start_tracker(Vec::new()).await;
+    let (a_dir, b_dir) = (fresh_dir("sa"), fresh_dir("sb"));
+    let _cleanup = Cleanup(vec![a_dir.clone(), b_dir.clone()]);
+
+    write_torrent_settings(&a_dir, &TorrentSettings { listen_choice: Some(true), ..TorrentSettings::default() }).unwrap();
+    let a = Engine::new_with_env(a_dir, EngineEnv { search_trackers: vec![search_url], ..EngineEnv::local_only() }).await.unwrap();
+    let handle = a.add_blob(with_tracker(&bare, &url), Pick::Files(vec![0])).await.unwrap();
+    tokio::time::timeout(HANG, handle.wait_until_initialized()).await.unwrap().unwrap();
+    let ih = handle.info_hash().as_string();
+    let mut holes = a.subscribe_holes();
+    let mut player = a.player_reader(&handle, 0, Role::Player).unwrap();
+    a.apply_incoming().await;
+    let port = a.session().subscribe_incoming().borrow().port_for(&handle.info_hash()).expect("a read torrent listens");
+
+    // B: everything but the piece, so a hole is all there is to find.
+    write_all_but(&b_dir, name, &data, MISSING);
+    let (b, b_handle) = seeder(&b_dir, bare.clone(), port).await;
+    tokio::time::timeout(HANG, b_handle.wait_until_initialized()).await.unwrap().unwrap();
+    wait_for("A downloads B's pieces", || (0..PIECES).filter(|&p| p != MISSING).all(|p| have(&handle, p))).await;
+
+    // The first park: its search runs (the first announce to the search
+    // tracker), then the viewer's seek releases it before any verdict.
+    let mut buf = vec![0u8; PIECE];
+    read_up_to(&mut player, (MISSING * PIECE) as u64).await;
+    let first_park = Instant::now();
+    let (outcome, first_round) = tokio::join!(player.read(&mut buf), async {
+        tokio::time::timeout(HANG, search_announces.recv()).await.expect("the first park searched").unwrap();
+        let mut first_round = None;
+        wait_for("the first park's search round runs", || {
+            first_round = handle.peer_search_round().filter(|r| r.ran && r.at >= first_park);
+            first_round.is_some()
+        })
+        .await;
+        wait_for("the first park is released", || a.release_player_reads(&ih) == 1).await;
+        first_round.unwrap()
+    });
+    assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE));
+
+    // The second park, on the same piece.
+    player.seek((MISSING * PIECE) as u64).await.unwrap();
+    let second_park = Instant::now();
+    assert!(
+        second_park.duration_since(first_round.at) < MIN_SEARCH_INTERVAL,
+        "the second park comes inside the search interval: its own search has to wait"
+    );
+    let watch_until = first_round.at + verdict_bound() + WATCH_TICK * 5;
+    {
+        let read = player.read(&mut buf);
+        tokio::pin!(read);
+        tokio::select! {
+            read = &mut read => panic!("the missing piece never arrives: {read:?}"),
+            event = holes.recv() => panic!(
+                "the second park was judged on the first park's round {first_round:?} ({:?} after the second park; its own round: {:?}): {event:?}",
+                second_park.elapsed(),
+                handle.peer_search_round()
+            ),
+            () = tokio::time::sleep_until(watch_until.into()) => {}
+        }
+    }
+    let latest = handle.peer_search_round().expect("a round");
+    eprintln!(
+        "[stale] no verdict for {:?} after the second park ({:?} after the first park's round {first_round:?}); the second park's search: {latest:?}",
+        second_park.elapsed(),
+        first_round.at.elapsed()
+    );
+    assert!(
+        latest.generation > first_round.generation && !latest.ran,
+        "the second park asked a search of its own, and it had nothing to search with"
+    );
+    assert!(search_announces.try_recv().is_err(), "the search tracker is never announced to ahead of its interval");
+
+    drop(player);
+    b.session().stop().await;
     a.session().stop().await;
 }
