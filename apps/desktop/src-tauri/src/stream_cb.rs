@@ -1369,6 +1369,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct PlayerSnapshot {
         pause: Option<String>,
+        seeking: Option<String>,
         paused_for_cache: Option<String>,
         time_pos: Option<f64>,
         cache: Option<String>,
@@ -1378,6 +1379,7 @@ mod tests {
     fn player_snapshot(mpv: &Mpv) -> PlayerSnapshot {
         PlayerSnapshot {
             pause: mpv.get_property_string("pause"),
+            seeking: mpv.get_property_string("seeking"),
             paused_for_cache: mpv.get_property_string("paused-for-cache"),
             time_pos: prop_f64(mpv, "time-pos"),
             cache: mpv.get_property_string("cache"),
@@ -1390,6 +1392,7 @@ mod tests {
         fn verdict(&self) -> Result<(), String> {
             crate::hole_skip::Stall::read(
                 self.pause.as_deref(),
+                self.seeking.as_deref(),
                 self.paused_for_cache.as_deref(),
                 self.time_pos,
                 self.cache_state.as_deref(),
@@ -1406,8 +1409,9 @@ mod tests {
                 )
             });
             format!(
-                "pause={:?} paused-for-cache={:?} time-pos={:?} cache={:?} {} -> skipper: {:?}",
+                "pause={:?} seeking={:?} paused-for-cache={:?} time-pos={:?} cache={:?} {} -> skipper: {:?}",
                 self.pause,
+                self.seeking,
                 self.paused_for_cache,
                 self.time_pos,
                 self.cache,
