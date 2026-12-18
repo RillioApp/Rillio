@@ -51,6 +51,7 @@ import { SnapshotBackdropContext } from './SnapshotBackdrop';
 import { ShaderBlurContext } from './ShaderBlurRect';
 import Video from './Video';
 import Indicator from './Indicator/Indicator';
+import HoleNotice from './HoleNotice/HoleNotice';
 import useMediaSession from './useMediaSession';
 
 const { trackLanguage, audioLanguageRecord, readAudioLanguage } = require('./subtitleChoice');
@@ -1277,6 +1278,7 @@ const Player = () => {
                 videoState={video.state}
                 disabled={subtitlesMenuOpen}
             />
+            <HoleNotice className={INDICATOR_LAYER} />
             {/*
               * One region for every prompt in the bottom-right corner (see
               * PromptStack): it places them, orders them by urgency, lifts them
