@@ -180,6 +180,9 @@ pub struct Controller {
     /// The colour kind of the file playing, measured once per load and
     /// remembered by the colour store (see [`crate::colour::Measurement`]).
     colour: Mutex<crate::colour::Measurement>,
+    /// Counts `loadfile`s: the hole skipper forgets what it knew of the
+    /// previous load when this moves on (crate::hole_skip::Skipper).
+    load_count: std::sync::atomic::AtomicU64,
 }
 
 /// The web player's load ids by mpv playlist entry. ShellVideo sends each
@@ -748,6 +751,7 @@ impl Controller {
             blur_apply: Mutex::new(()),
             loads: Mutex::new(LoadIds::default()),
             colour: Mutex::new(crate::colour::Measurement::default()),
+            load_count: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -850,6 +854,7 @@ impl Controller {
             // (`player=1`, see crate::hole_skip::player_url). The colour
             // store gets the url mpv got: it matches mpv's `path` against it.
             let played = crate::hole_skip::player_url(url);
+            self.load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let entry = self.mpv.command_entry(&["loadfile", &played, "replace"])?;
             self.colour.lock().unwrap_or_else(|e| e.into_inner()).loaded(&played);
             tracing::debug!("mpv loadfile url={url} start={start:?} entry={entry:?} load={load_id:?}");
@@ -1003,25 +1008,40 @@ fn spawn_event_loop(ctrl: Arc<Controller>, app: AppHandle) {
         .expect("spawn mpv-events thread");
 }
 
-/// The skipper: for the app's lifetime, take the engine's hole reports and
-/// move the player past each hole in the file it is playing
-/// ([`crate::hole_skip::plan`]), telling the viewer (`rillio-hole-skipped`).
-/// A plain thread: it blocks on the engine's runtime, never on a worker.
+/// The skipper: for the app's lifetime, take the engine's hole reports, and
+/// move the player past a hole only once playback is stuck at it and the
+/// engine still calls it one ([`crate::hole_skip::Skipper`]), telling the
+/// viewer (`rillio-hole-skipped`). While a report waits it looks every
+/// [`crate::hole_skip::SKIP_POLL`]. A plain thread: it blocks on the
+/// engine's runtime, never on a worker.
 pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server::Engine, runtime: tokio::runtime::Handle) {
+    use crate::hole_skip::{Skipper, SKIP_POLL};
     use tokio::sync::broadcast::error::RecvError;
     let mut holes = engine.subscribe_holes();
     let spawned = std::thread::Builder::new().name("hole-skipper".into()).spawn(move || {
-        let mut last: Option<crate::hole_skip::Landing> = None;
+        let mut skipper = Skipper::default();
         loop {
-            let event = match runtime.block_on(holes.recv()) {
-                Ok(event) => event,
-                Err(RecvError::Lagged(missed)) => {
-                    tracing::warn!("holes: the skipper missed {missed} hole reports");
-                    continue;
-                }
-                Err(RecvError::Closed) => return,
+            let received = if skipper.waiting() {
+                runtime.block_on(async { tokio::time::timeout(SKIP_POLL, holes.recv()).await.ok() })
+            } else {
+                Some(runtime.block_on(holes.recv()))
             };
-            skip_hole(&app, &engine, &event, &mut last);
+            match received {
+                Some(Ok(event)) => {
+                    tracing::info!(
+                        "holes: {}#{}: hole at bytes {}..{} reported; skipping once playback is stuck there",
+                        event.info_hash,
+                        event.file_idx,
+                        event.gap_start,
+                        event.gap_end
+                    );
+                    skipper.report(event);
+                }
+                Some(Err(RecvError::Lagged(missed))) => tracing::warn!("holes: the skipper missed {missed} hole reports"),
+                Some(Err(RecvError::Closed)) => return,
+                None => {}
+            }
+            look(&app, &engine, &mut skipper);
         }
     });
     if let Err(e) = spawned {
@@ -1029,66 +1049,50 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
     }
 }
 
-fn skip_hole(
-    app: &AppHandle,
-    engine: &rillio_streaming_server::Engine,
-    event: &rillio_streaming_server::holes::HoleEvent,
-    last: &mut Option<crate::hole_skip::Landing>,
-) {
-    use crate::hole_skip::{plan, seek_releasing, Plan};
+/// One look of the skipper at the player.
+fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut crate::hole_skip::Skipper) {
+    use crate::hole_skip::{seek_releasing, stream_info_hash, Moment, Stall, Step};
+    use std::sync::atomic::Ordering;
     use tauri::Manager;
+    let Some(event) = skipper.pending().cloned() else { return };
     let ctrl = {
         let state = app.state::<ShellState>();
         let guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
-            Some(NativePlayer::Mpv(ctrl)) => Arc::clone(ctrl),
-            None => return,
+            Some(NativePlayer::Mpv(ctrl)) => Some(Arc::clone(ctrl)),
+            None => None,
         }
     };
+    let Some(ctrl) = ctrl else {
+        skipper.forget("no player");
+        return;
+    };
     let mpv = &ctrl.mpv;
-    let Some(path) = mpv.get_property_string("path") else {
-        tracing::info!("holes: {}#{} reported with nothing playing", event.info_hash, event.file_idx);
-        return;
+    let now = Moment {
+        load: ctrl.load_count.load(Ordering::SeqCst),
+        torrent: mpv.get_property_string("path").as_deref().and_then(stream_info_hash),
+        duration: mpv.get_property_string("duration").and_then(|v| v.parse().ok()),
+        stall: Stall::from_player(mpv),
     };
-    let Some(playing) = playing_file(engine, &path) else {
-        tracing::info!("holes: {}#{} reported while {path} plays", event.info_hash, event.file_idx);
-        return;
-    };
-    let number = |name: &str| mpv.get_property_string(name).and_then(|v| v.parse::<f64>().ok());
-    let (Some(duration), Some(position)) = (number("duration"), number("time-pos")) else {
-        tracing::warn!("holes: {}#{}: the player reports no duration or position; not skipping", event.info_hash, event.file_idx);
-        return;
-    };
-    match plan(event, (playing.0.as_str(), playing.1), duration, position, last.as_ref()) {
-        Plan::Seek { target, skipped, landing } => {
+    let tag = format!("{}#{}", event.info_hash, event.file_idx);
+    match skipper.step(&now, engine.open_hole(event.reader, event.at)) {
+        Step::Idle | Step::Wait(_) => {}
+        Step::Drop(reason) => tracing::info!("holes: {tag}: not skipping: {reason}"),
+        Step::Skip { target, skipped, landing } => {
+            let position = now.stall.position().unwrap_or(f64::NAN);
             tracing::warn!(
-                "holes: {}#{}: no peer has bytes {}..{}; skipping from {position:.1}s to {target:.1}s",
-                event.info_hash,
-                event.file_idx,
+                "holes: {tag}: playback stuck at {position:.1}s, no peer has bytes {}..{}; skipping to {target:.1}s",
                 event.gap_start,
                 event.gap_end
             );
             if let Err(e) = seek_releasing(mpv, Some(engine), target) {
-                tracing::error!("holes: the skip to {target:.1}s failed: {e}");
+                tracing::error!("holes: {tag}: the skip to {target:.1}s failed: {e}");
                 return;
             }
-            *last = Some(landing);
+            skipper.landed(landing);
             emit(app, "rillio-hole-skipped", serde_json::json!({ "skippedSeconds": skipped }));
         }
-        Plan::Stay(reason) => tracing::warn!("holes: {}#{}: not skipping: {reason}", event.info_hash, event.file_idx),
     }
-}
-
-/// The torrent file the player has open: `(info hash, file index)` of a
-/// `rillio://` or local stream url; the stream that names no file (`-1`)
-/// is the file the engine streams for it.
-fn playing_file(engine: &rillio_streaming_server::Engine, path: &str) -> Option<(String, usize)> {
-    let (ih, idx) = crate::colour::torrent_file_of(path)?;
-    let idx = match usize::try_from(idx) {
-        Ok(idx) => idx,
-        Err(_) => engine.main_file(&ih)?,
-    };
-    Some((ih, idx))
 }
 
 fn emit(app: &AppHandle, event: &str, payload: Value) {
