@@ -3,7 +3,8 @@
 /**
  * "Skipped 0:04, no peer has this part": shown for a few seconds when the
  * shell moves playback past a hole in the torrent (see ../holeSkip.js). Same
- * pill as the property Indicator, in the same layer.
+ * pill as the property Indicator, placed right above it (Player.tsx
+ * HOLE_NOTICE_LAYER) so the two never overlap.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
