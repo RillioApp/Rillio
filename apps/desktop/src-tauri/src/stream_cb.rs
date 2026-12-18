@@ -1430,7 +1430,15 @@ mod tests {
     /// The evidence behind the release mechanism (holes.rs, shell.rs). Runs
     /// headless CPU-only mpv (`vo=null`, `ao=null`, `hwdec=no`) against
     /// generated media; needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA (a folder
-    /// with hole.mkv and hole.mp4), hence ignored by default.
+    /// with hole.mkv and hole.mp4), hence ignored by default. The media, as
+    /// measured (also for hole_skip's end-to-end test), made with ffmpeg:
+    ///
+    /// ```text
+    /// ffmpeg -f lavfi -i testsrc2=size=640x360:rate=24:duration=60
+    ///   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=60
+    ///   -c:v libx264 -preset veryfast -b:v 1M -g 48 -c:a aac -b:a 96k hole.mkv
+    /// (the same with -movflags +faststart hole.mp4)
+    /// ```
     #[test]
     #[ignore = "measurement: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA"]
     fn measure_release_arms_on_mkv_and_mp4() {
