@@ -117,6 +117,9 @@ pub fn router(config: Config, engine: Engine) -> Router {
         // What colour format torrent files are, as learnt from the files
         // (crate::colour). A read with a key-list body, hence POST.
         .route("/colour/lookup", post(cache_api::colour_lookup))
+        // The audio languages the store read from each torrent's files (the
+        // stream picker's evidence for a pack file never read itself).
+        .route("/colour/audio", post(cache_api::colour_audio))
         // M2 stats family (static segments; win over the {idx} stream param).
         .route("/stats.json", get(stats::stats_aggregate))
         .route("/{info_hash}/stats.json", get(stats::stats_torrent))
