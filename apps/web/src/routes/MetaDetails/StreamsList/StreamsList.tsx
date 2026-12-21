@@ -338,6 +338,8 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, series
                                 <div className="mt-4 flex flex-1 flex-col self-stretch overflow-y-auto" ref={streamsContainerRef}>
                                     <CuratedStreams
                                         streams={filteredStreams}
+                                        addonsLoading={countLoadingAddons}
+                                        allAddons={selectedAddon === ALL_ADDONS_KEY}
                                         metaId={metaId ?? null}
                                         titleName={metaName ?? null}
                                         episodeName={typeof video?.title === 'string' ? video.title : null}

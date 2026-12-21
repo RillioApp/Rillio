@@ -31,10 +31,16 @@ const streamAudio = require('./streamAudio') as {
     shownAudio: (audio: any) => { langs: string[], source: 'file' | 'torrent' | 'name' } | null,
     playerAudioLanguages: (input: { seriesAudioLanguage: string | null, audioLanguage: string | null, metaId: string | null, stream: any, titleOriginal?: string | null }) => string[],
 };
-const titleOriginals = require('./titleOriginalAudio') as {
-    readTitleOriginals: (raw: string | null) => Record<string, { lang: string, at: number }>,
-    withTitleOriginal: (titles: Record<string, { lang: string, at: number }>, metaId: string, lang: string | null, now: number) => Record<string, { lang: string, at: number }>,
-    writeTitleOriginals: (titles: Record<string, { lang: string, at: number }>) => string,
+const titleOriginalAudio = require('./titleOriginalAudio') as {
+    TITLE_ORIGINAL_KEY: string,
+    sampleSize: (input: { streams: any[], addonsLoading: number, allAddons: boolean }) => number | null,
+    createTitleOriginals: (storage: {
+        load: () => string | null, save: (raw: string) => void,
+        report: (message: string, error: unknown) => void, now: () => number,
+    }) => {
+        read: (metaId: string) => string | null,
+        remember: (metaId: string, lang: string | null, n: number) => void,
+    },
 };
 const { seriesAudioPicks } = require('./seriesAudioPick') as {
     seriesAudioPicks: {
@@ -67,29 +73,23 @@ export const useSeriesAudioLanguage = (metaId: string | null, modelValue: string
 
 export const pickSeriesAudioLanguage = (metaId: string, from: string | null, lang: string) => seriesAudioPicks.pick(metaId, from, lang);
 
-const TITLE_ORIGINAL_KEY = 'rillio.titleOriginalAudio';
+export const { TITLE_ORIGINAL_KEY, sampleSize: titleOriginalSample } = titleOriginalAudio;
+
+// The active profile's store; an unreadable one is said in the console once.
+const titleOriginals = titleOriginalAudio.createTitleOriginals({
+    load: () => getItem(TITLE_ORIGINAL_KEY),
+    save: (raw) => setItem(TITLE_ORIGINAL_KEY, raw),
+    report: (message, error) => console.error(message, error),
+    now: () => Date.now(),
+});
 
 // The original language the ranking decided for a title, null when none
-// was (or the store cannot be read: said in the console, the player then
-// plays the file's default track).
-export const readTitleOriginal = (metaId: string | null): string | null => {
-    if (metaId === null) return null;
-    try {
-        return titleOriginals.readTitleOriginals(getItem(TITLE_ORIGINAL_KEY))[metaId]?.lang ?? null;
-    } catch (error) {
-        console.error('titleOriginalAudio: the remembered original languages could not be read', error);
-        return null;
-    }
-};
+// was (or the store cannot be read: the player then plays the file's
+// default track).
+export const readTitleOriginal = (metaId: string | null): string | null =>
+    (metaId === null ? null : titleOriginals.read(metaId));
 
-// Remember what the ranking decided (null forgets it). Writes only a change;
-// an unreadable store is left as it is (said in the console).
-export const rememberTitleOriginal = (metaId: string, lang: string | null): void => {
-    try {
-        const titles = titleOriginals.readTitleOriginals(getItem(TITLE_ORIGINAL_KEY));
-        if ((titles[metaId]?.lang ?? null) === lang) return;
-        setItem(TITLE_ORIGINAL_KEY, titleOriginals.writeTitleOriginals(titleOriginals.withTitleOriginal(titles, metaId, lang, Date.now())));
-    } catch (error) {
-        console.error('titleOriginalAudio: the original language could not be remembered', error);
-    }
-};
+// Remember what the ranking decided over `n` streams (titleOriginalSample;
+// null: no original).
+export const rememberTitleOriginal = (metaId: string, lang: string | null, n: number): void =>
+    titleOriginals.remember(metaId, lang, n);

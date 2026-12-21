@@ -22,7 +22,7 @@ import { useProfile, languages } from 'rillio/common';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
 import {
     ORIGINAL, UNDETERMINED, audioContext, defaultSubtitlesLanguage, shownAudio, wantedStreamAudio,
-    useSeriesAudioLanguage, pickSeriesAudioLanguage, titleOriginalOf, rememberTitleOriginal,
+    useSeriesAudioLanguage, pickSeriesAudioLanguage, titleOriginalOf, rememberTitleOriginal, titleOriginalSample,
 } from 'rillio/common/wantedStreamAudio';
 import useCacheDownload from 'rillio/common/useCacheDownload';
 import { cn } from 'rillio/components/ui/cn';
@@ -447,8 +447,12 @@ const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
     }, [autoPick, bestKey, recheck]);
 };
 
-const CuratedStreams = ({ streams, metaId = null, titleName = null, episodeName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
+const CuratedStreams = ({ streams, addonsLoading, allAddons, metaId = null, titleName = null, episodeName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
     streams: any[];
+    // How many addons are still loading, and whether `streams` is every
+    // addon's (no addon filter): whether these are the title's full set.
+    addonsLoading: number;
+    allAddons: boolean;
     // The title: its id (an anime catalog's says the audio is Japanese), its
     // name and the episode's (their words in a release name are not language
     // tags) and the audio language chosen in it (core series_choices; "und"
@@ -608,10 +612,12 @@ const CuratedStreams = ({ streams, metaId = null, titleName = null, episodeName 
     );
     // The original language decided over all these releases, for the
     // player, which sees only the stream it plays (common/titleOriginalAudio).
+    // Only the full set decides it: every addon in, no addon filter.
     const titleOriginal = titleOriginalOf(audio);
+    const sample = titleOriginalSample({ streams, addonsLoading, allAddons });
     React.useEffect(() => {
-        if (metaId !== null && streams.length > 0) rememberTitleOriginal(metaId, titleOriginal);
-    }, [metaId, titleOriginal, streams.length > 0]);
+        if (metaId !== null && sample !== null) rememberTitleOriginal(metaId, titleOriginal, sample);
+    }, [metaId, titleOriginal, sample]);
 
     const curated = React.useMemo(() => curateStreams(streams, audio, colourOf, watching), [streams, audio, colourOf, watching]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, audio, onDevice), [curated, preset, screen, audio, onDevice]);

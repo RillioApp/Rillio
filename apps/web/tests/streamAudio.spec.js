@@ -270,22 +270,84 @@ describe('review: the remembered original language per title (finding 4)', () =>
     test('nothing stored reads as no title', () => {
         expect(memory().readTitleOriginals(null)).toEqual({});
     });
-    test('a written title reads back; null forgets it', () => {
+    test('a written title reads back; null (no original) is a decision too', () => {
         const { readTitleOriginals, withTitleOriginal, writeTitleOriginals } = memory();
-        const one = withTitleOriginal({}, 'tt123', 'jpn', 5);
-        expect(readTitleOriginals(writeTitleOriginals(one))).toEqual({ tt123: { lang: 'jpn', at: 5 } });
-        expect(withTitleOriginal(one, 'tt123', null, 6)).toEqual({});
+        const one = withTitleOriginal({}, 'tt123', 'jpn', 20, 5);
+        expect(readTitleOriginals(writeTitleOriginals(one))).toEqual({ tt123: { lang: 'jpn', n: 20, at: 5 } });
+        expect(withTitleOriginal(one, 'tt123', null, 20, 6)).toEqual({ tt123: { lang: null, n: 20, at: 6 } });
     });
     test('bounded: the oldest title goes first', () => {
         const { withTitleOriginal, MAX_TITLES } = memory();
         let titles = {};
-        for (let i = 0; i < MAX_TITLES + 3; i++) titles = withTitleOriginal(titles, `tt${i}`, 'jpn', i);
+        for (let i = 0; i < MAX_TITLES + 3; i++) titles = withTitleOriginal(titles, `tt${i}`, 'jpn', 1, i);
         expect(Object.keys(titles)).toHaveLength(MAX_TITLES);
         expect(titles.tt0).toBeUndefined();
-        expect(titles[`tt${MAX_TITLES + 2}`]).toEqual({ lang: 'jpn', at: MAX_TITLES + 2 });
+        expect(titles[`tt${MAX_TITLES + 2}`]).toEqual({ lang: 'jpn', n: 1, at: MAX_TITLES + 2 });
     });
-    test.each([['not json'], ['[]'], ['{"version":2,"titles":{}}'], ['{"version":1,"titles":{"tt1":{"lang":3,"at":1}}}']])('%s fails loud', (raw) => {
+    test.each([['not json'], ['[]'], ['{"version":2,"titles":{}}'], ['{"version":1,"titles":{"tt1":{"lang":3,"n":1,"at":1}}}'], ['{"version":1,"titles":{"tt1":{"lang":"jpn","at":1}}}']])('%s fails loud', (raw) => {
         expect(() => memory().readTitleOriginals(raw)).toThrow(/titleOriginalAudio/);
+    });
+});
+
+// The second review (findings C and F): the store over its storage.
+describe('review 2: the remembered original language per title, as a store', () => {
+    const store = (raw = null) => {
+        const box = { raw, reports: [], at: 0 };
+        const titles = require('../src/common/titleOriginalAudio').createTitleOriginals({
+            load: () => box.raw,
+            save: (next) => { box.raw = next; },
+            report: (message, error) => box.reports.push(String(error)),
+            now: () => { box.at += 1; return box.at; },
+        });
+        return { box, titles };
+    };
+    test('what the full set decided reads back for the player', () => {
+        const { titles } = store();
+        titles.remember('tt1', 'jpn', 40);
+        expect(titles.read('tt1')).toBe('jpn');
+        expect(titles.read('tt2')).toBeNull();
+    });
+    test('C: a smaller sample never forgets nor changes what a larger one decided', () => {
+        const { titles } = store();
+        titles.remember('tt1', 'jpn', 40);
+        // One addon in with plain names: 6 streams say nothing of anime.
+        titles.remember('tt1', null, 6);
+        expect(titles.read('tt1')).toBe('jpn');
+        // The same or a larger sample decides again.
+        titles.remember('tt1', null, 40);
+        expect(titles.read('tt1')).toBeNull();
+        titles.remember('tt1', 'jpn', 12);
+        expect(titles.read('tt1')).toBeNull();
+    });
+    test('C: only the full set, every addon in and no addon filter, is a sample', () => {
+        const { sampleSize } = require('../src/common/titleOriginalAudio');
+        const streams = [{}, {}, {}];
+        expect(sampleSize({ streams, addonsLoading: 0, allAddons: true })).toBe(3);
+        expect(sampleSize({ streams, addonsLoading: 1, allAddons: true })).toBeNull();
+        expect(sampleSize({ streams, addonsLoading: 0, allAddons: false })).toBeNull();
+        expect(sampleSize({ streams: [], addonsLoading: 0, allAddons: true })).toBeNull();
+    });
+    test('F: an unreadable store of this version is reported once, then written fresh', () => {
+        const { box, titles } = store('{"version":1,"titles":{"tt9":"broken"');
+        expect(titles.read('tt9')).toBeNull();
+        expect(titles.read('tt9')).toBeNull();
+        expect(box.reports).toHaveLength(1);
+        titles.remember('tt1', 'jpn', 10);
+        expect(titles.read('tt1')).toBe('jpn');
+        expect(box.reports).toHaveLength(1);
+        expect(JSON.parse(box.raw).titles).toEqual({ tt1: { lang: 'jpn', n: 10, at: expect.any(Number) } });
+    });
+    test('F: a newer build\'s store is reported once and left for that build', () => {
+        const newer = '{"version":99,"titles":{}}';
+        const { box, titles } = store(newer);
+        titles.remember('tt1', 'jpn', 10);
+        expect(titles.read('tt1')).toBeNull();
+        expect(box.raw).toBe(newer);
+        expect(box.reports).toHaveLength(1);
+    });
+    test('F: Clear data removes it with the profile\'s other keys', () => {
+        const source = require('fs').readFileSync(require('path').join(__dirname, '../src/core/Error/Error.tsx'), 'utf8');
+        expect(source).toMatch(/TITLE_ORIGINAL_KEY|'rillio\.titleOriginalAudio'/);
     });
 });
 
