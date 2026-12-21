@@ -44,8 +44,9 @@ describe('audio languages a release names', () => {
         expect(read(release, { flags }).named).toEqual(named);
     });
 
-    test('a three-letter code in lowercase is prose, not a tag', () => {
-        expect(read('pelicula por la ita del 2023 1080p').named).toEqual([]);
+    test('a lowercase three-letter code that is also a word is prose, not a tag', () => {
+        // "por" (Spanish, Portuguese), "spa", "fra" (Italian), "tel", "pol".
+        expect(read('pelicula por la spa fra tel pol 2023 1080p').named).toEqual([]);
     });
 });
 
@@ -58,7 +59,7 @@ describe('dubs and the original version', () => {
     });
 
     test('a language before Dubbed is that dub', () => {
-        expect(read('Movie (2023) Hindi Dubbed 1080p WEB-DL x264 ESub')).toMatchObject({ named: ['hin'], dub: true, subs: ['eng'] });
+        expect(read('Movie (2023) Hindi Dubbed 1080p WEB-DL x264 ESub')).toMatchObject({ named: ['hin'], dub: true, subs: [] });
         expect(read('Movie.2023.iTA.DUB.1080p')).toMatchObject({ named: ['ita'], dub: true });
     });
 
@@ -156,5 +157,80 @@ describe('the picker\'s languages in these streams', () => {
             torrentio('The.Italian.Job.2003.1080p.SUB.ITA'),
         ];
         expect(namedLanguages(streams, 'The Italian Job').sort()).toEqual(['fra']);
+    });
+});
+
+// The review of 2026-12-22 (findings 1, 2, 3, 5, 6, 7, 8), each on the
+// release shape it was found on.
+describe('a bare Dub is English only when nothing else names the language', () => {
+    test('a Rutor release flagged Russian is a Russian dub, not English', () => {
+        const rutor = { name: 'Torrentio\n1080p', description: 'Оппенгеймер / Oppenheimer (2023) BDRip 1080p | Dub | Лицензия\n👤 40 💾 9 GB ⚙️ Rutor 🇷🇺' };
+        const audio = parseReleaseAudio(rutor, 'Oppenheimer');
+        expect([...audio.named]).toEqual(['rus']);
+        expect(audio.dub).toBe(true);
+    });
+    test('a lowercase ukr after Dub names Ukrainian (no flag needed)', () => {
+        expect(read('Oppenheimer.2023.1080p.BluRay.Dub.ukr', {}, 'Oppenheimer')).toMatchObject({ named: ['ukr'], dub: true });
+    });
+    test('unambiguous lowercase codes are read', () => {
+        expect(read('movie.2023.1080p.web.rus.eng', {}, 'Movie').named).toEqual(['eng', 'rus']);
+    });
+    test('a bare Dub with nothing else is still English', () => {
+        expect(read('Frieren.S01E05.1080p.Dubbed.WEB.x264')).toMatchObject({ named: ['eng'], dub: true });
+    });
+});
+
+describe('a pathological description is read in bounded time', () => {
+    test('tens of thousands of newlines and a megabyte line', () => {
+        const stream = { name: 'Torrentio', description: `[Group] x${'\n'.repeat(40000)} - ${'a'.repeat(1000000)}\n👤 1 💾 1 GB ⚙️ ThePirateBay` };
+        const started = Date.now();
+        for (let i = 0; i < 5; i++) parseReleaseAudio(stream, 'Show');
+        // Five parses (one ranking update reads a stream about that often).
+        expect(Date.now() - started).toBeLessThan(250);
+    });
+});
+
+describe('ESub and MSub say nothing about the audio', () => {
+    test('they name no subtitle language either (only an explicit pair does)', () => {
+        expect(read('Oppenheimer.2023.1080p.BluRay.x264.ESub', {}, 'Oppenheimer')).toMatchObject({ named: [], subs: [] });
+        expect(read('Oppenheimer.2023.1080p.BluRay.x264.MSubs', {}, 'Oppenheimer')).toMatchObject({ named: [], subs: [] });
+        expect(read('Oppenheimer.2023.1080p.BluRay.ENG.SUB', {}, 'Oppenheimer')).toMatchObject({ named: [], subs: ['eng'] });
+    });
+});
+
+describe('the episode\'s own name is not a tag either', () => {
+    const parse = (release, names) => [...parseReleaseAudio(torrentio(release), names).named];
+    test('The French Mistake', () => {
+        expect(parse('Supernatural.S06E15.The.French.Mistake.1080p.WEB', ['Supernatural', 'The French Mistake'])).toEqual([]);
+        expect(parse('Supernatural.S06E15.The.French.Mistake.1080p.WEB.FRENCH', ['Supernatural', 'The French Mistake'])).toEqual(['fra']);
+    });
+});
+
+describe('a title is cut with or without its leading article', () => {
+    test('Italian.Job for The Italian Job', () => {
+        expect(read('Italian.Job.2003.1080p.BluRay', {}, 'The Italian Job').named).toEqual([]);
+        expect(read('Italian.Job.2003.iTALiAN.1080p.BluRay', {}, 'The Italian Job').named).toEqual(['ita']);
+    });
+});
+
+describe('a subtitle word followed by languages leaves the ones before it as audio', () => {
+    test('ITA ENG Sub ITA ENG: Italian and English audio and subtitles', () => {
+        expect(read('Film.2020.ITA.ENG.Sub.ITA.ENG.1080p', {}, 'Film')).toMatchObject({ named: ['eng', 'ita'], subs: ['eng', 'ita'] });
+    });
+    test('a subtitle word with nothing after it still takes the one before', () => {
+        expect(read('Movie 2023 1080p WEB Eng Subs')).toMatchObject({ named: [], subs: ['eng'] });
+    });
+});
+
+describe('fansub naming, not a site tag or a year', () => {
+    const anime = (release) => parseReleaseAudio(torrentio(release), null).anime;
+    test('a bracketed domain is a site, a year after " - " is a year', () => {
+        expect(anime('[ Torrent911.com ] Oppenheimer - 2023 1080p')).toBe(false);
+        expect(anime('[YTS.MX] Movie - 2023 [1080p]')).toBe(false);
+        expect(anime('[Group] Movie - 1999 1080p')).toBe(false);
+    });
+    test('fansub episodes still are', () => {
+        expect(anime('[SubsPlease] Frieren - 05 (1080p).mkv')).toBe(true);
+        expect(anime('  [Judas] Frieren - 105v2 (1080p).mkv')).toBe(true);
     });
 });
