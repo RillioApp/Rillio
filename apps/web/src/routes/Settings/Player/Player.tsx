@@ -14,6 +14,7 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
     const platform = usePlatform();
 
     const {
+        subtitlesLanguageSelect,
         subtitlesSizeSelect,
         subtitlesTextColorInput,
         subtitlesBackgroundColorInput,
@@ -42,10 +43,14 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
 
     return (
         <Section ref={ref} label={'SETTINGS_NAV_PLAYER'}>
-            {/* Subtitles language deliberately lives on the movie page (the streams
-                language picker), not here, one language control drives stream
-                priority AND default subtitles. */}
+            {/* The streams page's language picker is the audio language (it ranks
+                the streams); the default subtitles language is set here. */}
             <Category icon={Captions} label={'SETTINGS_SECTION_SUBTITLES'}>
+                <Option label={'SETTINGS_SUBTITLES_LANGUAGE'} description={'SETTINGS_SUBTITLES_LANGUAGE_DESCRIPTION'}>
+                    <SettingsSelect
+                        {...subtitlesLanguageSelect}
+                    />
+                </Option>
                 <Option label={'SETTINGS_SUBTITLES_SIZE'}>
                     <SettingsSelect
                         {...subtitlesSizeSelect}
@@ -99,7 +104,7 @@ const Player = forwardRef<HTMLDivElement, Props>(({ profile }: Props, ref) => {
                 }
             </Category>
             <Category icon={Volume2} label={'SETTINGS_SECTION_AUDIO'}>
-                <Option label={'SETTINGS_DEFAULT_AUDIO_TRACK'}>
+                <Option label={'SETTINGS_DEFAULT_AUDIO_TRACK'} description={'SETTINGS_AUDIO_LANGUAGE_DESCRIPTION'}>
                     <SettingsSelect
                         {...audioLanguageSelect}
                     />

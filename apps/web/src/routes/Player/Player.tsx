@@ -42,6 +42,7 @@ import SkipPill from './SkipPill/SkipPill';
 import PromptStack, { PromptSlot, PROMPT_PANEL } from './PromptStack/PromptStack';
 import useRoomBesideDrawer from './PromptStack/useRoomBesideDrawer';
 import { pickAudioTrack } from './smartTracks';
+import { playerAudioLanguages } from 'rillio/common/wantedStreamAudio';
 import useVideo from './useVideo';
 import useSubtitles from './useSubtitles';
 import useTimelineChapters from './timelineChapters';
@@ -763,8 +764,11 @@ const Player = () => {
 
     // Auto audio track selection: the track the user explicitly chose on this
     // source wins; then the best track in the language they last chose in this
-    // series; otherwise the best-scoring track in the preferred audio language
-    // (commentary/descriptive tracks never win - see smartTracks).
+    // series; otherwise the best-scoring track in the preferred audio language,
+    // where Original is the title's own language when it is known (anime:
+    // Japanese) and the file's default track when it is not
+    // (common/streamAudio playerAudioLanguages, the order the stream ranking
+    // wants). Commentary/descriptive tracks never win - see smartTracks.
     const seriesAudioLanguage = React.useMemo(() => {
         const { language, problem } = readAudioLanguage(player.streamState?.audioLanguage);
         if (problem !== null) {
@@ -776,16 +780,21 @@ const Player = () => {
         if (!defaultAudioTrackSelected.current) {
             const savedTrackId = player.streamState?.audioTrack?.id;
             const savedTrack = savedTrackId ? findTrackById(video.state.audioTracks, savedTrackId) : null;
+            const wanted = playerAudioLanguages({
+                seriesAudioLanguage,
+                audioLanguage: settings.audioLanguage,
+                metaId: player.selected?.metaRequest?.path?.id ?? null,
+                stream: player.selected?.stream ?? null,
+            });
             const audioTrack = savedTrack ??
-                (seriesAudioLanguage !== null ? pickAudioTrack(video.state.audioTracks, seriesAudioLanguage) : null) ??
-                pickAudioTrack(video.state.audioTracks, settings.audioLanguage);
+                wanted.reduce<ReturnType<typeof pickAudioTrack>>((found, lang) => found ?? pickAudioTrack(video.state.audioTracks, lang), null);
 
             if (audioTrack && audioTrack.id) {
                 video.setAudioTrack(audioTrack.id);
                 defaultAudioTrackSelected.current = true;
             }
         }
-    }, [video.state.audioTracks, player.streamState, seriesAudioLanguage]);
+    }, [video.state.audioTracks, player.streamState, seriesAudioLanguage, settings.audioLanguage, player.selected]);
 
     React.useEffect(() => {
         defaultAudioTrackSelected.current = false;
@@ -1364,6 +1373,7 @@ const Player = () => {
                                 open={sideDrawerOpen}
                                 onClose={closeSideDrawer}
                                 metaItem={player.metaItem?.content}
+                                seriesAudioLanguage={seriesAudioLanguage}
                                 seriesInfo={player.seriesInfo as SeriesInfo}
                                 selected={player.selected?.streamRequest?.path?.id as string}
                                 playing={player.selected}

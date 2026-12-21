@@ -5,6 +5,7 @@ import { CONSTANTS, languageNames, useLanguageSorting, usePlatform, useToast } f
 import { getPreloadPromptEnabled, setPreloadPromptEnabled } from 'rillio/common/nextEpisodePreloadPrefs';
 import { getAutoPickPreference, setAutoPickPreference, type AutoPickPreference } from 'rillio/common/autoPickPrefs';
 import { getSubtitleLayout, setSubtitleLayout, type OtherLanguages, type ReadingSpeed, type SubtitleLayout } from 'rillio/common/subtitleLayoutPrefs';
+import { ORIGINAL } from 'rillio/common/wantedStreamAudio';
 
 const LANGUAGES_NAMES: Record<string, string> = languageNames;
 
@@ -28,8 +29,26 @@ const usePlayerOptions = (profile: Profile) => {
 
     const { sortedOptions: sortedLanguageOptions } = useLanguageSorting(languageOptions);
 
-    // Subtitles language intentionally has no Settings control: the streams
-    // language picker on the movie page owns that setting.
+    // The subtitles the player turns on by default. The streams page's
+    // language picker is the AUDIO language (it ranks the streams), so the
+    // subtitles language is set here again.
+    const subtitlesLanguageSelect = useMemo(() => ({
+        options: sortedLanguageOptions,
+        value: profile.settings.subtitlesLanguage ?? '',
+        onSelect: (value: string) => {
+            core.transport.dispatch({
+                action: 'Ctx',
+                args: {
+                    action: 'UpdateSettings',
+                    args: {
+                        ...profile.settings,
+                        subtitlesLanguage: value
+                    }
+                }
+            });
+        }
+    }), [profile.settings, sortedLanguageOptions]);
+
     const subtitlesSizeSelect = useMemo(() => ({
         options: CONSTANTS.SUBTITLES_SIZES.map((size) => ({
             value: `${size}`,
@@ -117,8 +136,10 @@ const usePlayerOptions = (profile: Profile) => {
         }
     }), [profile.settings]);
 
+    // The audio language: what the streams rank for and the track the player
+    // picks. Original (the title's own language, dubs ranked lower) first.
     const audioLanguageSelect = useMemo(() => ({
-        options: sortedLanguageOptions,
+        options: [{ value: ORIGINAL, label: t('AUDIO_LANGUAGE_ORIGINAL') }, ...sortedLanguageOptions],
         value: profile.settings.audioLanguage,
         onSelect: (value: string) => {
             core.transport.dispatch({
@@ -132,7 +153,7 @@ const usePlayerOptions = (profile: Profile) => {
                 }
             });
         }
-    }), [profile.settings, sortedLanguageOptions]);
+    }), [profile.settings, sortedLanguageOptions, t]);
 
     const surroundSoundToggle = useMemo(() => ({
         checked: profile.settings.surroundSound,
@@ -443,6 +464,7 @@ const usePlayerOptions = (profile: Profile) => {
     }), [profile.settings]);
 
     return {
+        subtitlesLanguageSelect,
         subtitlesSizeSelect,
         subtitlesTextColorInput,
         subtitlesBackgroundColorInput,
