@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
@@ -121,6 +122,43 @@ impl StreamsBucket {
             audio_language: newest(|state| state.audio_language.is_some())
                 .and_then(|state| state.audio_language.clone()),
         }
+    }
+
+    /// Records an explicit audio language choice made outside the player
+    /// (the streams page's language picker) as the series' newest audio
+    /// choice, on the title's newest item ([`Self::last_played_item`], so
+    /// the binge anchor stays the same item) with `now` as its `mtime`:
+    /// [`Self::series_choices`] then returns it, exactly as if the viewer
+    /// had picked a track in that language in the player. The item's saved
+    /// track id is dropped, as [`SeriesChoices::apply`] drops one picked
+    /// under an older choice. Returns whether anything changed; a title
+    /// never played has no item and keeps nothing (the global audio
+    /// language is then the whole answer).
+    pub fn record_series_audio_language(
+        &mut self,
+        meta_id: &str,
+        audio_language: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if self.series_choices(meta_id).audio_language.as_deref() == Some(audio_language) {
+            return false;
+        }
+        let Some(key) = self.last_played_item(meta_id).map(|item| StreamsItemKey {
+            meta_id: item.meta_id.to_owned(),
+            video_id: item.video_id.to_owned(),
+        }) else {
+            return false;
+        };
+        let item = self
+            .items
+            .get_mut(&key)
+            .expect("the newest item was just found under its own key");
+        let mut state = item.state.take().unwrap_or_default();
+        state.audio_language = Some(audio_language.to_owned());
+        state.audio_track = None;
+        item.state = Some(state);
+        item.mtime = now;
+        true
     }
 }
 
@@ -349,6 +387,81 @@ mod tests {
             Some("tt1:1:40")
         );
         assert!(one_pass[70].is_none());
+    }
+
+    #[test]
+    fn a_language_picked_outside_the_player_becomes_the_series_choice() {
+        let mut bucket = StreamsBucket {
+            uid: None,
+            items: [
+                item(
+                    "tt1:1:1",
+                    0,
+                    Some(StreamItemState {
+                        audio_language: Some("jpn".to_owned()),
+                        ..Default::default()
+                    }),
+                ),
+                // The newest item, opened without any choice yet.
+                item("tt1:1:2", 9, None),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let now = Utc.with_ymd_and_hms(2026, 12, 6, 13, 0, 0).unwrap();
+        assert!(bucket.record_series_audio_language("tt1", "eng", now));
+        assert_eq!(
+            bucket.series_choices("tt1").audio_language,
+            Some("eng".to_owned())
+        );
+        // Written on the newest item: the binge anchor does not move.
+        let last = bucket.last_played_item("tt1").unwrap();
+        assert_eq!(last.video_id, "tt1:1:2");
+        assert_eq!(last.mtime, now);
+        // The same choice again changes nothing.
+        assert!(!bucket.record_series_audio_language("tt1", "eng", now));
+    }
+
+    #[test]
+    fn a_picked_language_drops_the_newest_items_saved_audio_track() {
+        use crate::types::streams::AudioTrack;
+        let mut bucket = StreamsBucket {
+            uid: None,
+            items: [item(
+                "tt1:1:1",
+                0,
+                Some(StreamItemState {
+                    audio_track: Some(AudioTrack {
+                        id: "EMBEDDED_2".to_owned(),
+                        language: Some("jpn".to_owned()),
+                    }),
+                    audio_language: Some("jpn".to_owned()),
+                    playback_speed: Some(1.5),
+                    ..Default::default()
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let now = Utc.with_ymd_and_hms(2026, 12, 6, 13, 0, 0).unwrap();
+        assert!(bucket.record_series_audio_language("tt1", "ita", now));
+        let state = bucket
+            .last_played_item("tt1")
+            .unwrap()
+            .state
+            .clone()
+            .unwrap();
+        assert_eq!(state.audio_language, Some("ita".to_owned()));
+        assert_eq!(state.audio_track, None);
+        assert_eq!(state.playback_speed, Some(1.5));
+    }
+
+    #[test]
+    fn a_title_never_played_keeps_no_picked_language() {
+        let mut bucket = StreamsBucket::default();
+        let now = Utc.with_ymd_and_hms(2026, 12, 6, 13, 0, 0).unwrap();
+        assert!(!bucket.record_series_audio_language("tt1", "eng", now));
+        assert!(bucket.items.is_empty());
     }
 
     #[test]

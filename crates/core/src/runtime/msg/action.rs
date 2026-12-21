@@ -104,6 +104,16 @@ pub enum ActionCtx {
     AddServerUrl(Url),
     /// Delete a server URL from the list of available streaming servers
     DeleteServerUrl(Url),
+    /// The viewer picked an audio language for a title outside the player
+    /// (the streams page's language picker): it becomes the title's newest
+    /// audio choice, as a track picked in that language in the player would
+    /// (see `StreamsBucket::record_series_audio_language`). "und" asks for
+    /// no language: the global audio language applies.
+    #[serde(rename_all = "camelCase")]
+    SetSeriesAudioLanguage {
+        meta_id: String,
+        audio_language: String,
+    },
 }
 
 #[derive(Clone, Deserialize, Debug)]

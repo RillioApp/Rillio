@@ -98,6 +98,13 @@ mod model {
         /// episode's (the same addon, the binge match). `None` when nothing
         /// of this title was played yet.
         pub binge_anchor: Option<BingeAnchor<'a>>,
+        /// The language of the viewer's newest explicit audio choice in
+        /// this title (StreamsBucket `series_choices`: a track picked in the
+        /// player, or a language picked on the streams page), as recorded
+        /// ("und" for a pick without a language). The web stream ranking
+        /// wants this language first, the player picks its track. `None`
+        /// when there is no choice yet.
+        pub series_audio_language: Option<String>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -266,6 +273,10 @@ pub fn serialize_meta_details<E: Env + 'static>(
                                 stream_transport_url: &item.stream_transport_url,
                             },
                         ),
+                        series_audio_language: ctx
+                            .streams
+                            .series_choices(&meta_item.preview.id)
+                            .audio_language,
                     }),
                     ResourceLoadable {
                         content: Some(Loadable::Loading),
@@ -525,5 +536,38 @@ mod tests {
             "addon|1080p"
         );
         assert_eq!(anchor["stream"]["infoHash"], "ab".repeat(20));
+    }
+
+    // The web's stream ranking and Preload read the series' audio choice by
+    // this name (apps/web MetaDetails: metaItem.seriesAudioLanguage).
+    #[test]
+    fn the_series_audio_language_serializes_under_the_name_the_web_reads() {
+        use rillio_core::{deep_links::MetaItemDeepLinks, types::resource::MetaItem};
+        let meta_item: MetaItem = serde_json::from_value(
+            serde_json::json!({ "id": "tt1", "type": "series", "name": "Show" }),
+        )
+        .unwrap();
+        let serialized = |series_audio_language: Option<String>| {
+            serde_json::to_value(model::MetaItem {
+                meta_item: &meta_item,
+                videos: vec![],
+                trailer_streams: vec![],
+                in_library: false,
+                watched: false,
+                deep_links: MetaItemDeepLinks {
+                    meta_details_videos: None,
+                    meta_details_streams: None,
+                    player: None,
+                },
+                binge_anchor: None,
+                series_audio_language,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            serialized(Some("jpn".to_owned()))["seriesAudioLanguage"],
+            "jpn"
+        );
+        assert!(serialized(None)["seriesAudioLanguage"].is_null());
     }
 }
