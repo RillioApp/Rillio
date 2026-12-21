@@ -130,7 +130,6 @@ describe('Original', () => {
         const ctx = audioContext({ want: want(ORIGINAL), metaId: 'tt0111161', titleName: 'Movie' });
         expect(level(torrentio('Movie.2023.1080p.WEB-DL.H.264-GRP'), ctx)).toBe(2);
         expect(level(torrentio('Movie.2023.VOSTFR.1080p.WEB'), ctx)).toBe(2);
-        expect(level(torrentio('Movie.2023.MULTi.TRUEFRENCH.1080p'), ctx)).toBe(2);
         expect(level(torrentio('Movie.2023.1080p.WEB-DL', { flags: '🇮🇹' }), ctx)).toBe(1);
         expect(level(torrentio('Movie.2023.VFF.1080p.WEB'), ctx)).toBe(0);
         expect(level(torrentio('Movie.2023.iTA.DUB.1080p'), ctx)).toBe(0);
@@ -210,5 +209,105 @@ describe('the player tries the same languages, in the same order', () => {
         const fansub = torrentio('[SubsPlease] Frieren - 05 (1080p) [A1B2C3D4].mkv');
         expect(playerAudioLanguages({ seriesAudioLanguage: null, audioLanguage: ORIGINAL, metaId: 'tt1', stream: fansub })).toEqual(['jpn']);
         expect(playerAudioLanguages({ seriesAudioLanguage: null, audioLanguage: ORIGINAL, metaId: 'tt1', stream: torrentio('Movie.2023.1080p') })).toEqual([]);
+    });
+});
+
+// The review of 2026-12-22 (findings 1, 3, 4, 5, 9) at the level the
+// ranking and the player see.
+describe('review: what the ranking makes of the release shapes found', () => {
+    const eng = audioContext({ want: want('eng'), metaId: 'tt15398776', titleName: 'Oppenheimer' });
+    test('a flagged Russian "Dub" is no English match (finding 1)', () => {
+        const rutor = { name: 'Torrentio\n1080p', description: 'Оппенгеймер / Oppenheimer (2023) BDRip 1080p | Dub | Лицензия\n👤 40 💾 9 GB ⚙️ Rutor 🇷🇺', infoHash: IH, fileIdx: 0 };
+        expect(level(rutor, eng)).toBe(0);
+    });
+    test('ESub leaves an unmarked western release English (finding 3)', () => {
+        expect(level(torrentio('Oppenheimer.2023.1080p.BluRay.x264.ESub'), eng)).toBe(2);
+    });
+    test('the episode\'s name is cut (finding 5)', () => {
+        const ctx = audioContext({ want: want('eng'), metaId: 'tt0460681', titleName: 'Supernatural', episodeName: 'The French Mistake' });
+        expect(level(torrentio('Supernatural.S06E15.The.French.Mistake.1080p.WEB'), ctx)).toBe(2);
+    });
+    test('a one-word episode name is not cut (it would cut a real tag)', () => {
+        const ctx = audioContext({ want: want('fra'), metaId: 'tt1', titleName: 'Show', episodeName: 'French' });
+        expect(level(torrentio('Show.S01E02.FRENCH.1080p.WEB'), ctx)).toBe(2);
+    });
+});
+
+describe('review: Original with the original language unknown (finding 4)', () => {
+    const ctx = audioContext({ want: want(ORIGINAL), metaId: 'tt0111161', titleName: 'Movie' });
+    test('MULTi and Dual Audio rank below an unmarked release, above a plain dub', () => {
+        expect(level(torrentio('Movie.2023.1080p.WEB'), ctx)).toBe(2);
+        expect(level(torrentio('Movie.2023.MULTi.TRUEFRENCH.1080p'), ctx)).toBe(1);
+        expect(level(torrentio('Movie.2023.1080p.BluRay.Dual.Audio.x265-GRP'), ctx)).toBe(1);
+        expect(level(torrentio('Movie.2023.MULTi.1080p'), ctx)).toBe(1);
+        expect(level(torrentio('Movie.2023.TRUEFRENCH.1080p'), ctx)).toBe(0);
+    });
+});
+
+describe('review: the title\'s original language reaches the player (finding 4)', () => {
+    const titleOriginalOf = (ctx) => require('../src/common/streamAudio').titleOriginalOf(ctx);
+    const dual = torrentio('Show.S01E05.1080p.BluRay.Dual.Audio.x265-GRP');
+    const animeStreams = [
+        torrentio('[SubsPlease] Show - 05 (1080p) [A1B2C3D4].mkv'),
+        torrentio('Show 05 1080p', { provider: 'NyaaSi' }),
+        dual,
+    ];
+    test('the ranking says what it decided: Japanese for a Cinemeta anime, nothing for a western title', () => {
+        expect(titleOriginalOf(audioContext({ want: want(ORIGINAL), metaId: 'tt123', titleName: 'Show', streams: animeStreams }))).toBe('jpn');
+        expect(titleOriginalOf(audioContext({ want: want(ORIGINAL), metaId: 'tt123', titleName: 'Show', streams: [dual] }))).toBeNull();
+    });
+    test('the player plays Japanese from a Dual Audio release once the title is known to be anime', () => {
+        const base = { seriesAudioLanguage: null, audioLanguage: ORIGINAL, metaId: 'tt123', stream: dual };
+        expect(playerAudioLanguages({ ...base, titleOriginal: 'jpn' })).toEqual(['jpn']);
+        expect(playerAudioLanguages({ ...base, titleOriginal: null })).toEqual([]);
+        // A language asked for outright wins over the original.
+        expect(playerAudioLanguages({ ...base, audioLanguage: 'eng', titleOriginal: 'jpn' })).toEqual(['eng']);
+    });
+});
+
+describe('review: the remembered original language per title (finding 4)', () => {
+    const memory = () => require('../src/common/titleOriginalAudio');
+    test('nothing stored reads as no title', () => {
+        expect(memory().readTitleOriginals(null)).toEqual({});
+    });
+    test('a written title reads back; null forgets it', () => {
+        const { readTitleOriginals, withTitleOriginal, writeTitleOriginals } = memory();
+        const one = withTitleOriginal({}, 'tt123', 'jpn', 5);
+        expect(readTitleOriginals(writeTitleOriginals(one))).toEqual({ tt123: { lang: 'jpn', at: 5 } });
+        expect(withTitleOriginal(one, 'tt123', null, 6)).toEqual({});
+    });
+    test('bounded: the oldest title goes first', () => {
+        const { withTitleOriginal, MAX_TITLES } = memory();
+        let titles = {};
+        for (let i = 0; i < MAX_TITLES + 3; i++) titles = withTitleOriginal(titles, `tt${i}`, 'jpn', i);
+        expect(Object.keys(titles)).toHaveLength(MAX_TITLES);
+        expect(titles.tt0).toBeUndefined();
+        expect(titles[`tt${MAX_TITLES + 2}`]).toEqual({ lang: 'jpn', at: MAX_TITLES + 2 });
+    });
+    test.each([['not json'], ['[]'], ['{"version":2,"titles":{}}'], ['{"version":1,"titles":{"tt1":{"lang":3,"at":1}}}']])('%s fails loud', (raw) => {
+        expect(() => memory().readTitleOriginals(raw)).toThrow(/titleOriginalAudio/);
+    });
+});
+
+describe('review: one picked series language for the whole page (finding 9)', () => {
+    test('a pick stands for its title while the model still says what it said', () => {
+        const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+        const heard = [];
+        picks.subscribe(() => heard.push(picks.effective('tt1', 'jpn')));
+        expect(picks.effective('tt1', 'jpn')).toBe('jpn');
+        picks.pick('tt1', 'jpn', 'eng');
+        expect(heard).toEqual(['eng']);
+        expect(picks.effective('tt1', 'jpn')).toBe('eng');
+        // Another title, or a model that brought a newer value: the pick is not theirs.
+        expect(picks.effective('tt2', 'jpn')).toBe('jpn');
+        expect(picks.effective('tt1', 'ita')).toBe('ita');
+    });
+    test('the streams page and the episode list both read it', () => {
+        const fs = require('fs');
+        const path = require('path');
+        for (const file of ['routes/MetaDetails/StreamsList/CuratedStreams.tsx', 'routes/MetaDetails/VideosList/VideosList.tsx']) {
+            const source = fs.readFileSync(path.join(__dirname, '../src', file), 'utf8');
+            expect(source).toMatch(/useSeriesAudioLanguage\(/);
+        }
     });
 });

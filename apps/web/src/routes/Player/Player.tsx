@@ -42,7 +42,7 @@ import SkipPill from './SkipPill/SkipPill';
 import PromptStack, { PromptSlot, PROMPT_PANEL } from './PromptStack/PromptStack';
 import useRoomBesideDrawer from './PromptStack/useRoomBesideDrawer';
 import { pickAudioTrack } from './smartTracks';
-import { playerAudioLanguages } from 'rillio/common/wantedStreamAudio';
+import { playerAudioLanguages, readTitleOriginal } from 'rillio/common/wantedStreamAudio';
 import useVideo from './useVideo';
 import useSubtitles from './useSubtitles';
 import useTimelineChapters from './timelineChapters';
@@ -766,7 +766,9 @@ const Player = () => {
     // source wins; then the best track in the language they last chose in this
     // series; otherwise the best-scoring track in the preferred audio language,
     // where Original is the title's own language when it is known (anime:
-    // Japanese) and the file's default track when it is not
+    // Japanese, by the title's id, this release, or what the streams page
+    // decided over all the title's releases) and the file's default track
+    // when it is not
     // (common/streamAudio playerAudioLanguages, the order the stream ranking
     // wants). Commentary/descriptive tracks never win - see smartTracks.
     const seriesAudioLanguage = React.useMemo(() => {
@@ -780,11 +782,15 @@ const Player = () => {
         if (!defaultAudioTrackSelected.current) {
             const savedTrackId = player.streamState?.audioTrack?.id;
             const savedTrack = savedTrackId ? findTrackById(video.state.audioTracks, savedTrackId) : null;
+            const metaId = player.selected?.metaRequest?.path?.id ?? null;
             const wanted = playerAudioLanguages({
                 seriesAudioLanguage,
                 audioLanguage: settings.audioLanguage,
-                metaId: player.selected?.metaRequest?.path?.id ?? null,
+                metaId,
                 stream: player.selected?.stream ?? null,
+                // What the ranking decided over all the title's releases (a
+                // Cinemeta anime): this one stream may not say it.
+                titleOriginal: readTitleOriginal(metaId),
             });
             const audioTrack = savedTrack ??
                 wanted.reduce<ReturnType<typeof pickAudioTrack>>((found, lang) => found ?? pickAudioTrack(video.state.audioTracks, lang), null);

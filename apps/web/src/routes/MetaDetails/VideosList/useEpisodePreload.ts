@@ -518,7 +518,7 @@ const useEpisodePreload = ({ metaItem, seriesAudioLanguage = null, metaTransport
                 return Promise.all([remembered, heard, listFiles(streams)]).then(() => streams);
             });
         const rank = watchRanker({
-            audioOf: (streams: any[]) => audioContext({ want, metaId, titleName, streams, torrentAudio }),
+            audioOf: (streams: any[]) => audioContext({ want, metaId, titleName, episodeName: video.title ?? null, streams, torrentAudio }),
             colourOf: (stream: any) => {
                 const key = colourKey(stream);
                 return key === null ? undefined : colours[key];

@@ -340,6 +340,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, series
                                         streams={filteredStreams}
                                         metaId={metaId ?? null}
                                         titleName={metaName ?? null}
+                                        episodeName={typeof video?.title === 'string' ? video.title : null}
                                         seriesAudioLanguage={seriesAudioLanguage}
                                         watching={watching}
                                         autoPick={autoPick}

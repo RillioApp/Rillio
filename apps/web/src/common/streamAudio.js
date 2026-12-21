@@ -37,13 +37,14 @@
 //   2 match:     the name says so, or the release is unmarked and presumed
 //                to carry it (the ranking's "in the wanted language");
 //   1 maybe:     no preference, MULTi without the language listed, an
-//                unmarked release presumed to carry another language, or a
-//                file whose untagged track might be it;
+//                unmarked release presumed to carry another language, a
+//                file whose untagged track might be it, or (Original, the
+//                original language unknown) a MULTi or Dual Audio release;
 //   0 no:        confirmed or named other languages only, a subtitle-only
 //                mention of the language, an explicit dub in Original mode.
 
 const langs = require('langs');
-const { parseReleaseAudio } = require('./releaseAudio');
+const { parseReleaseAudio, titleNames } = require('./releaseAudio');
 
 // The audio language setting's value for "the title's original audio".
 const ORIGINAL = 'original';
@@ -105,22 +106,32 @@ const isAnimeId = (metaId) => typeof metaId === 'string' && ANIME_ID.test(metaId
 
 /**
  * Everything the ranking needs about the audio of one title's streams:
- * the want, the title's name (its words are not tags), whether the title is
- * anime, and the torrent-level audio the colour store read (torrentAudio,
- * see readTorrentAudio). A title is anime when its id is an anime
- * catalog's, or when most of its streams are anime releases (a Cinemeta id
- * for a show the anime trackers carry).
+ * the want, the names whose words are not tags (the title's, the
+ * episode's: releaseAudio.titleNames), whether the title is anime, and the
+ * torrent-level audio the colour store read (torrentAudio, see
+ * readTorrentAudio). A title is anime when its id is an anime catalog's,
+ * or when most of its streams are anime releases (a Cinemeta id for a show
+ * the anime trackers carry).
  */
-const audioContext = ({ want, metaId = null, titleName = null, streams = [], torrentAudio = {} }) => {
-    const animeReleases = streams.filter((stream) => parseReleaseAudio(stream, titleName).anime).length;
+const audioContext = ({ want, metaId = null, titleName = null, episodeName = null, streams = [], torrentAudio = {} }) => {
+    const names = titleNames(titleName, episodeName);
+    const animeReleases = streams.filter((stream) => parseReleaseAudio(stream, names).anime).length;
     return {
         lang: want.lang,
         original: want.original,
-        titleName: typeof titleName === 'string' && titleName.length > 0 ? titleName : null,
+        titleNames: names,
         anime: isAnimeId(metaId) || (streams.length > 0 && animeReleases * 2 > streams.length),
         torrentAudio: torrentAudio && typeof torrentAudio === 'object' ? torrentAudio : {},
     };
 };
+
+/**
+ * The title's original language as the ranking decided it (Japanese for an
+ * anime title), or null when it is not known: what the player is handed
+ * (common/titleOriginalAudio), since it sees one stream, not the title's
+ * releases the decision was made on.
+ */
+const titleOriginalOf = (ctx) => (ctx.anime ? 'jpn' : null);
 
 // One file's audio as the store read it: { langs, unlabeled }, null when
 // it reported no audio track at all.
@@ -165,7 +176,7 @@ const confirmedAudio = (stream, remembered, torrentAudio) => {
  * unmarked release is presumed to carry (`presumed`).
  */
 const streamAudio = (stream, remembered, ctx) => {
-    const release = parseReleaseAudio(stream, ctx.titleName);
+    const release = parseReleaseAudio(stream, ctx.titleNames);
     const originalLang = ctx.anime || release.anime ? 'jpn' : null;
     return {
         ...release,
@@ -184,9 +195,14 @@ const audioLevel = (audio, ctx) => {
     const target = ctx.lang ?? audio.originalLang;
     if (target === null) {
         // Original, and the title's original language is unknown: what the
-        // name says about originality. A dub that also carries the original
-        // (MULTi.TRUEFRENCH, Dual Audio) still has it.
-        if (audio.original || unmarked(audio)) return MATCH;
+        // name says about originality. One audio, the original (unmarked,
+        // VO, VOSTFR, Subbed) matches. Several languages with the original
+        // among them (MULTi.TRUEFRENCH, Dual Audio) are a maybe: the player
+        // cannot tell which track is the original and plays the file's
+        // default, often the dub. A dub alone is a no.
+        if (unmarked(audio)) return MATCH;
+        if (audio.multi || audio.dual) return 1;
+        if (audio.original) return MATCH;
         if (audio.dub) return 0;
         return 1;
     }
@@ -240,14 +256,16 @@ const readTorrentAudio = (body) => {
 /**
  * The languages the player tries for the audio track, in order: the
  * series' remembered language, then the setting's (ORIGINAL: the title's
- * original language when it is known for this stream, see streamAudio).
- * The same want and the same evidence as the ranking.
+ * original language, from this stream and the title's id (see streamAudio)
+ * or else from what the ranking decided over all the title's releases,
+ * `titleOriginal`: common/titleOriginalAudio). The same want and the same
+ * evidence as the ranking.
  */
-const playerAudioLanguages = ({ seriesAudioLanguage, audioLanguage, metaId, stream }) => {
+const playerAudioLanguages = ({ seriesAudioLanguage, audioLanguage, metaId, stream, titleOriginal = null }) => {
     const series = wantedAudio({ seriesAudioLanguage, audioLanguage: null }).lang;
     const setting = wantedAudio({ seriesAudioLanguage: null, audioLanguage });
     const settingLang = setting.original ?
-        streamAudio(stream ?? {}, undefined, audioContext({ want: setting, metaId })).originalLang
+        streamAudio(stream ?? {}, undefined, audioContext({ want: setting, metaId })).originalLang ?? audioCode(titleOriginal)
         :
         setting.lang;
     return [...new Set([series, settingLang].filter((lang) => lang !== null))];
@@ -261,6 +279,7 @@ module.exports = {
     wantedAudio,
     isAnimeId,
     audioContext,
+    titleOriginalOf,
     confirmedAudio,
     streamAudio,
     audioLevel,

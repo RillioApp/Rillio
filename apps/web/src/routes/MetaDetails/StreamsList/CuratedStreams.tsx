@@ -20,7 +20,10 @@ import { ChevronDown, Play, Download, RefreshCw, LayoutGrid, Check } from 'lucid
 import { useCore } from 'rillio/core';
 import { useProfile, languages } from 'rillio/common';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
-import { ORIGINAL, UNDETERMINED, audioContext, defaultSubtitlesLanguage, shownAudio, wantedStreamAudio } from 'rillio/common/wantedStreamAudio';
+import {
+    ORIGINAL, UNDETERMINED, audioContext, defaultSubtitlesLanguage, shownAudio, wantedStreamAudio,
+    useSeriesAudioLanguage, pickSeriesAudioLanguage, titleOriginalOf, rememberTitleOriginal,
+} from 'rillio/common/wantedStreamAudio';
 import useCacheDownload from 'rillio/common/useCacheDownload';
 import { cn } from 'rillio/components/ui/cn';
 import { Button } from 'rillio/components/ui/button';
@@ -444,13 +447,15 @@ const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
     }, [autoPick, bestKey, recheck]);
 };
 
-const CuratedStreams = ({ streams, metaId = null, titleName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
+const CuratedStreams = ({ streams, metaId = null, titleName = null, episodeName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
     streams: any[];
     // The title: its id (an anime catalog's says the audio is Japanese), its
-    // name (its words in a release name are not language tags) and the audio
-    // language chosen in it (core series_choices; "und" or null: none).
+    // name and the episode's (their words in a release name are not language
+    // tags) and the audio language chosen in it (core series_choices; "und"
+    // or null: none).
     metaId?: string | null;
     titleName?: string | null;
+    episodeName?: string | null;
     seriesAudioLanguage?: string | null;
     leading?: React.ReactNode;
     // The torrent this title was last played from (the core's lastStream)
@@ -490,10 +495,10 @@ const CuratedStreams = ({ streams, metaId = null, titleName = null, seriesAudioL
     // language, else the Audio language setting (a language, or Original).
     // A pick here is the series' choice from now on (core
     // SetSeriesAudioLanguage); the meta details model is not re-read when
-    // the core's streams change, so the pick also stands here, for this
-    // title, until the model brings a new one.
-    const [picked, setPicked] = React.useState<{ metaId: string | null, from: string | null, lang: string } | null>(null);
-    const seriesLanguage = picked !== null && picked.metaId === metaId && picked.from === seriesAudioLanguage ? picked.lang : seriesAudioLanguage;
+    // the core's streams change, so the pick also stands on the page (the
+    // one store the episode list's Preload reads too), for this title,
+    // until the model brings a new one.
+    const seriesLanguage = useSeriesAudioLanguage(metaId, seriesAudioLanguage);
     const want = React.useMemo(
         () => wantedStreamAudio(profile.settings, seriesLanguage),
         [profile.settings.audioLanguage, seriesLanguage],
@@ -516,7 +521,7 @@ const CuratedStreams = ({ streams, metaId = null, titleName = null, seriesAudioL
                 action: 'Ctx',
                 args: { action: 'SetSeriesAudioLanguage', args: { metaId, audioLanguage } }
             });
-            setPicked({ metaId, from: seriesAudioLanguage, lang: audioLanguage });
+            pickSeriesAudioLanguage(metaId, seriesAudioLanguage, audioLanguage);
         }
     }, [core, profile.settings, metaId, seriesLanguage, seriesAudioLanguage]);
 
@@ -549,7 +554,7 @@ const CuratedStreams = ({ streams, metaId = null, titleName = null, seriesAudioL
         const byLabel = (a: string, b: string) => languages.label(a).localeCompare(languages.label(b));
         // Normalize through toCode so detected/current codes always dedupe against
         // the catalog's canonical ISO 639-2 codes ('deu' and 'ger' are one row).
-        const named = [...new Set(availableLanguages(streams, titleName).map((code: string) => languages.toCode(code)))].sort(byLabel);
+        const named = [...new Set(availableLanguages(streams, titleName, episodeName).map((code: string) => languages.toCode(code)))].sort(byLabel);
         // Dedupe the catalog against the top group by code AND by VISUAL IDENTITY
         // (label + flag), so a language never appears twice across the two groups
         // whichever spelling of its code either side arrived with ('deu'/'ger' are
@@ -573,7 +578,7 @@ const CuratedStreams = ({ streams, metaId = null, titleName = null, seriesAudioL
         }
         rest.sort(byLabel);
         return { inStreams: [ORIGINAL, ...named], rest };
-    }, [streams, titleName]);
+    }, [streams, titleName, episodeName]);
 
     // The colour store's records for these streams (measured, probed, read
     // in an info window). Answers that arrive while the pointer is over the
@@ -598,9 +603,15 @@ const CuratedStreams = ({ streams, metaId = null, titleName = null, seriesAudioL
     // episode speaks for its season pack), and the title's audio context.
     const torrentAudio = useTorrentAudio(streams, serverUrl);
     const audio = React.useMemo(
-        () => audioContext({ want, metaId, titleName, streams, torrentAudio }),
-        [want, metaId, titleName, streams, torrentAudio],
+        () => audioContext({ want, metaId, titleName, episodeName, streams, torrentAudio }),
+        [want, metaId, titleName, episodeName, streams, torrentAudio],
     );
+    // The original language decided over all these releases, for the
+    // player, which sees only the stream it plays (common/titleOriginalAudio).
+    const titleOriginal = titleOriginalOf(audio);
+    React.useEffect(() => {
+        if (metaId !== null && streams.length > 0) rememberTitleOriginal(metaId, titleOriginal);
+    }, [metaId, titleOriginal, streams.length > 0]);
 
     const curated = React.useMemo(() => curateStreams(streams, audio, colourOf, watching), [streams, audio, colourOf, watching]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, audio, onDevice), [curated, preset, screen, audio, onDevice]);
