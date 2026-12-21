@@ -234,3 +234,92 @@ describe('fansub naming, not a site tag or a year', () => {
         expect(anime('  [Judas] Frieren - 105v2 (1080p).mkv')).toBe(true);
     });
 });
+
+// The second review (findings A, B, D, E, G, H).
+describe('review 2 A: each "Lang Sub" pair keeps its own language', () => {
+    test.each([
+        ['Frieren S01E05 1080p WEB Eng Sub Ita Sub', ['eng', 'ita']],
+        ['Frieren - 05 [ENG SUB][SPA SUB] 1080p', ['eng', 'spa']],
+        ['Frieren S01E05 English Subtitles Spanish Subtitles 1080p', ['eng', 'spa']],
+        ['Frieren S01E05 1080p ENG-SUB SPA-SUB', ['eng', 'spa']],
+        ['Frieren S01E05 1080p Eng Sub, Spa Sub, Por Sub', ['eng', 'por', 'spa']],
+        ['Movie.2023.1080p.WEB.Eng.Subs.Fre.Subs', ['eng', 'fra']],
+    ])('%s: subtitles only, no audio', (release, subs) => {
+        expect(read(release, {}, 'Frieren')).toMatchObject({ named: [], subs });
+    });
+    test('a language before a Dub word is the dub, not the previous subtitle word\'s', () => {
+        expect(read('Show S01E05 1080p Eng Sub Ita Dub', {}, 'Show')).toMatchObject({ named: ['ita'], subs: ['eng'], dub: true });
+    });
+    test('a subtitle word with its own languages after it leaves the run before it alone', () => {
+        expect(read('Film.2020.Sub.ITA.Sub.ENG.1080p', {}, 'Film')).toMatchObject({ named: [], subs: ['eng', 'ita'] });
+        expect(read('Film.2020.ITA.ENG.Sub.ITA.ENG.1080p', {}, 'Film')).toMatchObject({ named: ['eng', 'ita'], subs: ['eng', 'ita'] });
+        expect(read('Movie.2023.ENG.SUB.ITA.1080p', {}, 'Movie')).toMatchObject({ named: ['eng'], subs: ['ita'] });
+    });
+});
+
+describe('review 2 B: a bare Dub in another script is not English', () => {
+    const rutorName = 'Оппенгеймер / Oppenheimer (2023) BDRip 1080p | Dub | Лицензия';
+    test('Cyrillic on a tracker that is not Russian: a dub, language unknown', () => {
+        expect(read(rutorName, {}, 'Oppenheimer')).toMatchObject({ named: [], dub: true });
+    });
+    test('Rutor and RuTracker write a bare Dub for the Russian dub', () => {
+        expect(read(rutorName, { provider: 'Rutor' }, 'Oppenheimer')).toMatchObject({ named: ['rus'], dub: true });
+        expect(read('Oppenheimer (2023) BDRip 1080p | Dub', { provider: 'RuTracker' }, 'Oppenheimer')).toMatchObject({ named: ['rus'], dub: true });
+    });
+    test('Greek or Arabic letters: no language either', () => {
+        expect(read('Οπενχάιμερ / Oppenheimer (2023) 1080p Dub', {}, 'Oppenheimer')).toMatchObject({ named: [], dub: true });
+        expect(read('أوبنهايمر Oppenheimer 2023 1080p Dubbed', {}, 'Oppenheimer')).toMatchObject({ named: [], dub: true });
+    });
+    test('a named language next to the Dub still counts in any script', () => {
+        expect(read('Оппенгеймер / Oppenheimer (2023) 1080p | Dub UKR', {}, 'Oppenheimer')).toMatchObject({ named: ['ukr'], dub: true });
+    });
+});
+
+describe('review 2 D: a name cut to one word by its article is not cut', () => {
+    const parse = (release, names) => [...parseReleaseAudio(torrentio(release), names).named].sort();
+    test('an episode "The Italian" leaves an Italian Dub tag', () => {
+        expect(parse('Show S01E05 1080p Italian Dub', ['Show', 'The Italian'])).toEqual(['ita']);
+    });
+    test('a title "The English" leaves the English of a dual release', () => {
+        expect(parse('The.English.S01E01.1080p.Hindi.English.Dual.Audio', ['The English'])).toEqual(['eng', 'hin']);
+    });
+    test('a title "El Latino" leaves a LATINO tag', () => {
+        expect(parse('El.Latino.2020.1080p.WEB.LATINO', ['El Latino'])).toEqual(['spa']);
+    });
+});
+
+describe('review 2 E: lowercase codes that are words elsewhere stay prose', () => {
+    test.each([
+        ['Movie 2023 1080p ik heb de film gezien'],
+        ['Movie 2023 1080p hin und zurück'],
+        ['Movie 2023 1080p a kor filmje'],
+    ])('%s', (release) => {
+        expect(read(release, {}, 'Movie').named).toEqual([]);
+    });
+    test('the capitalised codes still are tags', () => {
+        expect(read('Movie.2023.HEB.HIN.KOR.1080p', {}, 'Movie').named).toEqual(['heb', 'hin', 'kor']);
+    });
+});
+
+describe('review 2 G: a dotted group name is a fansub group, a real domain a site', () => {
+    const anime = (release) => parseReleaseAudio(torrentio(release), null).anime;
+    test('dotted group names', () => {
+        expect(anime('[Some.Group] Show - 05 [1080p]')).toBe(true);
+        expect(anime('[Anime.Time] Show - 12 (1080p)')).toBe(true);
+    });
+    test('site tags', () => {
+        expect(anime('[ OxTorrent.sbs ] Some Show - 05')).toBe(false);
+        expect(anime('[ www.Torrent9.ph ] Movie - 1080p')).toBe(false);
+        expect(anime('[ Cpasbien.to ] Show - 05 VOSTFR')).toBe(false);
+    });
+});
+
+describe('review 2 H: the end of a long description is still read', () => {
+    const files = Array.from({ length: 80 }, (_, i) => `Show.S01E${String(i + 1).padStart(2, '0')}.1080p.WEB.H264-GRP.mkv`).join('\n');
+    test('a flag line after a long file list', () => {
+        expect(read(`Show S01 1080p WEB\n${files}`, { flags: '🇮🇹' }, 'Show').named).toEqual(['ita']);
+    });
+    test('an anime tracker named after a long file list', () => {
+        expect(parseReleaseAudio(torrentio(`Show S01 1080p\n${files}`, { provider: 'NyaaSi' }), 'Show').anime).toBe(true);
+    });
+});

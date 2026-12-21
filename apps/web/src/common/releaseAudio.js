@@ -19,14 +19,16 @@
 //   CASTELLANO Spanish ones.
 // - A language next to a subtitle word is a SUBTITLE language, not audio:
 //   "SUB ITA", "Subs ENG FRE" (every language after the word), and the one
-//   before it when none follows ("Eng Subs", "English Subtitles"). VOSTFR,
+//   before it when none follows ("Eng Subs", "English Subtitles"; "Eng Sub
+//   Ita Sub" is two such pairs). VOSTFR,
 //   VOST, SUBFRENCH carry no audio language; ESub, MSubs, MultiSubs say
 //   nothing about the audio at all; "Multi-Subs" is not multi audio.
 // - "Dub" / "Dubbed" next to a language is that language's dub ("English
-//   Dub", "Hindi Dubbed", "iTA DUB"); alone it is an English dub (the
-//   English trackers' convention) only when nothing else names a language
-//   (a Russian-flagged "| Dub |" is Russian). It marks the release as NOT
-//   the original.
+//   Dub", "Hindi Dubbed", "iTA DUB"); alone, with nothing else naming a
+//   language (a Russian-flagged "| Dub |" is Russian), it is the Russian
+//   dub on Rutor and RuTracker, an English dub in a name written in Latin
+//   letters only (the English trackers' convention), and no language named
+//   in any other script. It marks the release as NOT the original.
 // - VO, VOST*, "Subbed" are the original version. "Dual Audio" is the
 //   original plus English (anime's convention) unless it lists its
 //   languages ("Dual Audio Hindi-English"). "MULTi" is several languages,
@@ -88,13 +90,14 @@ const LANGUAGE_WORDS = {
 // Three-letter release codes: counted with a capital letter in them (ITA,
 // iTA, Eng), and all lowercase only when the code is no word of its own
 // (LOWERCASE_CODES: "Dub.ukr", "web.rus.eng"; not "por", "spa", "fra",
-// "tel", "pol", which prose and other languages use).
+// "tel", "pol", "heb", "hin", "kor", which prose and other languages use:
+// Dutch "ik heb", German "hin und zurück", Hungarian "kor").
 const LANGUAGE_CODES = {
     eng: 'eng', ita: 'ita', ger: 'deu', fre: 'fra', fra: 'fra', spa: 'spa', esp: 'spa',
     rus: 'rus', kor: 'kor', jap: 'jpn', jpn: 'jpn', por: 'por', heb: 'heb', hin: 'hin',
     chi: 'zho', tur: 'tur', ukr: 'ukr', pol: 'pol', ara: 'ara', tam: 'tam', tel: 'tel',
 };
-const LOWERCASE_CODES = new Set(['eng', 'ita', 'ger', 'rus', 'ukr', 'kor', 'jpn', 'heb', 'hin']);
+const LOWERCASE_CODES = new Set(['eng', 'ita', 'ger', 'rus', 'ukr', 'jpn']);
 
 // Words that make the language next to them a subtitle language.
 const SUBTITLE_WORDS = new Set([
@@ -122,20 +125,30 @@ const ANIME_TRACKERS = new Set([
     'nyaasi', 'nyaa', 'nyaapantsu', 'tokyotosho', 'anidex', 'animetosho', 'anirena',
     'horriblesubs', 'subsplease', 'erairaws',
 ]);
+// Trackers whose bare "Dub" is the Russian dub (bareDubLang).
+const RUSSIAN_TRACKERS = new Set(['rutor', 'rutracker']);
+// A letter of any script but Latin.
+const OTHER_SCRIPT = /[^\P{L}\p{Script=Latin}]/u;
 // Fansub naming: a line "[Group] Title - 05 ...", and the CRC32 tag
 // "[1A2B3C4D]". Read one line at a time with no multiline anchors (a
 // `^\s*` under the m flag rescans every following newline: quadratic on a
 // description of blank lines). A group with a domain in it is a site's tag
-// ("[ Torrent911.com ]", "[YTS.MX]"), and a 19xx/20xx after " - " is a
-// year ("Oppenheimer - 2023"), not an episode.
+// ("[ Torrent911.com ]", "[YTS.MX]", "[ OxTorrent.sbs ]"): a top-level
+// domain those sites use, so a dotted group name ("[Some.Group]") is still
+// a group. A 19xx/20xx after " - " is a year ("Movie - 2023"), not an
+// episode: no numbered fansub series is near episode 1900 (Detective Conan
+// and One Piece, the longest, are under 1300 in 2026).
 const FANSUB_LINE = /^\[([^\]]+)\](.*)$/;
 const FANSUB_NUMBER = /\s-\s(\d{1,4})(?:v\d)?\b/g;
-const SITE_TAG = /\.[a-z]{2,}\b|\bwww\b/i;
+const SITE_TAG = /\.(?:com|net|org|info|biz|io|co|me|tv|cc|to|ws|mx|ph|sbs|gg|vc|re|fm|nz|ch|si|se|is|ag|li|lol|xyz|top|site|club|pw|ru|fr|eu|uk|de|it|es|pt|br|in|am|la|ms|cx|sx|unblocked)(?![a-z])|\bwww\b/i;
 const YEAR = /^(19|20)\d\d$/;
 const CRC32_TAG = /\[[0-9A-F]{8}\]/i;
 // Each part of the text read is cut to this many characters: release names
-// and Torrentio's descriptions are a few hundred; nothing past this is a tag.
+// and Torrentio's descriptions are a few hundred; nothing past this is a tag
+// except the last lines (the tracker, the flags), so the cut keeps the last
+// TAIL characters and drops the middle (cutPart).
 const MAX_PART = 2048;
+const TAIL = 512;
 
 const tokenize = (text) => text.split(/[^\p{L}\p{N}]+/u).filter((token) => token.length > 0);
 
@@ -144,14 +157,16 @@ const tokenize = (text) => text.split(/[^\p{L}\p{N}]+/u).filter((token) => token
 const ARTICLES = new Set(['the', 'a', 'an', 'le', 'la', 'les', 'l', 'il', 'lo', 'el', 'los', 'las', 'der', 'die', 'das']);
 
 // The word runs to cut for a list of names (the title's, the episode's):
-// each name's words, and the same without a leading article, longest first.
+// each name's words, and the same without a leading article when two words
+// or more remain ("Italian Job"; "The English" would leave "English", the
+// very tag a one-word cut takes, see titleNames), longest first.
 const cutRuns = (names) => {
     const runs = [];
     for (const name of names) {
         const words = tokenize(name).map((word) => word.toLowerCase());
         if (words.length === 0) continue;
         runs.push(words);
-        if (words.length > 1 && ARTICLES.has(words[0])) runs.push(words.slice(1));
+        if (words.length > 2 && ARTICLES.has(words[0])) runs.push(words.slice(1));
     }
     return runs.sort((a, b) => b.length - a.length);
 };
@@ -241,11 +256,32 @@ const isFansubLine = (line) => {
     return false;
 };
 
-const isAnimeRelease = (text, description) => {
-    const provider = /\u2699\uFE0F?\s*([^\n]+)/.exec(description);
-    if (provider && ANIME_TRACKERS.has(provider[1].toLowerCase().replace(/[^a-z0-9]/g, ''))) return true;
-    return text.split('\n').some(isFansubLine) || CRC32_TAG.test(text);
+// The tracker Torrentio names after ⚙️, lowercased to its letters and
+// digits ("Nyaa.si" -> "nyaasi"); null when it names none.
+const providerOf = (description) => {
+    const match = /\u2699\uFE0F?\s*([^\n]+)/.exec(description);
+    return match === null ? null : match[1].toLowerCase().replace(/[^a-z0-9]/g, '');
 };
+
+const isAnimeRelease = (text, provider) => ANIME_TRACKERS.has(provider) ||
+    text.split('\n').some(isFansubLine) || CRC32_TAG.test(text);
+
+// A bare "Dub" (no language named anywhere in the release). Rutor and
+// RuTracker write it for the Russian full dub (their Ukrainian dubs say
+// "Ukr"). Elsewhere it is English (the English trackers' convention) only
+// in a name written in Latin letters alone: a name with Cyrillic, Greek,
+// Arabic or any other script comes from a tracker whose bare "Dub" is its
+// own language, and the script does not say which (Cyrillic is Russian,
+// Ukrainian, Bulgarian, Serbian...), so it names none.
+const bareDubLang = (text, provider) => {
+    if (RUSSIAN_TRACKERS.has(provider)) return 'rus';
+    return OTHER_SCRIPT.test(text) ? null : 'eng';
+};
+
+// One part of the text, at most MAX_PART: its head and its last TAIL
+// characters, where Torrentio puts its tracker and flag lines.
+const cutPart = (part) => (part.length <= MAX_PART ? part :
+    `${part.slice(0, MAX_PART - TAIL)}\n${part.slice(part.length - TAIL)}`);
 
 // The text a stream's audio is read from, each part cut to MAX_PART.
 const releaseText = (stream) => {
@@ -253,7 +289,7 @@ const releaseText = (stream) => {
     const hints = stream.behaviorHints && typeof stream.behaviorHints === 'object' ? stream.behaviorHints : {};
     return [stream.name, stream.description, stream.title, hints.filename]
         .filter((part) => typeof part === 'string' && part.length > 0)
-        .map((part) => part.slice(0, MAX_PART))
+        .map(cutPart)
         .join('\n');
 };
 
@@ -269,6 +305,7 @@ const releaseText = (stream) => {
  */
 const parseReleaseAudio = (stream, names) => {
     const text = releaseText(stream);
+    const provider = providerOf(stream && typeof stream.description === 'string' ? cutPart(stream.description) : '');
     const { flags, langs: flagLangs } = flagsOf(text);
     const items = joinPairs(withoutTitle(tokenize(text), names)).map(classify);
     const named = new Set(flagLangs);
@@ -282,13 +319,22 @@ const parseReleaseAudio = (stream, names) => {
     // A subtitle word takes every language after it ("Sub ITA ENG"); only
     // when none follows does it take the one before ("Eng Subs"), so
     // "ITA.ENG.Sub.ITA.ENG" keeps its audio.
+    // A language right before a Dub word, or before a subtitle word that
+    // has no languages after it, is that word's pair ("Eng Sub Ita Sub",
+    // "Eng Sub Ita Dub") and ends the run of the subtitle word before it.
+    // Read right to left, so each subtitle word's own run is known when the
+    // one before it reaches it.
     const subtitle = new Set();
-    items.forEach((item, i) => {
-        if (item.kind !== 'subWord') return;
+    const runsAfter = new Map();
+    const ownsBefore = (k) => items[k] !== undefined &&
+        (items[k].kind === 'dub' || (items[k].kind === 'subWord' && runsAfter.get(k) === 0));
+    for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].kind !== 'subWord') continue;
         let j = i + 1;
-        for (; isLang(j); j++) subtitle.add(j);
+        for (; isLang(j) && !ownsBefore(j + 1); j++) subtitle.add(j);
+        runsAfter.set(i, j - (i + 1));
         if (j === i + 1 && isLang(i - 1)) subtitle.add(i - 1);
-    });
+    }
     // A dub word that names no language of its own and sits next to none.
     let bareDub = false;
     items.forEach((item, i) => {
@@ -334,15 +380,17 @@ const parseReleaseAudio = (stream, names) => {
                 break;
         }
     });
-    // A bare "Dub" is English (the English trackers' convention) only when
-    // nothing else names the language: a Rutor release flagged Russian with
-    // "| Dub |" is the Russian dub.
-    if (bareDub && named.size === 0) named.add('eng');
+    // A bare "Dub" when nothing else names the language (a Rutor release
+    // flagged Russian with "| Dub |" is the Russian dub): see bareDubLang.
+    if (bareDub && named.size === 0) {
+        const lang = bareDubLang(text, provider);
+        if (lang !== null) named.add(lang);
+    }
     // "Dual Audio" that lists no language: English plus the original.
     if (dual && named.size === 0) named.add('eng');
     // A dual release is one more language than it may list.
     if (dual) multi = multi || named.size < 2;
-    return { flags, named, subs, dub, original, multi, dual, anime: isAnimeRelease(text, typeof stream.description === 'string' ? stream.description.slice(0, MAX_PART) : '') };
+    return { flags, named, subs, dub, original, multi, dual, anime: isAnimeRelease(text, provider) };
 };
 
 /** Every audio language a list of streams names (the picker's "In these streams"). */
