@@ -92,14 +92,14 @@ impl NativePlayer {
     /// Seek to `target` seconds, releasing a read parked on a missing piece
     /// so the seek happens now ([`crate::hole_skip::Seeks`]). Under the
     /// player's seek lock, which the hole skipper holds across a whole look.
+    /// The viewer's seek: it ends a hole skipper's landing in flight.
     fn seek(&self, app: &AppHandle, target: f64) -> Result<(), String> {
         use tauri::Manager;
         let server = app.state::<crate::ServerHandle>().get();
         match self {
             NativePlayer::Mpv(ctrl) => {
                 let mut seeks = ctrl.seeks.lock().unwrap_or_else(|e| e.into_inner());
-                let load = ctrl.load_count.load(std::sync::atomic::Ordering::SeqCst);
-                seeks.seek(&ctrl.mpv, server.as_ref().map(|s| &s.engine), load, target).map(|_| ())
+                seeks.seek(&ctrl.mpv, server.as_ref().map(|s| &s.engine), target).map(|_| ())
             }
         }
     }
@@ -868,10 +868,9 @@ impl Controller {
             // The seek lock spans the new load: a seek or a landing for the
             // previous one is made before it or not at all (it then sees a
             // load it was not decided for).
-            let mut seeks = self.seeks.lock().unwrap_or_else(|e| e.into_inner());
-            let load = self.load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let seeks = self.seeks.lock().unwrap_or_else(|e| e.into_inner());
+            self.load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let entry = self.mpv.command_entry(&["loadfile", &played, "replace"])?;
-            seeks.loaded(load, start);
             drop(seeks);
             self.colour.lock().unwrap_or_else(|e| e.into_inner()).loaded(&played);
             tracing::debug!("mpv loadfile url={url} start={start:?} entry={entry:?} load={load_id:?}");
@@ -1046,7 +1045,7 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
             match received {
                 Some(Ok(event)) => {
                     tracing::info!(
-                        "holes: {}#{}: hole at bytes {}..{} reported; skipping once playback is stuck there",
+                        "holes: {}#{}: hole at bytes {}..{} reported; judged once playback is stuck there",
                         event.info_hash,
                         event.file_idx,
                         event.gap_start,
@@ -1058,7 +1057,7 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
                 Some(Err(RecvError::Closed)) => return,
                 None => {}
             }
-            look(&app, &engine, &runtime, &mut skipper);
+            look(&app, &engine, &mut skipper);
         }
     });
     if let Err(e) = spawned {
@@ -1069,7 +1068,7 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
 /// One look of the skipper at the player ([`crate::hole_skip::look`]), under
 /// the player's seek lock; the viewer is told once playback runs past a
 /// landing.
-fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, runtime: &tokio::runtime::Handle, skipper: &mut crate::hole_skip::Skipper) {
+fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut crate::hole_skip::Skipper) {
     use crate::hole_skip::Looked;
     use std::sync::atomic::Ordering;
     use tauri::Manager;
@@ -1090,7 +1089,7 @@ fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, runtime: &tok
     };
     let mut seeks = ctrl.seeks.lock().unwrap_or_else(|e| e.into_inner());
     let load = ctrl.load_count.load(Ordering::SeqCst);
-    let looked = crate::hole_skip::look(&ctrl.mpv, engine, runtime, &mut seeks, load, skipper);
+    let looked = crate::hole_skip::look(&ctrl.mpv, engine, &mut seeks, load, skipper);
     drop(seeks);
     if let Looked::Skipped { skipped } = looked {
         emit(app, "rillio-hole-skipped", serde_json::json!({ "skippedSeconds": skipped }));

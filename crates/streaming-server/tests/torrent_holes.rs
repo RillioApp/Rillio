@@ -718,61 +718,6 @@ async fn a_park_is_stuck_only_on_its_own_hole_verdict() {
     a.session().stop().await;
 }
 
-/// Review round 4, B1 and B6 (the engine half): a park bypassed as soon as
-/// it parks (the player answered a seek from its cache, out of the data the
-/// read feeds) is never reported, open or stuck, though its verdict comes
-/// due. Counted again with the parks the bypass returned (the player seeked
-/// back into that data), its hole is reported within a few watch ticks and is
-/// open; parks that are not those (a later park of the same reader) are
-/// refused and change nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bypassed_park_is_never_reported_and_counts_again_only_as_itself() {
-    let data: Vec<u8> = payload().iter().map(|b| b ^ 0x5A).collect();
-    let Swarm { a, handle: _handle, ih, b, mut holes, mut player, _cleanup } = swarm("u", "holes-bypass.bin", &data).await;
-    let gap = (MISSING * PIECE) as u64..((MISSING + 1) * PIECE) as u64;
-    let mut buf = vec![0u8; PIECE];
-    read_up_to(&mut player, gap.start).await;
-    let (outcome, checks) = tokio::join!(player.read(&mut buf), async {
-        let mut parks = Vec::new();
-        wait_for("the read parks (and is bypassed)", || {
-            parks = a.bypass_player_reads(&ih);
-            !parks.is_empty()
-        })
-        .await;
-        let bypassed_at = Instant::now();
-        let while_bypassed = tokio::time::timeout(verdict_bound() + WATCH_TICK * 3, holes.recv()).await.ok();
-        let open_while = a.player_hole(&ih, 0);
-        // Parks the bypass did not return: the same reader's next park (what
-        // a read that returned and parked again would be).
-        let stale: Vec<_> = parks.iter().map(|p| rillio_streaming_server::holes::ParkId { park: p.park + 1, ..p.clone() }).collect();
-        let refused = a.unbypass_player_reads(&ih, &stale);
-        let back = a.unbypass_player_reads(&ih, &parks);
-        let event = tokio::time::timeout(WATCH_TICK * 5, holes.recv()).await;
-        let open = event.as_ref().ok().and_then(|e| e.as_ref().ok()).and_then(|e| a.open_hole(e.reader, e.at));
-        let stuck = a.player_hole(&ih, 0).map(|h| (h.at, h.gap));
-        let again = a.unbypass_player_reads(&ih, &parks);
-        a.release_player_reads(&ih);
-        (bypassed_at.elapsed(), while_bypassed, open_while, refused, back, event, open, stuck, again)
-    });
-    let (watched, while_bypassed, open_while, refused, back, event, open, stuck, again) = checks;
-    eprintln!(
-        "[bypass] watched {watched:?}: while bypassed {while_bypassed:?}, stuck {open_while:?}; stale parks refused: {}; back: {back}; then {event:?}, open {open:?}, stuck {stuck:?}; unbypass again: {again}; the read {outcome:?}",
-        !refused
-    );
-    assert!(while_bypassed.is_none(), "a bypassed park is never reported: {while_bypassed:?}");
-    assert_eq!(open_while, None, "a bypassed park is never stuck");
-    assert!(!refused, "parks the bypass did not return are refused");
-    assert!(back, "the parks the bypass returned count again");
-    let event = event.expect("reported within a few watch ticks of counting again").unwrap();
-    assert_eq!(event.at, gap.start);
-    assert_eq!(open, Some(gap.clone()), "open once it counts again");
-    assert_eq!(stuck, Some((gap.start, gap.clone())), "stuck once it counts again");
-    assert!(!again, "not bypassed any more: nothing to count again");
-    drop(player);
-    b.session().stop().await;
-    a.session().stop().await;
-}
-
 /// A park abandoned before its verdict (the viewer seeked away and back)
 /// never lends its search round to the next park on the same piece. The
 /// second park comes inside MIN_SEARCH_INTERVAL, so it cannot search at once,

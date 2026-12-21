@@ -49,11 +49,7 @@
 //!    [`HoleEvent`] names the gap at the start of each run of hole verdicts,
 //!    and [`crate::Engine::open_hole`] answers whether
 //!    it is still one now. The embedder moves the player past it only when
-//!    playback is actually stuck there; a read the embedder marked bypassed
-//!    (its player answered a seek from its cache into data the read does not
-//!    feed, [`crate::Engine::bypass_player_reads`]) is not where playback
-//!    waits, and its hole is never reported or open until the player seeks
-//!    back into its data ([`crate::Engine::unbypass_player_reads`]). Where a
+//!    playback is actually stuck there. Where a
 //!    landing past a hole is stuck, [`crate::Engine::player_hole`] answers
 //!    from the park's own verdict only. A piece some peer has (however slow
 //!    or choked) is never a hole, nor is anything while no peer with known
@@ -315,25 +311,6 @@ struct ParkFlags {
     /// The gap, as file offsets, while the latest verdict on this park is a
     /// hole.
     hole: Option<Range<u64>>,
-    /// Playback no longer waits on this read: the player answered a seek
-    /// from its cache, into data this read does not feed
-    /// ([`HoleHub::bypass_player_reads`]). Never reported or skipped as a
-    /// hole; still released by a seek. Ends with the park, or when the
-    /// player seeks back into the data it feeds
-    /// ([`HoleHub::unbypass_player_reads`]).
-    bypassed: bool,
-    /// How many parks the reader has had: the current one's number while it
-    /// is parked (a [`ParkId`]). Never reset.
-    parks: u64,
-}
-
-/// One park of one player reader: which read a bypass marked, so that only
-/// that same park (not a later one of the same reader) is ever unmarked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParkId {
-    pub reader: u64,
-    /// The reader's park count at that park.
-    pub park: u64,
 }
 
 /// A player read parked on a gap its own latest verdict calls a hole.
@@ -402,7 +379,6 @@ impl Drop for Unparked {
         park.hold_until = None;
         park.release_wanted = false;
         park.hole = None;
-        park.bypassed = false;
     }
 }
 
@@ -474,63 +450,17 @@ impl HoleHub {
     pub(crate) fn open_hole(&self, reader: u64, at: u64) -> Option<Range<u64>> {
         let slot = Arc::clone(self.readers.lock().unwrap_or_else(|e| e.into_inner()).get(&reader)?);
         let park = slot.park();
-        if park.at != Some(at) || park.bypassed {
+        if park.at != Some(at) {
             return None;
         }
         park.hole.clone()
     }
 
-    /// The player answered a seek from its cache into data its parked read
-    /// of `info_hash` does not feed (review round 3, F1: a seek back into an
-    /// older cached range). Playback then stalls at the end of that range,
-    /// not at the parked read, so the read's hole must not be skipped from
-    /// there: every parked player read of the torrent is marked bypassed
-    /// until it returns (or [`Self::unbypass_player_reads`]). Returns the
-    /// parks marked.
-    pub(crate) fn bypass_player_reads(&self, info_hash: &str) -> Vec<ParkId> {
-        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-        let mut bypassed = Vec::new();
-        for (&reader, slot) in readers.iter().filter(|(_, s)| s.role == Role::Player && s.info_hash == info_hash) {
-            let mut park = slot.park();
-            if let Some(at) = park.at {
-                park.bypassed = true;
-                park.hole = None;
-                bypassed.push(ParkId { reader, park: park.parks });
-                tracing::info!("holes {info_hash}: playback left the player's read parked at byte {at} (a seek answered from the cache); its hole is not skipped");
-            }
-        }
-        bypassed
-    }
-
-    /// The player seeked back, from its cache, into the data the reads of
-    /// `parks` feed (review round 4, B6): playback waits on them again, so
-    /// they are unmarked, but only if every one of them is still that same
-    /// park, still bypassed. Otherwise nothing changes and the answer is
-    /// false: a read that returned since may have been followed by one that
-    /// feeds other data.
-    pub(crate) fn unbypass_player_reads(&self, info_hash: &str, parks: &[ParkId]) -> bool {
-        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-        let slots: Option<Vec<&Arc<Slot>>> = parks
-            .iter()
-            .map(|id| {
-                let slot = readers.get(&id.reader).filter(|s| s.role == Role::Player && s.info_hash == info_hash)?;
-                let park = slot.park();
-                (park.at.is_some() && park.parks == id.park && park.bypassed).then_some(slot)
-            })
-            .collect();
-        let Some(slots) = slots.filter(|s| !s.is_empty()) else { return false };
-        for slot in slots {
-            slot.park().bypassed = false;
-        }
-        tracing::info!("holes {info_hash}: playback is back in the data of {} bypassed player read(s); their holes count again", parks.len());
-        true
-    }
-
     /// Where the player's read of `info_hash`'s file `file_idx` is parked,
     /// and on which gap, while that park's own latest verdict is a hole
     /// (review round 4, B3: never on a picture alone; the verdict holds for
-    /// a peer still to try, a search still settling, and "no peers"). Never a
-    /// bypassed read. The newest such reader when there are several.
+    /// a peer still to try, a search still settling, and "no peers"). The
+    /// newest such reader when there are several.
     pub(crate) fn player_hole(&self, info_hash: &str, file_idx: usize) -> Option<ParkedHole> {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         readers
@@ -538,7 +468,7 @@ impl HoleHub {
             .filter(|(_, s)| s.role == Role::Player && s.info_hash == info_hash && s.file_idx == file_idx)
             .filter_map(|(&reader, slot)| {
                 let park = slot.park();
-                let gap = park.hole.clone().filter(|_| !park.bypassed)?;
+                let gap = park.hole.clone()?;
                 Some((reader, ParkedHole { at: park.at?, gap }))
             })
             .max_by_key(|(reader, _)| *reader)
@@ -783,7 +713,6 @@ impl PlayerReader {
             return Ok(self.got(read?));
         }
         let _unparked = Unparked(Arc::clone(&self.slot));
-        self.slot.park().parks += 1;
         loop {
             let piece = self.geometry.piece_at(self.pos);
             let release_due;
@@ -844,21 +773,11 @@ impl PlayerReader {
             }
             _ => None,
         };
-        let bypassed = {
-            let mut flags = self.slot.park();
-            flags.hole = hole.clone().filter(|_| !flags.bypassed);
-            flags.bypassed
-        };
+        self.slot.park().hole = hole.clone();
         let Some((Look { judgement, report }, live_peers)) = verdict else {
             return;
         };
         let park = self.park.as_mut().expect("a parked read has a park");
-        if bypassed {
-            // Not reported while bypassed, so the first hole verdict once
-            // playback is back on this read is reported (review round 4,
-            // B6).
-            park.reported = false;
-        }
         match judgement {
             Judgement::Wait => {}
             Judgement::Search => self.hub.search(&self.handle, &info_hash),
@@ -875,8 +794,7 @@ impl PlayerReader {
                 }
             }
             Judgement::Hole { gap } => {
-                // A bypassed read's hole is not where playback waits.
-                if !report || bypassed {
+                if !report {
                     return;
                 }
                 let bytes = hole.expect("a hole verdict has a gap");
