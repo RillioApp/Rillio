@@ -289,6 +289,7 @@ const MetaDetails = () => {
                                         metaId={metaPath?.id ?? streamPath.id}
                                         videoId={streamPath.id}
                                         metaName={metaDetails.metaItem?.content.type === 'Ready' ? (metaDetails.metaItem.content.content as MetaItemMetaDetails).name : null}
+                                        seriesAudioLanguage={metaDetails.metaItem?.content.type === 'Ready' ? (metaDetails.metaItem.content.content as MetaItemMetaDetails).seriesAudioLanguage ?? null : null}
                                         metaTransportUrl={metaDetails.metaItem?.addon?.transportUrl ?? null}
                                         libraryItem={metaDetails.libraryItem}
                                         lastStream={metaDetails.lastStream ?? null}

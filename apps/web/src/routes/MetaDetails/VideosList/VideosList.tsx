@@ -98,6 +98,8 @@ const VideosList = ({ className, metaItem, libraryItem, season, seasonOnSelect, 
     const meta = metaItem && metaItem.content.type === 'Ready' ? metaItem.content.content : null;
     const preloadOf = useEpisodePreload({
         metaItem: meta,
+        // The audio language chosen in this title (core series_choices).
+        seriesAudioLanguage: typeof meta?.seriesAudioLanguage === 'string' ? meta.seriesAudioLanguage : null,
         metaTransportUrl: typeof metaItem?.addon?.transportUrl === 'string' ? metaItem.addon.transportUrl : null,
         type: typeof meta?.type === 'string' ? meta.type : null,
         videos: videosForSeason,

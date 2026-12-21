@@ -50,6 +50,9 @@ type Props = {
     // The title's name and the addon that served its meta: a cached torrent
     // with no record of this title still plays as a catalog play would.
     metaName?: string | null;
+    // The audio language chosen in this title (core series_choices): the
+    // streams' ranking wants it before the Audio language setting.
+    seriesAudioLanguage?: string | null;
     metaTransportUrl?: string | null;
     libraryItem?: any;
     // The stream this title was last played from (the core's lastStream):
@@ -62,7 +65,7 @@ type Props = {
     onEpisodeSearch?: (season: number, episode: number) => void;
 };
 
-const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTransportUrl, libraryItem, lastStream, routeVideoId = null, onEpisodeSearch, ...props }: Props) => {
+const StreamsList = ({ className, video, type, metaId, videoId, metaName, seriesAudioLanguage = null, metaTransportUrl, libraryItem, lastStream, routeVideoId = null, onEpisodeSearch, ...props }: Props) => {
     const { t } = useTranslation();
     const platform = usePlatform();
     const profile = useProfile();
@@ -335,6 +338,9 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                                 <div className="mt-4 flex flex-1 flex-col self-stretch overflow-y-auto" ref={streamsContainerRef}>
                                     <CuratedStreams
                                         streams={filteredStreams}
+                                        metaId={metaId ?? null}
+                                        titleName={metaName ?? null}
+                                        seriesAudioLanguage={seriesAudioLanguage}
                                         watching={watching}
                                         autoPick={autoPick}
                                         autoPickPreset={autoPickPreset}
