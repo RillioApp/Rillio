@@ -303,16 +303,18 @@ const entriesToList = (entries, metaId, streams, filesByHash) =>
 
 /**
  * The ranking Watch does on the streams page (CuratedStreams'
- * autoPickStream call), with its inputs: the wanted language, the
- * remembered colours, the remembered stream (watchingFor), the preference's
- * preset, the screen, and what is on this device for these streams
- * (onDeviceOf(streams): episodeOnDevice).
+ * autoPickStream call), with its inputs: the audio context (`audioOf`:
+ * common/streamAudio audioContext for these streams, so the title's anime
+ * presumption reads the streams the ranking ranks), the remembered colours,
+ * the remembered stream (watchingFor), the preference's preset, the screen,
+ * and what is on this device for these streams (onDeviceOf(streams):
+ * episodeOnDevice).
  */
-const watchRanker = ({ lang, colourOf, watching, preset, screen, onDeviceOf }) => (streams) => {
+const watchRanker = ({ audioOf, colourOf, watching, preset, screen, onDeviceOf }) => (streams) => {
     const cached = onDeviceOf(streams);
     return autoPickStream({
         streams,
-        lang,
+        audio: audioOf(streams),
         colourOf,
         watching,
         preset,

@@ -5,6 +5,8 @@
 const { nextProbe, heldColours } = require('../src/routes/MetaDetails/StreamsList/colourProbing');
 const { curateStreams, recommendStream, probeCandidates, PROBES_PER_TITLE } = require('../src/routes/MetaDetails/StreamsList/streamQuality');
 const { colourKey } = require('../src/common/colourKind');
+const { audioContext } = require('../src/common/streamAudio');
+const ENG = audioContext({ want: { lang: 'eng', original: false } });
 
 const ih = (n) => String(n).repeat(40).slice(0, 40);
 const torrent = (n, description) => ({ infoHash: ih(n), fileIdx: 0, name: 'Torrentio', description });
@@ -17,14 +19,14 @@ const STREAMS = [
 const SDR_SCREEN = { hdr: false, resolutionHeight: 2160 };
 
 const picksWith = (colours) => {
-    const curated = curateStreams(STREAMS, 'eng', (s) => colours[colourKey(s)]);
+    const curated = curateStreams(STREAMS, ENG, (s) => colours[colourKey(s)]);
     return curated.picks.map((p) => `${p.tierKey}:${p.entry.stream.infoHash[0]}`);
 };
 
 describe('nextProbe', () => {
     it('takes the first candidate not asked about, while the budget lasts', () => {
-        const curated = curateStreams(STREAMS, 'eng');
-        const rec = recommendStream(curated, 'auto', SDR_SCREEN, 'eng');
+        const curated = curateStreams(STREAMS, ENG);
+        const rec = recommendStream(curated, 'auto', SDR_SCREEN, ENG);
         const candidates = probeCandidates(curated, rec, PROBES_PER_TITLE);
         const attempted = new Set();
         const first = nextProbe(candidates, attempted, 0, PROBES_PER_TITLE);
