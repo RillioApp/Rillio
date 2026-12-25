@@ -254,6 +254,41 @@ pub(crate) async fn colour_lookup(State(engine): State<Engine>, Json(body): Json
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ColourAudioBody {
+    info_hashes: Vec<String>,
+}
+
+/// `POST /colour/audio` - the audio track languages of every file of these
+/// torrents the colour store has facts for (played, or read by the stream
+/// info window or a probe): `{ "<infohash>": [["jpn", null], ["jpn", "eng"]] }`,
+/// one list per remembered file, a track without a language tag as null.
+/// The stream picker's evidence for a pack file never read itself
+/// (ColourStore::torrent_audio). POST for the same reason as the lookup.
+///
+/// 400 for a malformed infohash or more than the store can hold; 500 with
+/// the reason when the store could not be read.
+pub(crate) async fn colour_audio(State(engine): State<Engine>, Json(body): Json<ColourAudioBody>) -> Response {
+    if body.info_hashes.len() > crate::colour::MAX_ENTRIES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("at most {} infohashes per lookup", crate::colour::MAX_ENTRIES) })),
+        )
+            .into_response();
+    }
+    if let Some(bad) = body.info_hashes.iter().find(|ih| crate::colour::key(ih, 0).is_none()) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("not a torrent infohash: {bad:?}") })))
+            .into_response();
+    }
+    match engine.colour().torrent_audio(&body.info_hashes) {
+        Ok(found) => Json(found).into_response(),
+        Err(reason) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": reason }))).into_response()
+        }
+    }
+}
+
 /// `GET /cache/list` - every torrent the engine manages (the session persists
 /// across restarts, so this is the whole cache), biggest first.
 pub(crate) async fn list(State(engine): State<Engine>) -> Json<Vec<CacheEntry>> {

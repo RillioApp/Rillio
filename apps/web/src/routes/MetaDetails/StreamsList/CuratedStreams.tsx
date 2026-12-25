@@ -9,16 +9,21 @@
  * grid. View-layer rebuilt on the foundation kit (ToggleGroup preset, Popover +
  * Command language combobox, kit Button, Tooltip on the download affordance) and
  * Tailwind tokens; every parser / recommender in streamQuality.js is reused
- * verbatim, as are useScreenCapability / useCacheDownload / the subtitlesLanguage
- * (UpdateSettings) binding. No card chrome: transparent tiles, hover reveal.
+ * verbatim, as are useScreenCapability / useCacheDownload. The language
+ * picker is the AUDIO language (common/wantedStreamAudio). No card chrome:
+ * transparent tiles, hover reveal.
  */
 
 import React from 'react';
-import { ChevronDown, Play, Download, RefreshCw, LayoutGrid } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { ChevronDown, Play, Download, RefreshCw, LayoutGrid, Check } from 'lucide-react';
 import { useCore } from 'rillio/core';
 import { useProfile, languages } from 'rillio/common';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
-import { wantedStreamLanguage } from 'rillio/common/wantedStreamLanguage';
+import {
+    ORIGINAL, UNDETERMINED, audioContext, defaultSubtitlesLanguage, shownAudio, wantedStreamAudio,
+    useSeriesAudioLanguage, pickSeriesAudioLanguage, titleOriginalOf, useRememberedTitleOriginal,
+} from 'rillio/common/wantedStreamAudio';
 import useCacheDownload from 'rillio/common/useCacheDownload';
 import { cn } from 'rillio/components/ui/cn';
 import { Button } from 'rillio/components/ui/button';
@@ -31,7 +36,7 @@ import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
 import { curateStreams, recommendStream, autoPickStream, rankingComparator, onDeviceShare, keptOnDevice, probeCandidates, PROBES_PER_TITLE, flagFor, availableLanguages, formatSize } from './streamQuality';
 import type { CachedStream } from './useCachedStreams';
 import { StreamInfoButton } from './StreamInfo';
-import { useRememberedColours, useProbingEnabled, useColourProbes, type Colours, type ColourRecord } from './useStreamColours';
+import { useRememberedColours, useProbingEnabled, useColourProbes, useTorrentAudio, type Colours, type ColourRecord } from './useStreamColours';
 
 const { colourKey, colourLabel } = require('rillio/common/colourKind') as {
     colourKey: (stream: any) => string | null,
@@ -103,7 +108,40 @@ const providerOf = (stream: any) => {
 
 const playHref = (stream: any) => (stream.deepLinks ? stream.deepLinks.player : null);
 
-// Searchable pill combobox for the wanted audio/subtitles language. Radix Popover
+// A picker value's label and glyph: a language, or Original (the title's
+// own language, dubs ranked lower).
+const useLanguageLabel = () => {
+    const { t } = useTranslation();
+    return React.useCallback((code: string) => (code === ORIGINAL ? t('AUDIO_LANGUAGE_ORIGINAL') : languages.label(code)), [t]);
+};
+const glyphFor = (code: string) => (code === ORIGINAL ? '\u{1F3AC}' : flagFor(code) || '\u{1F310}');
+
+// What the stream's audio is, subtly: the languages a played file confirmed
+// (with a check), else the ones its name says (guessed), with the source in
+// the tooltip. Nothing when neither says anything.
+const AudioBadge = ({ audio }: { audio: any }) => {
+    const { t } = useTranslation();
+    const shown = shownAudio(audio);
+    if (shown === null) return null;
+    const names = shown.langs.map((code) => languages.label(code)).join(', ');
+    const tip = shown.source === 'file' ?
+        t('STREAM_AUDIO_CONFIRMED_FILE', { languages: names })
+        : shown.source === 'torrent' ?
+            t('STREAM_AUDIO_CONFIRMED_TORRENT', { languages: names })
+            :
+            t('STREAM_AUDIO_GUESSED', { languages: names });
+    const confirmed = shown.source !== 'name';
+    return (
+        <Tooltip label={tip}>
+            <span className={cn('inline-flex items-center gap-0.5 rounded-full tracking-tight', confirmed && 'bg-white/5 px-1.5 text-fg-muted')}>
+                {confirmed ? <Check className="size-3 text-accent" /> : null}
+                {shown.langs.slice(0, 4).map((code) => flagFor(code) || code.toUpperCase()).join(' ')}
+            </span>
+        </Tooltip>
+    );
+};
+
+// Searchable pill combobox for the wanted audio language. Radix Popover
 // portals to body (no more hand-rolled position:fixed anchoring inside the
 // overflow-clip streams panel).
 //
@@ -114,27 +152,32 @@ const playHref = (stream: any) => (stream.deepLinks ? stream.deepLinks.player : 
 // the app's other cmdk consumers, the search palette and the nav SearchBar, already
 // own their filtering for their own reasons; this one now matches them, so the list
 // on screen is just an array we filtered, with no registration/scoring in between.
-const LanguageRow = ({ code, selected, onSelect, onDone }: { code: string; selected: boolean; onSelect: (code: string) => void; onDone: () => void }) => (
-    <CommandItem
-        value={`${languages.label(code)} ${code}`}
-        onSelect={() => { onSelect(code); onDone(); }}
-        className={cn(selected && 'text-accent')}
-    >
-        <span>{flagFor(code) || '🌐'}</span>
-        <span className="truncate">{languages.label(code)}</span>
-        {selected ? <span className="ml-auto size-2 shrink-0 rounded-full bg-accent" /> : null}
-    </CommandItem>
-);
+const LanguageRow = ({ code, selected, onSelect, onDone }: { code: string; selected: boolean; onSelect: (code: string) => void; onDone: () => void }) => {
+    const labelOf = useLanguageLabel();
+    return (
+        <CommandItem
+            value={`${labelOf(code)} ${code}`}
+            onSelect={() => { onSelect(code); onDone(); }}
+            className={cn(selected && 'text-accent')}
+        >
+            <span>{glyphFor(code)}</span>
+            <span className="truncate">{labelOf(code)}</span>
+            {selected ? <span className="ml-auto size-2 shrink-0 rounded-full bg-accent" /> : null}
+        </CommandItem>
+    );
+};
 
 type LanguageOptions = {
-    // Languages actually detected across this title's streams - the useful answer
-    // to "what can I get for THIS title", surfaced as their own group on top.
+    // Original, then the audio languages these streams' names carry: the
+    // useful answer to "what can I get for THIS title", on top.
     inStreams: string[];
     // The rest of the full ISO-639 catalog, searchable below.
     rest: string[];
 };
 
 const LanguagePicker = ({ value, options, onSelect }: { value: string; options: LanguageOptions; onSelect: (code: string) => void }) => {
+    const { t } = useTranslation();
+    const labelOf = useLanguageLabel();
     const [open, setOpen] = React.useState(false);
     const [search, setSearch] = React.useState('');
 
@@ -143,9 +186,9 @@ const LanguagePicker = ({ value, options, onSelect }: { value: string; options: 
         if (needle.length === 0) {
             return options;
         }
-        const match = (code: string) => `${languages.label(code)} ${code}`.toLowerCase().includes(needle);
+        const match = (code: string) => `${labelOf(code)} ${code}`.toLowerCase().includes(needle);
         return { inStreams: options.inStreams.filter(match), rest: options.rest.filter(match) };
-    }, [options, search]);
+    }, [options, search, labelOf]);
 
     // A stale query must not greet the next open with a filtered (or empty) list.
     const onOpenChange = React.useCallback((next: boolean) => {
@@ -160,11 +203,11 @@ const LanguagePicker = ({ value, options, onSelect }: { value: string; options: 
             <PopoverTrigger asChild>
                 <Button
                     variant="ghost"
-                    title="Preferred language"
+                    title={t('AUDIO_LANGUAGE_PICKER')}
                     className="h-7 gap-1.5 bg-white/5 px-2.5 text-xs font-medium text-fg-muted hover:bg-white/10 hover:text-fg"
                 >
-                    <span>{flagFor(value) || '🌐'}</span>
-                    {languages.label(value)}
+                    <span>{glyphFor(value)}</span>
+                    {labelOf(value)}
                     <ChevronDown className={cn('size-3 transition-transform', open && 'rotate-180')} />
                 </Button>
             </PopoverTrigger>
@@ -173,19 +216,19 @@ const LanguagePicker = ({ value, options, onSelect }: { value: string; options: 
                     <CommandInput
                         value={search}
                         onValueChange={setSearch}
-                        placeholder="Search language"
+                        placeholder={t('AUDIO_LANGUAGE_SEARCH')}
                         className="h-9"
                     />
                     <CommandList className="max-h-64">
                         {
                             shown.inStreams.length === 0 && shown.rest.length === 0 ?
-                                <div className="py-6 text-center text-sm text-fg-subtle">No language</div>
+                                <div className="py-6 text-center text-sm text-fg-subtle">{t('AUDIO_LANGUAGE_NONE')}</div>
                                 :
                                 null
                         }
                         {
                             shown.inStreams.length > 0 ?
-                                <CommandGroup heading="In these streams">
+                                <CommandGroup heading={t('AUDIO_LANGUAGE_IN_STREAMS')}>
                                     {shown.inStreams.map((code) => (
                                         <LanguageRow key={code} code={code} selected={code === value} onSelect={onSelect} onDone={() => onOpenChange(false)} />
                                     ))}
@@ -195,7 +238,7 @@ const LanguagePicker = ({ value, options, onSelect }: { value: string; options: 
                         }
                         {
                             shown.rest.length > 0 ?
-                                <CommandGroup heading={shown.inStreams.length > 0 ? 'All languages' : undefined}>
+                                <CommandGroup heading={shown.inStreams.length > 0 ? t('AUDIO_LANGUAGE_ALL') : undefined}>
                                     {shown.rest.map((code) => (
                                         <LanguageRow key={code} code={code} selected={code === value} onSelect={onSelect} onDone={() => onOpenChange(false)} />
                                     ))}
@@ -275,7 +318,7 @@ const Tile = ({ label, entry, candidates, highlighted }: { label: string; entry:
             <div className="flex items-center gap-2 text-[11px] tabular-nums text-fg-subtle">
                 {size ? <span>{size}</span> : null}
                 {quality.seeders !== null && quality.seeders !== undefined ? <span>{quality.seeders} seed</span> : null}
-                {quality.flags.length ? <span className="tracking-tight">{quality.flags.slice(0, 4).join(' ')}</span> : null}
+                <AudioBadge audio={quality.audio} />
             </div>
         </Button>
     );
@@ -308,7 +351,7 @@ const StreamCard = ({ entry }: { entry: any }) => {
             <div className="flex items-center gap-2 text-[11px] tabular-nums text-fg-subtle">
                 {size ? <span>{size}</span> : null}
                 {quality.seeders !== null && quality.seeders !== undefined ? <span>{quality.seeders} seed</span> : null}
-                {quality.flags.length ? <span className="tracking-tight">{quality.flags.slice(0, 4).join(' ')}</span> : null}
+                <AudioBadge audio={quality.audio} />
             </div>
         </Button>
     );
@@ -404,8 +447,24 @@ const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
     }, [autoPick, bestKey, recheck]);
 };
 
-const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
+const CuratedStreams = ({ streams, addonsLoading, addonsFailed, allAddons, metaId = null, videoId = null, titleName = null, episodeName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
     streams: any[];
+    // How many addons are still loading, and whether `streams` is every
+    // addon's (no addon filter): whether these are the title's full set.
+    addonsLoading: number;
+    // How many addons failed (an answer without streams is no failure).
+    addonsFailed: number;
+    allAddons: boolean;
+    // The title: its id (an anime catalog's says the audio is Japanese), its
+    // name and the episode's (their words in a release name are not language
+    // tags) and the audio language chosen in it (core series_choices; "und"
+    // or null: none).
+    metaId?: string | null;
+    // The video these streams are for (an episode's; a movie's may be null).
+    videoId?: string | null;
+    titleName?: string | null;
+    episodeName?: string | null;
+    seriesAudioLanguage?: string | null;
     leading?: React.ReactNode;
     // The torrent this title was last played from (the core's lastStream)
     // and the episode on this page: the ranking's continuity term.
@@ -440,34 +499,72 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
     const bySpeed = React.useMemo(() => rankingComparator('speed', { screen, picks: [], onDevice }), [screen, onDevice]);
     const [allOpen, setAllOpen] = React.useState(false);
 
-    // The wanted language IS the core subtitles-language setting (one source of
-    // truth: the player reads the same field to pick the default subtitle track).
-    // Defaults to the interface language until the user picks something.
-    const lang = React.useMemo(() => wantedStreamLanguage(profile.settings), [profile.settings.subtitlesLanguage, profile.settings.interfaceLanguage]);
+    // The wanted AUDIO (common/wantedStreamAudio): the title's remembered
+    // language, else the Audio language setting (a language, or Original).
+    // A pick here is the series' choice from now on (core
+    // SetSeriesAudioLanguage); the meta details model is not re-read when
+    // the core's streams change, so the pick also stands on the page (the
+    // one store the episode list's Preload reads too), for this title,
+    // until the model is read again (useSettledSeriesAudioPick).
+    const seriesLanguage = useSeriesAudioLanguage(metaId, seriesAudioLanguage);
+    const want = React.useMemo(
+        () => wantedStreamAudio(profile.settings, seriesLanguage),
+        [profile.settings.audioLanguage, seriesLanguage],
+    );
+    const pickerValue = want.original ? ORIGINAL : (want.lang ?? 'eng');
 
-    const setLang = React.useCallback((code: string) => {
+    const setAudioLanguage = React.useCallback((code: string) => {
         core.transport.dispatch({
             action: 'Ctx',
             args: {
                 action: 'UpdateSettings',
-                args: { ...profile.settings, subtitlesLanguage: code }
+                args: { ...profile.settings, audioLanguage: code }
             }
         });
-    }, [core, profile.settings]);
+        // A title that remembers a language: the pick replaces it (Original
+        // is no language of the title's own: "und" hands it to the setting).
+        if (metaId !== null && seriesLanguage !== null) {
+            const audioLanguage = code === ORIGINAL ? UNDETERMINED : code;
+            core.transport.dispatch({
+                action: 'Ctx',
+                args: { action: 'SetSeriesAudioLanguage', args: { metaId, audioLanguage } }
+            });
+            pickSeriesAudioLanguage(metaId, seriesAudioLanguage, audioLanguage);
+        }
+    }, [core, profile.settings, metaId, seriesLanguage, seriesAudioLanguage]);
 
     // First run: persist the interface-language default so the player downloads
     // matching subtitles out of the box (the core treats null as "no default").
     // Fires at most once per mount (ref guard), but goes through real deps so the
     // dispatched settings spread is the CURRENT profile, never a stale snapshot.
-    const defaultedLang = React.useRef(false);
+    const defaultedSubtitles = React.useRef(false);
     React.useEffect(() => {
-        if (defaultedLang.current) return;
-        defaultedLang.current = true;
-        if (profile.settings.subtitlesLanguage === null) setLang(lang);
-    }, [profile.settings.subtitlesLanguage, lang, setLang]);
+        if (defaultedSubtitles.current) return;
+        defaultedSubtitles.current = true;
+        if (profile.settings.subtitlesLanguage === null) {
+            core.transport.dispatch({
+                action: 'Ctx',
+                args: {
+                    action: 'UpdateSettings',
+                    args: { ...profile.settings, subtitlesLanguage: defaultSubtitlesLanguage(profile.settings) }
+                }
+            });
+        }
+    }, [core, profile.settings]);
 
-    // Two groups: languages actually present in this title's streams on top (the
-    // useful answer to "what can I get HERE"), then the whole ISO-639 catalog.
+    const serverUrl = profile.settings.streamingServerUrl;
+
+    // What the colour store read of these torrents' files (one played
+    // episode speaks for its season pack), and the title's audio context.
+    const torrentAudio = useTorrentAudio(streams, serverUrl);
+    const audio = React.useMemo(
+        () => audioContext({ want, metaId, titleName, episodeName, streams, torrentAudio }),
+        [want, metaId, titleName, episodeName, streams, torrentAudio],
+    );
+
+    // Two groups: Original and the audio languages this title's streams name on
+    // top (the useful answer to "what can I get HERE"), then the whole ISO-639
+    // catalog.
     // The full list is what makes the search field make sense: the old options
     // (eng + interface + current + detected) collapsed to two entries on pages
     // whose streams carry no language flags, a list nobody needs to search.
@@ -475,7 +572,7 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
         const byLabel = (a: string, b: string) => languages.label(a).localeCompare(languages.label(b));
         // Normalize through toCode so detected/current codes always dedupe against
         // the catalog's canonical ISO 639-2 codes ('deu' and 'ger' are one row).
-        const inStreams = [...new Set(availableLanguages(streams).map((code) => languages.toCode(code)))].sort(byLabel);
+        const named = [...new Set(availableLanguages(streams, audio).map((code: string) => languages.toCode(code)))].sort(byLabel);
         // Dedupe the catalog against the top group by code AND by VISUAL IDENTITY
         // (label + flag), so a language never appears twice across the two groups
         // whichever spelling of its code either side arrived with ('deu'/'ger' are
@@ -485,8 +582,8 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
         // Same label + same flag is a real duplicate; same label + different flag
         // is two distinct, individually-selectable languages.
         const identity = (code: string) => `${languages.label(code)}\u0000${flagFor(code) || ''}`;
-        const seenCodes = new Set(inStreams);
-        const seenIdentities = new Set(inStreams.map(identity));
+        const seenCodes = new Set(named);
+        const seenIdentities = new Set(named.map(identity));
         const rest: string[] = [];
         for (const entry of languages.all as { code?: string }[]) {
             const code = entry.code;
@@ -498,14 +595,13 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
             rest.push(code);
         }
         rest.sort(byLabel);
-        return { inStreams, rest };
-    }, [streams]);
+        return { inStreams: [ORIGINAL, ...named], rest };
+    }, [streams, audio]);
 
     // The colour store's records for these streams (measured, probed, read
     // in an info window). Answers that arrive while the pointer is over the
     // streams, or while an info window is open, wait until it leaves (see
     // colourProbing.heldColours): a tile never moves under a click.
-    const serverUrl = profile.settings.streamingServerUrl;
     const tauri = useTauriApi();
     const { colours: live, remember } = useRememberedColours(streams, serverUrl);
     const [pointerOver, setPointerOver] = React.useState(false);
@@ -520,8 +616,11 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
     }, [shown]);
     const infoHooks = React.useMemo<InfoHooks>(() => ({ onRead: remember, onOpenChange: setInfoOpen, serverUrl: serverUrl || null }), [remember, serverUrl]);
 
-    const curated = React.useMemo(() => curateStreams(streams, lang, colourOf, watching), [streams, lang, colourOf, watching]);
-    const rec = React.useMemo(() => recommendStream(curated, preset, screen, lang, onDevice), [curated, preset, screen, lang, onDevice]);
+    // The original language decided over all these releases, for the player.
+    useRememberedTitleOriginal({ metaId, videoId, titleOriginal: titleOriginalOf(audio), streams, addonsLoading, addonsFailed, allAddons });
+
+    const curated = React.useMemo(() => curateStreams(streams, audio, colourOf, watching), [streams, audio, colourOf, watching]);
+    const rec = React.useMemo(() => recommendStream(curated, preset, screen, audio, onDevice), [curated, preset, screen, audio, onDevice]);
     const { picks, rest } = curated;
     // Auto-pick plays only what Rillio's own player plays (streamQuality
     // autoPickStream); with nothing like that it opens the list.
@@ -529,8 +628,8 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
     // viewer may have moved), so what plays is what Settings says; a copy
     // kept on this device comes before any ranking.
     const autoRec = React.useMemo(
-        () => autoPickStream({ streams, lang, colourOf, watching, preset: autoPickPreset, screen, onDevice, kept }),
-        [streams, lang, colourOf, watching, autoPickPreset, screen, onDevice, kept],
+        () => autoPickStream({ streams, audio, colourOf, watching, preset: autoPickPreset, screen, onDevice, kept }),
+        [streams, audio, colourOf, watching, autoPickPreset, screen, onDevice, kept],
     );
     useAutoPick(autoPick, autoRec !== null && playHref(autoRec.entry.stream) !== null ? autoRec.entry.stream : null);
 
@@ -590,7 +689,7 @@ const CuratedStreams = ({ streams, leading, watching = null, autoPick = null, au
                             Watch · {rec.label}
                         </Button>
                     ) : null}
-                    <LanguagePicker value={lang} options={langOptions} onSelect={setLang} />
+                    <LanguagePicker value={pickerValue} options={langOptions} onSelect={setAudioLanguage} />
                 </div>
 
                 {/* The picks: a horizontal carousel of invisible tiles, centered.

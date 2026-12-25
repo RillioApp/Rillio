@@ -5,6 +5,11 @@ type MetaItemMetaDetails = MetaItem & {
     // The newest stream played in this title and the addon that listed it
     // (core StreamsBucket last_played_item); null when nothing was played.
     bingeAnchor: { videoId: string, stream: Stream, streamTransportUrl: string } | null,
+    // The audio language last chosen in this title (core StreamsBucket
+    // series_choices: a track picked in the player, or a language picked on
+    // the streams page); "und" for a track without a language, null when
+    // nothing was chosen.
+    seriesAudioLanguage: string | null,
 };
 
 type MetaDetails = {

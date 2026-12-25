@@ -25,6 +25,7 @@ import { Button } from 'rillio/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from 'rillio/components/ui/select';
 import { cn } from 'rillio/components/ui/cn';
 import CuratedStreams, { type AutoPick } from './CuratedStreams';
+import { failedAddons } from 'rillio/common/wantedStreamAudio';
 import CachedStreams from './CachedStreams';
 import useCachedStreams from './useCachedStreams';
 import StreamPlaceholder from './StreamPlaceholder';
@@ -50,6 +51,9 @@ type Props = {
     // The title's name and the addon that served its meta: a cached torrent
     // with no record of this title still plays as a catalog play would.
     metaName?: string | null;
+    // The audio language chosen in this title (core series_choices): the
+    // streams' ranking wants it before the Audio language setting.
+    seriesAudioLanguage?: string | null;
     metaTransportUrl?: string | null;
     libraryItem?: any;
     // The stream this title was last played from (the core's lastStream):
@@ -62,7 +66,7 @@ type Props = {
     onEpisodeSearch?: (season: number, episode: number) => void;
 };
 
-const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTransportUrl, libraryItem, lastStream, routeVideoId = null, onEpisodeSearch, ...props }: Props) => {
+const StreamsList = ({ className, video, type, metaId, videoId, metaName, seriesAudioLanguage = null, metaTransportUrl, libraryItem, lastStream, routeVideoId = null, onEpisodeSearch, ...props }: Props) => {
     const { t } = useTranslation();
     const platform = usePlatform();
     const profile = useProfile();
@@ -116,6 +120,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
     const countLoadingAddons = React.useMemo(() => {
         return props.streams.filter((stream) => stream.content.type === 'Loading').length;
     }, [props.streams]);
+    const countFailedAddons = React.useMemo(() => failedAddons(props.streams), [props.streams]);
     const streamsByAddon = React.useMemo(() => {
         return props.streams
             .filter((streams) => streams.content.type === 'Ready')
@@ -335,6 +340,14 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, metaTr
                                 <div className="mt-4 flex flex-1 flex-col self-stretch overflow-y-auto" ref={streamsContainerRef}>
                                     <CuratedStreams
                                         streams={filteredStreams}
+                                        addonsLoading={countLoadingAddons}
+                                        addonsFailed={countFailedAddons}
+                                        allAddons={selectedAddon === ALL_ADDONS_KEY}
+                                        metaId={metaId ?? null}
+                                        videoId={videoId ?? null}
+                                        titleName={metaName ?? null}
+                                        episodeName={typeof video?.title === 'string' ? video.title : null}
+                                        seriesAudioLanguage={seriesAudioLanguage}
                                         watching={watching}
                                         autoPick={autoPick}
                                         autoPickPreset={autoPickPreset}

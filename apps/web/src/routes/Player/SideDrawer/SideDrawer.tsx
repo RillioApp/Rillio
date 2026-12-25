@@ -30,6 +30,9 @@ type Props = {
     onClose: () => void;
     seriesInfo: SeriesInfo;
     metaItem: MetaItem;
+    // The audio language chosen in this series (the player's stream state):
+    // the episodes' Preload ranks for it as the streams page does.
+    seriesAudioLanguage: string | null;
     selected: string;
     // What plays now (the player's selected stream and its requests).
     playing: Player['selected'];
@@ -38,7 +41,7 @@ type Props = {
     nextEpisode: SharedNextPreload | null;
 };
 
-const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ open, onClose, seriesInfo, selected, playing, nextEpisode, ...props }, ref) {
+const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ open, onClose, seriesInfo, seriesAudioLanguage, selected, playing, nextEpisode, ...props }, ref) {
     const core = useCore();
     const [season, setSeason] = useState<number>(seriesInfo?.season);
     const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
@@ -102,6 +105,7 @@ const SideDrawer = memo(forwardRef<HTMLDivElement, Props>(function SideDrawer({ 
     }), [videos, seriesInfo, playingInfoHash]);
     const preloadOf = useEpisodePreload({
         metaItem: props.metaItem,
+        seriesAudioLanguage,
         metaTransportUrl: typeof playing?.metaRequest?.base === 'string' ? playing.metaRequest.base : null,
         type: typeof playing?.metaRequest?.path?.type === 'string' ? playing.metaRequest.path.type : null,
         videos: preloadVideos,

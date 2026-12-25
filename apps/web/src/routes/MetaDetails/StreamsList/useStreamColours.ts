@@ -18,8 +18,17 @@ const { nextProbe } = require('./colourProbing') as {
 };
 const { PROBES_PER_TITLE } = require('./streamQuality') as { PROBES_PER_TITLE: number };
 
-export type ColourRecord = { kind: string, dvProfile?: number, source: string, at?: number };
+const { readTorrentAudio } = require('rillio/common/streamAudio') as {
+    readTorrentAudio: (body: unknown) => TorrentAudio,
+};
+
+// `facts.audio`: the file's audio tracks as read when it played (or by the
+// stream info window, or a probe); common/streamAudio reads them.
+export type ColourRecord = { kind: string, dvProfile?: number, source: string, at?: number, facts?: { audio?: { lang?: string | null }[] } };
 export type Colours = Record<string, ColourRecord>;
+// Per torrent (lowercase info hash), the audio language tags of every file
+// of it the store has read (POST /colour/audio).
+export type TorrentAudio = Record<string, (string | null)[][]>;
 
 type ProbeAnswer = { outcome: string, record: ColourRecord | null, fetchedBytes: number | null, millis: number, reason: string | null };
 
@@ -60,6 +69,43 @@ export const useRememberedColours = (streams: any[], serverUrl: string | null | 
         setColours((current) => ({ ...current, [key]: record }));
     }, []);
     return { colours, remember };
+};
+
+export const infoHashesOf = (streams: any[]): string[] =>
+    [...new Set(streams
+        .map((stream) => (typeof stream?.infoHash === 'string' ? stream.infoHash.toLowerCase() : null))
+        .filter((infoHash): infoHash is string => infoHash !== null))];
+
+// The audio of every read file of these torrents (POST /colour/audio): one
+// played episode of a season pack speaks for the pack. Rejects with the
+// server's reason, or when the answer is not the expected shape.
+export const lookupTorrentAudio = (serverUrl: string, infoHashes: string[]): Promise<TorrentAudio> =>
+    serverFetch(new URL('colour/audio', serverUrl), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ infoHashes }),
+    })
+        .then((resp) => resp.json().then((body) => {
+            if (!resp.ok) throw new Error(`colour/audio responded ${resp.status}: ${body && body.error}`);
+            return readTorrentAudio(body);
+        }));
+
+// What the store read of these streams' torrents. A lookup that fails
+// leaves the ranking to the names (said in the console, never on screen).
+export const useTorrentAudio = (streams: any[], serverUrl: string | null | undefined): TorrentAudio => {
+    const [audio, setAudio] = React.useState<TorrentAudio>({});
+    const hashesId = React.useMemo(() => infoHashesOf(streams).join(','), [streams]);
+    React.useEffect(() => {
+        const infoHashes = hashesId === '' ? [] : hashesId.split(',');
+        setAudio({});
+        if (!serverUrl || infoHashes.length === 0) return undefined;
+        let live = true;
+        lookupTorrentAudio(serverUrl, infoHashes)
+            .then((found) => { if (live) setAudio(found); })
+            .catch((error) => console.error('audio: what played files said could not be read; streams are judged by name', error));
+        return () => { live = false; };
+    }, [serverUrl, hashesId]);
+    return audio;
 };
 
 // Whether the viewer turned probing on (the server's setting; the engine

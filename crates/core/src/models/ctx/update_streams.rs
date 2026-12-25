@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry;
 use crate::constants::STREAMS_STORAGE_KEY;
 use crate::models::common::{Loadable, ResourceLoadable};
 use crate::models::ctx::{CtxError, CtxStatus};
-use crate::runtime::msg::{CtxAuthResponse, Event, Internal, Msg};
+use crate::runtime::msg::{Action, ActionCtx, CtxAuthResponse, Event, Internal, Msg};
 use crate::runtime::{Effect, EffectFuture, Effects, Env, EnvFutureExt};
 use crate::types::streams::{StreamsBucket, StreamsItem, StreamsItemKey};
 
@@ -93,6 +93,16 @@ pub fn update_streams<E: Env + 'static>(
             match entry {
                 Entry::Occupied(_) => Effects::msg(Msg::Internal(Internal::StreamsChanged(false))),
                 _ => Effects::none().unchanged(),
+            }
+        }
+        Msg::Action(Action::Ctx(ActionCtx::SetSeriesAudioLanguage {
+            meta_id,
+            audio_language,
+        })) => {
+            if streams.record_series_audio_language(meta_id, audio_language, E::now()) {
+                Effects::msg(Msg::Internal(Internal::StreamsChanged(false)))
+            } else {
+                Effects::none().unchanged()
             }
         }
         Msg::Internal(Internal::StreamsChanged(persisted)) if !persisted => {

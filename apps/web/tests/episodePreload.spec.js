@@ -36,6 +36,9 @@ const { autoPickStream, presetForPreference } = {
     ...require('../src/routes/MetaDetails/StreamsList/autoPick'),
 };
 const { AUTO_PICK_SETTLE_MS, AUTO_PICK_MAX_WAIT_MS } = require('../src/routes/MetaDetails/StreamsList/autoPick');
+const { audioContext } = require('../src/common/streamAudio');
+// English wanted, a western title.
+const ENG = audioContext({ want: { lang: 'eng', original: false } });
 
 const SHOW = 'tt0944947';
 const E5 = `${SHOW}:1:5`;
@@ -73,7 +76,7 @@ const episode = (over = {}) => ({ id: E5, season: 1, episode: 5, title: 'The Wol
 // The streams page's ranking, as CuratedStreams calls it for an episode pick.
 const ranker = (video, preference = 'quality') => (streams) => autoPickStream({
     streams,
-    lang: 'eng',
+    audio: ENG,
     colourOf: undefined,
     watching: watchingFor(video),
     preset: presetForPreference(preference),
@@ -488,12 +491,12 @@ describe('Preload ranks with Watch\'s own inputs', () => {
         const listed = [sBig, sCached].map((s) => listedStream(s, torrentio.transportUrl));
         const onPage = matchCachedEpisode({ entries, filesByHash, metaId: SHOW, videoId: E5, season: 1, episode: 5, addonStreams: listed, page: showPage });
         const watch = autoPickStream({
-            streams: listed, lang: 'eng', colourOf: undefined,
+            streams: listed, audio: ENG, colourOf: undefined,
             watching: lastStream, preset: presetForPreference('speed'), screen, onDevice: onDeviceShare(onPage),
         });
         // Preload: the hook's ranker over what the addon answered.
         const rank = watchRanker({
-            lang: 'eng', colourOf: undefined, watching: watchingFor(video), preset: presetForPreference('speed'), screen,
+            audioOf: () => ENG, colourOf: undefined, watching: watchingFor(video), preset: presetForPreference('speed'), screen,
             onDeviceOf: (streams) => episodeOnDevice({ entries, filesByHash, metaId: SHOW, video, streams, page: showPage }),
         });
         const pending = resolvePreloadSource({ video, type: 'series', addons: [torrentio], fetchStreams: () => Promise.resolve(listed), rank });
@@ -530,7 +533,7 @@ describe('Watch plays the copy Preload kept', () => {
     });
     // CuratedStreams' autoPickStream call, with useCachedStreams' list.
     const watch = (cached) => autoPickStream({
-        streams: listed, lang: 'eng', colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
+        streams: listed, audio: ENG, colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
         onDevice: onDeviceShare(cached), kept: keptOnDevice(cached),
     });
 
@@ -564,7 +567,7 @@ describe('Watch plays the copy Preload kept', () => {
         const noIdx = (stream) => { const { fileIdx, ...rest } = stream; return rest; };
         const bare = [uhd6, bluray6, web6].map((s) => listedStream(noIdx(s), torrentio.transportUrl));
         const watchBare = (cached) => autoPickStream({
-            streams: bare, lang: 'eng', colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
+            streams: bare, audio: ENG, colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
             onDevice: onDeviceShare(cached), kept: keptOnDevice(cached),
         });
         expect(watchBare([]).entry.stream.infoHash).not.toBe(web6.infoHash);
@@ -582,7 +585,7 @@ describe('Watch plays the copy Preload kept', () => {
     describe('a stream that names no file is the kept copy only when that is provably what plays', () => {
         const T = torrentio.transportUrl;
         const pick = (streams, cached) => autoPickStream({
-            streams, lang: 'eng', colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
+            streams, audio: ENG, colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
             onDevice: onDeviceShare(cached), kept: keptOnDevice(cached),
         });
 
@@ -663,7 +666,7 @@ describe('Watch plays the copy Preload kept', () => {
 
     it('Preload\'s own ranking follows the same rule (watchRanker)', () => {
         const rank = watchRanker({
-            lang: 'eng', colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
+            audioOf: () => ENG, colourOf: undefined, watching: null, preset: presetForPreference('quality'), screen,
             onDeviceOf: () => onDeviceWith(true),
         });
         expect(rank(listed).entry.stream.infoHash).toBe(web6.infoHash);

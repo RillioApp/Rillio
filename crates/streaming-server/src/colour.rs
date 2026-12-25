@@ -230,6 +230,36 @@ impl ColourStore {
             .collect())
     }
 
+    /// The audio track languages of every file of these torrents (40-hex
+    /// infohashes, any case) whose facts were read: per torrent, one list per
+    /// remembered file key (in key order), each its audio tracks' language
+    /// tags as the file gives them (`None` for a track without one). A
+    /// torrent with no such file is absent.
+    ///
+    /// What the stream picker uses when the file it lists was never read but
+    /// another file of the same torrent was: a season pack shares one
+    /// infohash, so one played episode tells the audio of the rest (the web
+    /// judges how far to trust it, streamAudio.js).
+    pub fn torrent_audio(&self, info_hashes: &[String]) -> Result<HashMap<String, Vec<Vec<Option<String>>>>, String> {
+        let wanted: std::collections::HashSet<String> = info_hashes.iter().map(|ih| ih.to_ascii_lowercase()).collect();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = state.as_ref().map_err(Clone::clone)?;
+        let mut keys: Vec<&String> = entries
+            .keys()
+            .filter(|k| k.split_once('/').is_some_and(|(ih, _)| wanted.contains(ih)))
+            .collect();
+        keys.sort();
+        let mut out: HashMap<String, Vec<Vec<Option<String>>>> = HashMap::new();
+        for k in keys {
+            let Some(facts) = entries[k].facts.as_ref() else { continue };
+            let (ih, _) = k.split_once('/').expect("filtered on the separator");
+            out.entry(ih.to_owned())
+                .or_default()
+                .push(facts.audio.iter().map(|track| track.lang.clone()).collect());
+        }
+        Ok(out)
+    }
+
     /// One key's record.
     pub fn get(&self, key: &str) -> Result<Option<ColourRecord>, String> {
         Ok(self.lookup(&[key.to_owned()])?.remove(key))
@@ -399,6 +429,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ColourStore::open(&d).get(&k).unwrap().unwrap().facts, None);
+    }
+
+    #[test]
+    fn torrent_audio_lists_every_read_file_of_the_torrent() {
+        let d = dir("torrent-audio");
+        let store = ColourStore::open(&d);
+        const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+        let track = |lang: Option<&str>| TrackFacts {
+            lang: lang.map(str::to_owned),
+            codec: Some("aac".into()),
+            title: None,
+            channels: Some(2),
+            default: false,
+            forced: false,
+        };
+        let with_audio = |langs: &[Option<&str>]| FileFacts {
+            container: Some("mkv".into()),
+            duration: None,
+            bitrate: None,
+            video: None,
+            audio: langs.iter().map(|lang| track(*lang)).collect(),
+            subtitles: vec![],
+            stats: serde_json::Map::new(),
+        };
+        // Episode 1 of a pack played (dual audio, one track untagged),
+        // episode 2 read by an info window, episode 3 measured without its
+        // track list (no facts), and another torrent.
+        store
+            .record(
+                &[key(IH, 1).unwrap()],
+                ColourRecord { facts: Some(with_audio(&[Some("jpn"), None])), ..rec(ColourKind::Sdr, Evidence::Measured, 1) },
+            )
+            .unwrap();
+        store
+            .record(
+                &[key(IH, 2).unwrap()],
+                ColourRecord { facts: Some(with_audio(&[Some("jpn"), Some("eng")])), ..rec(ColourKind::Sdr, Evidence::Probed, 2) },
+            )
+            .unwrap();
+        store.record(&[key(IH, 3).unwrap()], rec(ColourKind::Sdr, Evidence::Measured, 3)).unwrap();
+        store
+            .record(
+                &[key(OTHER, 0).unwrap()],
+                ColourRecord { facts: Some(with_audio(&[Some("ita")])), ..rec(ColourKind::Sdr, Evidence::Measured, 4) },
+            )
+            .unwrap();
+
+        let got = store.torrent_audio(&[IH.to_uppercase()]).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[IH],
+            vec![vec![Some("jpn".to_owned()), None], vec![Some("jpn".to_owned()), Some("eng".to_owned())]]
+        );
+        assert!(store.torrent_audio(&["0".repeat(40)]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn torrent_audio_fails_loud_on_a_corrupt_store() {
+        let d = dir("torrent-audio-corrupt");
+        std::fs::write(d.join(COLOUR_FILE), b"{ not json").unwrap();
+        assert!(ColourStore::open(&d).torrent_audio(&[IH.to_owned()]).unwrap_err().contains("not a colour store"));
     }
 
     #[test]

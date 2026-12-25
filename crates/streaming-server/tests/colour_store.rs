@@ -80,6 +80,50 @@ async fn an_unknown_file_is_absent_and_a_malformed_key_is_refused() {
 }
 
 #[tokio::test]
+async fn colour_audio_answers_each_read_file_of_a_torrent_and_refuses_a_malformed_hash() {
+    use rillio_streaming_server::colour::{FileFacts, TrackFacts};
+    let (base, c, engine) = spawn("audio").await;
+    let ih = "0123456789abcdef0123456789abcdef01234567";
+    let track = |lang: Option<&str>| TrackFacts {
+        lang: lang.map(str::to_owned),
+        codec: None,
+        title: None,
+        channels: None,
+        default: false,
+        forced: false,
+    };
+    let facts = FileFacts {
+        container: None,
+        duration: None,
+        bitrate: None,
+        video: None,
+        audio: vec![track(Some("jpn")), track(None)],
+        subtitles: vec![],
+        stats: serde_json::Map::new(),
+    };
+    engine
+        .colour()
+        .record(&[colour::key(ih, 4).unwrap()], ColourRecord { facts: Some(facts), ..measured_dv() })
+        .unwrap();
+    let ask = |hashes: Value| {
+        let c = c.clone();
+        let base = base.clone();
+        async move {
+            let resp = c.post(format!("{base}/colour/audio")).json(&json!({ "infoHashes": hashes })).send().await.unwrap();
+            (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
+        }
+    };
+    let (status, found) = ask(json!([ih.to_uppercase(), "f".repeat(40)])).await;
+    assert_eq!(status, 200);
+    assert_eq!(found, json!({ ih: [["jpn", null]] }), "one read file, an untagged track as null; an unknown torrent absent");
+    for bad in [json!(["0123"]), json!(["https://cdn.example.com/a.mkv"])] {
+        let (status, body) = ask(bad.clone()).await;
+        assert_eq!(status, 400, "{bad} was accepted: {body}");
+        assert!(body["error"].is_string());
+    }
+}
+
+#[tokio::test]
 async fn the_probe_setting_is_off_until_posted_and_merges_alone() {
     let (base, c, engine) = spawn("probe-setting").await;
     let settings: Value = c.get(format!("{base}/torrent-settings")).send().await.unwrap().json().await.unwrap();

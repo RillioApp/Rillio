@@ -20,6 +20,7 @@ import { cn } from 'rillio/components/ui/cn';
 import SeasonsBar from './SeasonsBar';
 import EpisodePicker from '../EpisodePicker';
 import useEpisodePreload from './useEpisodePreload';
+import { useSeriesAudioLanguage } from 'rillio/common/wantedStreamAudio';
 
 const emptyImage = require('/assets/images/empty.svg');
 
@@ -96,8 +97,16 @@ const VideosList = ({ className, metaItem, libraryItem, season, seasonOnSelect, 
     // Preload from a row's menu, and each row's cached / preloading state
     // (useEpisodePreload; the rules in episodePreload.js).
     const meta = metaItem && metaItem.content.type === 'Ready' ? metaItem.content.content : null;
+    // The audio language chosen in this title (core series_choices), with a
+    // pick made on the streams page standing until the model brings it (the
+    // one store CuratedStreams writes).
+    const seriesAudioLanguage = useSeriesAudioLanguage(
+        typeof meta?.id === 'string' ? meta.id : null,
+        typeof meta?.seriesAudioLanguage === 'string' ? meta.seriesAudioLanguage : null,
+    );
     const preloadOf = useEpisodePreload({
         metaItem: meta,
+        seriesAudioLanguage,
         metaTransportUrl: typeof metaItem?.addon?.transportUrl === 'string' ? metaItem.addon.transportUrl : null,
         type: typeof meta?.type === 'string' ? meta.type : null,
         videos: videosForSeason,

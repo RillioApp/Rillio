@@ -13,6 +13,7 @@ import { useTranslation } from 'react-i18next';
 import Image from 'rillio/components/Image';
 import { removeItem } from 'rillio/common/profileStorage';
 import { SUBTITLE_LAYOUT_KEYS } from 'rillio/common/subtitleLayoutPrefs';
+import { TITLE_ORIGINAL_KEY } from 'rillio/common/titleOriginalAudio';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, Button } from 'rillio/components/ui';
 
 // The active profile's buckets (crates/core/src/constants.rs) plus the web-side
@@ -28,6 +29,8 @@ const PROFILE_KEYS = [
     'rillio.preloadPrompt.enabled', 'rillio.autoPick.preference',
     // The AI subtitle layout's keys, from the module that writes them.
     ...SUBTITLE_LAYOUT_KEYS,
+    // The original audio language the stream ranking decided per title.
+    TITLE_ORIGINAL_KEY,
 ];
 
 type Props = {

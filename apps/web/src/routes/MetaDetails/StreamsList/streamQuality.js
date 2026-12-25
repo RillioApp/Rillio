@@ -11,7 +11,8 @@
 // Plain CommonJS (jest requires it directly: tests/streamQuality.spec.js).
 //
 // Shapes. A stream is the addon's object (the UI attaches onClick, deep links,
-// etc.). A quality is { resolution, hdr, colour, size, seeders, flags, langs }. A pick
+// etc.). A quality is { resolution, hdr, colour, size, seeders, flags, audio }
+// (`audio`: common/streamAudio's evidence for the stream). A pick
 // is { tierKey, label, entry, candidates }: `candidates` is the tier's OWN
 // ranked list and `entry` is always candidates[0], so consumers that only read
 // `entry` keep the exact pre-candidates behavior; the tiles use the tail to
@@ -20,6 +21,8 @@
 
 const { resolveColour, streamText, colourKey } = require('../../../common/colourKind');
 const { isSameTorrent, namesEpisodeFile } = require('./cachedEpisodeMatch');
+const { COUNTRY_LANG, flagsOf, namedLanguages } = require('../../../common/releaseAudio');
+const { streamAudio, audioLevel, MATCH } = require('../../../common/streamAudio');
 
 const SIZE_UNITS = { tb: 1099511627776, tib: 1099511627776, gb: 1073741824, gib: 1073741824, mb: 1048576, mib: 1048576 };
 
@@ -102,37 +105,10 @@ const fileResolution = (video) => {
     return null;
 };
 
-// Country (from a flag emoji) -> ISO 639-2 language code. Torrentio marks audio
-// languages with country flags; this maps the common ones. Unmapped flags are
-// still shown, they just don't participate in language matching.
-const COUNTRY_LANG = {
-    GB: 'eng', US: 'eng', AU: 'eng', CA: 'eng', IE: 'eng', NZ: 'eng',
-    IT: 'ita', FR: 'fra', DE: 'deu', AT: 'deu', ES: 'spa', MX: 'spa', AR: 'spa',
-    PT: 'por', BR: 'por', RU: 'rus', JP: 'jpn', KR: 'kor', CN: 'zho', TW: 'zho',
-    IL: 'heb', NL: 'nld', PL: 'pol', SE: 'swe', NO: 'nor', DK: 'dan', FI: 'fin',
-    GR: 'ell', TR: 'tur', SA: 'ara', AE: 'ara', EG: 'ara', IN: 'hin', TH: 'tha',
-    VN: 'vie', CZ: 'ces', HU: 'hun', RO: 'ron', UA: 'ukr', ID: 'ind', RS: 'srp',
-    HR: 'hrv', BG: 'bul', SK: 'slk',
-};
-
-// Extract flag emojis (pairs of regional-indicator symbols) + their languages.
-const parseLanguages = (text) => {
-    const flags = [];
-    const langs = new Set();
-    const re = /[\u{1F1E6}-\u{1F1FF}]{2}/gu;
-    let m;
-    while ((m = re.exec(text)) !== null) {
-        const flag = m[0];
-        if (!flags.includes(flag)) flags.push(flag);
-        const country = String.fromCharCode(flag.codePointAt(0) - 0x1F1E6 + 65, flag.codePointAt(2) - 0x1F1E6 + 65);
-        if (COUNTRY_LANG[country]) langs.add(COUNTRY_LANG[country]);
-    }
-    if (/\bmulti\b/i.test(text)) langs.add('multi');
-    return { flags, langs };
-};
-
-// Returns { resolution, hdr, colour, size, seeders, flags, langs, sameTorrent }
-// for one stream. `colour` is THE colour answer (common/colourKind: measured,
+// Returns { resolution, hdr, colour, size, seeders, flags, sameTorrent }
+// for one stream (`flags`: the flag emojis its name carries, for display;
+// what they mean for the audio is common/streamAudio's, which curateStreams
+// adds as `audio`). `colour` is THE colour answer (common/colourKind: measured,
 // probed, named or none) and `hdr` its yes / no / null-for-unknown.
 // `remembered` is the colour store's record for this stream's file, when there
 // is one; the resolution, like the colour, is the file's when mpv read it, the
@@ -142,7 +118,7 @@ const parseLanguages = (text) => {
 // file to the engine's guess could play another episode.
 const parseStream = (stream, remembered, watching) => {
     const text = `${stream.name || ''} ${stream.description || ''}`;
-    const { flags, langs } = parseLanguages(text);
+    const { flags } = flagsOf(text);
     const colour = resolveColour({ remembered, text: streamText(stream) });
     const facts = remembered && typeof remembered === 'object' ? remembered.facts : null;
     return {
@@ -152,7 +128,6 @@ const parseStream = (stream, remembered, watching) => {
         size: parseSize(text),
         seeders: parseSeeders(text),
         flags,
-        langs,
         sameTorrent: watching !== null && watching !== undefined &&
             isSameTorrent(stream, watching.infoHash) &&
             namesEpisodeFile(stream, watching.season, watching.episode),
@@ -168,16 +143,12 @@ const parseStream = (stream, remembered, watching) => {
 const continuity = (entry) => (entry.quality.sameTorrent ? 1 : 0);
 const byContinuity = (a, b) => continuity(b) - continuity(a);
 
-// Language preference score for a stream. Explicit match (or MULTi) beats all;
-// releases with NO language markers are assumed English (Torrentio only flags
-// non-English/multi audio), so they half-match when English is wanted; a stream
-// explicitly marked as OTHER languages ranks last.
-const langScore = (quality, lang) => {
-    if (!lang) return 1;
-    if (quality.langs.has(lang) || quality.langs.has('multi')) return 2;
-    if (quality.langs.size === 0) return lang === 'eng' ? 2 : 1;
-    return 0;
-};
+// The audio term of every ranking: how well a stream's audio matches what
+// the viewer wants (common/streamAudio audioLevel, 0 to 3). At MATCH and
+// above a stream is "in the wanted language"; above MATCH its file
+// confirmed it.
+const langScore = (entry, audio) => audioLevel(entry.quality.audio, audio);
+const inWantedLanguage = (entry, audio) => langScore(entry, audio) >= MATCH;
 
 // The four quality tiers, most-capable first. `match` is exclusive so a 4K HDR
 // stream only ever fills the 4K HDR tier (not the 4K one). The HDR tiers take
@@ -197,31 +168,40 @@ const bySeedersDesc = (a, b) => (b.quality.seeders || 0) - (a.quality.seeders ||
 const byTierPreference = (a, b) => byContinuity(a, b) || bySizeDesc(a, b);
 
 // Curate in two passes. Pass 1: the best stream of each tier IN the wanted
-// language (explicit flag or MULTi; unmarked releases count as English). Pass 2:
-// the best stream of each tier regardless of language. Language picks lead,
-// overall picks follow, deduplicated (when the language pick IS the overall best,
-// it appears once). Returns { picks, rest }.
+// audio language (common/streamAudio: confirmed by its file, named, or an
+// unmarked release presumed to carry it), one its file confirmed before one
+// only named. Pass 2: the best stream of each tier regardless of language.
+// Language picks lead, overall picks follow, deduplicated (when the language
+// pick IS the overall best, it appears once). Returns { picks, rest }.
 // If nothing matches any tier at all, the single best-available stream becomes
 // the one pick so the user always has a curated option.
+// `audio` is the title's audio context (streamAudio.audioContext: the want,
+// the title, what the colour store read of the torrents).
 // `colourOf(stream)` is the colour store's record for a stream (undefined when
 // none is known); absent, every stream is judged by its name alone.
 // `watching`: { infoHash, season, episode }, the torrent this title was last
 // played from (the core's lastStream) and the episode being picked, for the
 // continuity term; absent, no stream has it.
-const curateStreams = (streams, lang, colourOf, watching) => {
-    const withQuality = streams.map((stream) => ({
-        stream,
-        quality: parseStream(stream, typeof colourOf === 'function' ? colourOf(stream) : undefined, watching),
-    }));
-    const byLangThenSize = (a, b) => (langScore(b.quality, lang) - langScore(a.quality, lang)) || byTierPreference(a, b);
+const curateStreams = (streams, audio, colourOf, watching) => {
+    const withQuality = streams.map((stream) => {
+        const remembered = typeof colourOf === 'function' ? colourOf(stream) : undefined;
+        return {
+            stream,
+            quality: { ...parseStream(stream, remembered, watching), audio: streamAudio(stream, remembered, audio) },
+        };
+    });
+    const byLangThenSize = (a, b) => (langScore(b, audio) - langScore(a, audio)) || byTierPreference(a, b);
+    // Within the wanted language: the torrent being watched, then a file
+    // that confirmed the language, then the biggest file.
+    const byLangTierPreference = (a, b) => byContinuity(a, b) || (langScore(b, audio) - langScore(a, audio)) || bySizeDesc(a, b);
     const used = new Set();
     const picks = [];
 
     // Pass 1 - wanted language, per tier.
     for (const tier of TIERS) {
         const candidates = withQuality
-            .filter((s) => !used.has(s.stream) && tier.match(s.quality) && langScore(s.quality, lang) === 2)
-            .sort(byTierPreference);
+            .filter((s) => !used.has(s.stream) && tier.match(s.quality) && inWantedLanguage(s, audio))
+            .sort(byLangTierPreference);
         if (candidates.length) {
             used.add(candidates[0].stream);
             picks.push({ tierKey: `${tier.key}-lang`, label: tier.label, entry: candidates[0], candidates });
@@ -361,12 +341,12 @@ const rankingComparator = (preset, context) => {
 // the index into picks when the recommendation is one of them, or -1 (speed
 // can recommend a stream outside the curated picks), and candidates is the
 // ranked pool (the Fastest tile's switch-source list).
-const recommendStream = ({ picks, rest }, preset, screen, lang, onDevice) => {
+const recommendStream = ({ picks, rest }, preset, screen, audio, onDevice) => {
     const ranking = PRESET_RANKING[preset];
     if (!ranking) throw new Error(`streamQuality: unknown preset ${JSON.stringify(preset)}`);
     const all = ranking.pool === 'all' ? picks.map((p) => p.entry).concat(rest) : picks.map((p) => p.entry);
     if (!all.length) return null;
-    const withLang = lang ? all.filter((e) => langScore(e.quality, lang) === 2) : all;
+    const withLang = all.filter((e) => inWantedLanguage(e, audio));
     const pool = withLang.length ? withLang : all;
     const ranked = pool.slice().sort(rankingComparator(preset, { screen, picks, onDevice }));
     const best = ranked[0];
@@ -399,17 +379,15 @@ const playsInApp = (stream) => typeof stream.infoHash === 'string' || isDirectLi
 // Among several kept copies the ranking decides.
 // Same arguments as curateStreams + recommendStream. null when nothing
 // qualifies: the caller opens the list.
-const autoPickStream = ({ streams, lang, colourOf, watching, preset, screen, onDevice, kept }) => {
+const autoPickStream = ({ streams, audio, colourOf, watching, preset, screen, onDevice, kept }) => {
     const inApp = streams.filter(playsInApp);
     const keptInApp = typeof kept === 'function' ? inApp.filter(kept) : [];
     if (keptInApp.length > 0) {
-        return recommendStream(curateStreams(keptInApp, lang, colourOf, watching), preset, screen, lang, onDevice);
+        return recommendStream(curateStreams(keptInApp, audio, colourOf, watching), preset, screen, audio, onDevice);
     }
-    if (lang) {
-        const wanted = (stream) => langScore(parseLanguages(`${stream.name || ''} ${stream.description || ''}`), lang) === 2;
-        if (streams.some(wanted) && !inApp.some(wanted)) return null;
-    }
-    return recommendStream(curateStreams(inApp, lang, colourOf, watching), preset, screen, lang, onDevice);
+    const wanted = (stream) => audioLevel(streamAudio(stream, typeof colourOf === 'function' ? colourOf(stream) : undefined, audio), audio) >= MATCH;
+    if (streams.some(wanted) && !inApp.some(wanted)) return null;
+    return recommendStream(curateStreams(inApp, audio, colourOf, watching), preset, screen, audio, onDevice);
 };
 
 // Which streams play a copy kept on this device, as autoPickStream's `kept`
@@ -549,15 +527,10 @@ const flagFor = (lang) => {
     return null;
 };
 
-// Every language that appears (explicitly) across the given streams.
-const availableLanguages = (streams) => {
-    const out = new Set();
-    for (const stream of streams) {
-        const { langs } = parseLanguages(`${stream.name || ''} ${stream.description || ''}`);
-        langs.forEach((l) => { if (l !== 'multi') out.add(l); });
-    }
-    return [...out];
-};
+// Every audio language the given streams' names carry, read as the ranking
+// reads them (`ctx`: common/streamAudio audioContext).
+/** @type {(streams: any[], ctx: { titleNames: string[], anime: boolean }) => string[]} */
+const availableLanguages = (streams, ctx) => namedLanguages(streams, ctx.titleNames, ctx.anime);
 
 module.exports = {
     parseStream,

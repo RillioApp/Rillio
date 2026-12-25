@@ -31,12 +31,12 @@ import { openModal } from 'rillio/common/modalEvents';
 import type { CacheMeta } from 'rillio/common/cacheMetadata';
 import recordPreload from './recordPreload';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
-import { wantedStreamLanguage } from 'rillio/common/wantedStreamLanguage';
+import { audioContext, wantedStreamAudio } from 'rillio/common/wantedStreamAudio';
 import { getAutoPickPreference } from 'rillio/common/autoPickPrefs';
 import { useTauriApi } from 'rillio/common/Platform/shell/isShell';
 import type { TorrentFile } from 'rillio/routes/Cached/TorrentFiles';
 import type { PreloadProgress } from 'rillio/routes/Player/ControlBar/PreloadRing';
-import { lookupColours, keysOf, type Colours } from '../StreamsList/useStreamColours';
+import { lookupColours, lookupTorrentAudio, keysOf, infoHashesOf, type Colours, type TorrentAudio } from '../StreamsList/useStreamColours';
 import { canReadStreamInfo } from '../StreamsList/StreamInfo';
 import { POLL_MS } from '../StreamsList/useCachedStreams';
 
@@ -140,6 +140,9 @@ export type SharedNextPreload = {
 
 type Args = {
     metaItem: any | null,
+    // The audio language chosen in this title (core series_choices; "und"
+    // or null: none): Preload ranks for it as the streams page does.
+    seriesAudioLanguage?: string | null,
     metaTransportUrl: string | null,
     type: string | null,
     videos: EpisodeVideo[],
@@ -154,7 +157,7 @@ type Args = {
 
 const statsKey = (infoHash: string, fileIdx: number) => `${infoHash.toLowerCase()}/${fileIdx}`;
 
-const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, playing = null, nextEpisode = null, enabled = true }: Args) => {
+const useEpisodePreload = ({ metaItem, seriesAudioLanguage = null, metaTransportUrl, type, videos, anchor, playing = null, nextEpisode = null, enabled = true }: Args) => {
     const { t } = useTranslation();
     const profile = useProfile();
     const toast = useToast();
@@ -165,8 +168,9 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
     const downloadToCache = useCacheDownload();
     const serverUrl = typeof profile.settings.streamingServerUrl === 'string' ? profile.settings.streamingServerUrl : null;
     const addons = (profile as unknown as { addons?: any[] }).addons ?? [];
-    const lang = wantedStreamLanguage(profile.settings);
+    const want = wantedStreamAudio(profile.settings, seriesAudioLanguage);
     const metaId: string | null = typeof metaItem?.id === 'string' ? metaItem.id : null;
+    const titleName: string | null = typeof metaItem?.name === 'string' ? metaItem.name : null;
 
     const [runs, setRuns] = React.useState<Record<string, Run>>({});
     const [resolving, setResolving] = React.useState<Record<string, true>>({});
@@ -478,6 +482,7 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
         // Read per click, as the streams page reads it per navigation.
         const preset: string = presetForPreference(getAutoPickPreference());
         const colours: Colours = {};
+        const torrentAudio: TorrentAudio = {};
         // The cached torrents' files, those this list polls plus any the
         // fetched streams tie to the title (the streams page lists them so).
         const filesByHash: Record<string, TorrentFile[]> = { ...cacheRef.current.filesByHash };
@@ -503,10 +508,17 @@ const useEpisodePreload = ({ metaItem, metaTransportUrl, type, videos, anchor, p
                     .catch((error) => {
                         console.error('useEpisodePreload: the remembered colours could not be read; streams are judged by name', error);
                     });
-                return Promise.all([remembered, listFiles(streams)]).then(() => streams);
+                // What played files said of these torrents' audio, as on the streams page.
+                const infoHashes = infoHashesOf(streams);
+                const heard = infoHashes.length === 0 ? Promise.resolve() : lookupTorrentAudio(serverUrl, infoHashes)
+                    .then((found) => { Object.assign(torrentAudio, found); })
+                    .catch((error) => {
+                        console.error('useEpisodePreload: what played files said could not be read; streams are judged by name', error);
+                    });
+                return Promise.all([remembered, heard, listFiles(streams)]).then(() => streams);
             });
         const rank = watchRanker({
-            lang,
+            audioOf: (streams: any[]) => audioContext({ want, metaId, titleName, episodeName: video.title ?? null, streams, torrentAudio }),
             colourOf: (stream: any) => {
                 const key = colourKey(stream);
                 return key === null ? undefined : colours[key];

@@ -2121,5 +2121,16 @@
 	"PRELOAD_ON_DEVICE": "On this device",
 	"PLAYER_PROMPT_DISMISS": "Dismiss",
 	"PLAYER_TRY_DIFFERENT_SOURCE": "Try a different source",
-	"PLAYER_SLOW_SOURCE_EXPLAIN": "This source is downloading slowly, playback will start once enough has buffered."
+	"PLAYER_SLOW_SOURCE_EXPLAIN": "This source is downloading slowly, playback will start once enough has buffered.",
+	"AUDIO_LANGUAGE_PICKER": "Audio language",
+	"AUDIO_LANGUAGE_ORIGINAL": "Original",
+	"AUDIO_LANGUAGE_SEARCH": "Search language",
+	"AUDIO_LANGUAGE_NONE": "No language",
+	"AUDIO_LANGUAGE_IN_STREAMS": "In these streams",
+	"AUDIO_LANGUAGE_ALL": "All languages",
+	"STREAM_AUDIO_CONFIRMED_FILE": "Audio in this file: {{languages}} (read when it played)",
+	"STREAM_AUDIO_CONFIRMED_TORRENT": "Audio in this torrent: {{languages}} (read from an episode you played)",
+	"STREAM_AUDIO_GUESSED": "Audio guessed from the release name: {{languages}}",
+	"SETTINGS_AUDIO_LANGUAGE_DESCRIPTION": "Streams in this language rank first. Original prefers the title's own language and ranks dubs lower. A language picked for a series wins for that series.",
+	"SETTINGS_SUBTITLES_LANGUAGE_DESCRIPTION": "The subtitles the player turns on by default."
 }
