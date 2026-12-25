@@ -447,7 +447,7 @@ const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
     }, [autoPick, bestKey, recheck]);
 };
 
-const CuratedStreams = ({ streams, addonsLoading, allAddons, metaId = null, titleName = null, episodeName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
+const CuratedStreams = ({ streams, addonsLoading, allAddons, metaId = null, videoId = null, titleName = null, episodeName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
     streams: any[];
     // How many addons are still loading, and whether `streams` is every
     // addon's (no addon filter): whether these are the title's full set.
@@ -458,6 +458,8 @@ const CuratedStreams = ({ streams, addonsLoading, allAddons, metaId = null, titl
     // tags) and the audio language chosen in it (core series_choices; "und"
     // or null: none).
     metaId?: string | null;
+    // The video these streams are for (an episode's; a movie's may be null).
+    videoId?: string | null;
     titleName?: string | null;
     episodeName?: string | null;
     seriesAudioLanguage?: string | null;
@@ -614,10 +616,12 @@ const CuratedStreams = ({ streams, addonsLoading, allAddons, metaId = null, titl
     // player, which sees only the stream it plays (common/titleOriginalAudio).
     // Only the full set decides it: every addon in, no addon filter.
     const titleOriginal = titleOriginalOf(audio);
+    // Decided for this video, the one played next (a movie's is the title).
     const sample = titleOriginalSample({ streams, addonsLoading, allAddons });
+    const decidedFor = videoId ?? metaId;
     React.useEffect(() => {
-        if (metaId !== null && sample !== null) rememberTitleOriginal(metaId, titleOriginal, sample);
-    }, [metaId, titleOriginal, sample]);
+        if (metaId !== null && decidedFor !== null && sample !== null) rememberTitleOriginal(metaId, titleOriginal, sample, decidedFor);
+    }, [metaId, decidedFor, titleOriginal, sample]);
 
     const curated = React.useMemo(() => curateStreams(streams, audio, colourOf, watching), [streams, audio, colourOf, watching]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, audio, onDevice), [curated, preset, screen, audio, onDevice]);

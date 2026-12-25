@@ -28,6 +28,7 @@ const streamAudio = require('./streamAudio') as {
         streams?: any[], torrentAudio?: Record<string, (string | null)[][]>,
     }) => AudioContext,
     titleOriginalOf: (ctx: AudioContext) => string | null,
+    TITLE_ORIGINAL_RULES: number,
     shownAudio: (audio: any) => { langs: string[], source: 'file' | 'torrent' | 'name' } | null,
     playerAudioLanguages: (input: { seriesAudioLanguage: string | null, audioLanguage: string | null, metaId: string | null, stream: any, titleOriginal?: string | null }) => string[],
 };
@@ -39,7 +40,7 @@ const titleOriginalAudio = require('./titleOriginalAudio') as {
         report: (message: string, error: unknown) => void, now: () => number,
     }) => {
         read: (metaId: string) => string | null,
-        remember: (metaId: string, lang: string | null, n: number) => void,
+        remember: (metaId: string, decision: { lang: string | null, n: number, video: string, rules: number }) => void,
     },
 };
 const { seriesAudioPicks } = require('./seriesAudioPick') as {
@@ -73,7 +74,8 @@ export const useSeriesAudioLanguage = (metaId: string | null, modelValue: string
 
 export const pickSeriesAudioLanguage = (metaId: string, from: string | null, lang: string) => seriesAudioPicks.pick(metaId, from, lang);
 
-export const { TITLE_ORIGINAL_KEY, sampleSize: titleOriginalSample } = titleOriginalAudio;
+const { TITLE_ORIGINAL_KEY } = titleOriginalAudio;
+export const { sampleSize: titleOriginalSample } = titleOriginalAudio;
 
 // The active profile's store; an unreadable one is said in the console once.
 const titleOriginals = titleOriginalAudio.createTitleOriginals({
@@ -89,7 +91,7 @@ const titleOriginals = titleOriginalAudio.createTitleOriginals({
 export const readTitleOriginal = (metaId: string | null): string | null =>
     (metaId === null ? null : titleOriginals.read(metaId));
 
-// Remember what the ranking decided over `n` streams (titleOriginalSample;
-// null: no original).
-export const rememberTitleOriginal = (metaId: string, lang: string | null, n: number): void =>
-    titleOriginals.remember(metaId, lang, n);
+// Remember what the ranking decided (null: no original) over the `n`
+// streams of `video` (titleOriginalSample), under the current rules.
+export const rememberTitleOriginal = (metaId: string, lang: string | null, n: number, video: string): void =>
+    titleOriginals.remember(metaId, { lang, n, video, rules: streamAudio.TITLE_ORIGINAL_RULES });

@@ -132,6 +132,10 @@ const audioContext = ({ want, metaId = null, titleName = null, episodeName = nul
  * releases the decision was made on.
  */
 const titleOriginalOf = (ctx) => (ctx.anime ? 'jpn' : null);
+// The version of the rules that decide it (audioContext's anime majority,
+// releaseAudio's anime release): bump it with any change to them, so a
+// remembered decision made under the old rules gives way to the next one.
+const TITLE_ORIGINAL_RULES = 1;
 
 // One file's audio as the store read it: { langs, unlabeled }, null when
 // it reported no audio track at all.
@@ -214,9 +218,11 @@ const audioLevel = (audio, ctx) => {
         if (audio.confirmed.unlabeled === 0) return 0;
     }
     if (named.has(target)) return MATCH;
+    // Several audio languages, not all listed: a maybe, whatever its
+    // subtitles ("Multi Audio Eng Sub" may well carry English audio too).
+    if (audio.multi) return 1;
     if (audio.subs.has(target)) return 0;
     if (unmarked(audio)) return audio.presumed === target ? MATCH : 1;
-    if (audio.multi) return 1;
     return 0;
 };
 
@@ -280,6 +286,7 @@ module.exports = {
     isAnimeId,
     audioContext,
     titleOriginalOf,
+    TITLE_ORIGINAL_RULES,
     confirmedAudio,
     streamAudio,
     audioLevel,

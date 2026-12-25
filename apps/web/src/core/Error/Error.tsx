@@ -13,7 +13,7 @@ import { useTranslation } from 'react-i18next';
 import Image from 'rillio/components/Image';
 import { removeItem } from 'rillio/common/profileStorage';
 import { SUBTITLE_LAYOUT_KEYS } from 'rillio/common/subtitleLayoutPrefs';
-import { TITLE_ORIGINAL_KEY } from 'rillio/common/wantedStreamAudio';
+import { TITLE_ORIGINAL_KEY } from 'rillio/common/titleOriginalAudio';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, Button } from 'rillio/components/ui';
 
 // The active profile's buckets (crates/core/src/constants.rs) plus the web-side

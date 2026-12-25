@@ -272,19 +272,25 @@ describe('review: the remembered original language per title (finding 4)', () =>
     });
     test('a written title reads back; null (no original) is a decision too', () => {
         const { readTitleOriginals, withTitleOriginal, writeTitleOriginals } = memory();
-        const one = withTitleOriginal({}, 'tt123', 'jpn', 20, 5);
-        expect(readTitleOriginals(writeTitleOriginals(one))).toEqual({ tt123: { lang: 'jpn', n: 20, at: 5 } });
-        expect(withTitleOriginal(one, 'tt123', null, 20, 6)).toEqual({ tt123: { lang: null, n: 20, at: 6 } });
+        const jpn = { lang: 'jpn', n: 20, video: 'v1', rules: 1 };
+        const one = withTitleOriginal({}, 'tt123', jpn, 5);
+        expect(readTitleOriginals(writeTitleOriginals(one))).toEqual({ tt123: { ...jpn, at: 5 } });
+        expect(withTitleOriginal(one, 'tt123', { ...jpn, lang: null }, 6)).toEqual({ tt123: { ...jpn, lang: null, at: 6 } });
     });
     test('bounded: the oldest title goes first', () => {
         const { withTitleOriginal, MAX_TITLES } = memory();
         let titles = {};
-        for (let i = 0; i < MAX_TITLES + 3; i++) titles = withTitleOriginal(titles, `tt${i}`, 'jpn', 1, i);
+        for (let i = 0; i < MAX_TITLES + 3; i++) titles = withTitleOriginal(titles, `tt${i}`, { lang: 'jpn', n: 1, video: 'v', rules: 1 }, i);
         expect(Object.keys(titles)).toHaveLength(MAX_TITLES);
         expect(titles.tt0).toBeUndefined();
-        expect(titles[`tt${MAX_TITLES + 2}`]).toEqual({ lang: 'jpn', n: 1, at: MAX_TITLES + 2 });
+        expect(titles[`tt${MAX_TITLES + 2}`]).toEqual({ lang: 'jpn', n: 1, video: 'v', rules: 1, at: MAX_TITLES + 2 });
     });
-    test.each([['not json'], ['[]'], ['{"version":2,"titles":{}}'], ['{"version":1,"titles":{"tt1":{"lang":3,"n":1,"at":1}}}'], ['{"version":1,"titles":{"tt1":{"lang":"jpn","at":1}}}']])('%s fails loud', (raw) => {
+    test.each([
+        ['not json'], ['[]'], ['{"version":2,"titles":{}}'],
+        ['{"version":1,"titles":{"tt1":{"lang":3,"n":1,"video":"v","rules":1,"at":1}}}'],
+        ['{"version":1,"titles":{"tt1":{"lang":"jpn","at":1}}}'],
+        ['{"version":1,"titles":{"tt1":{"lang":"jpn","n":1,"rules":1,"at":1}}}'],
+    ])('%s fails loud', (raw) => {
         expect(() => memory().readTitleOriginals(raw)).toThrow(/titleOriginalAudio/);
     });
 });
@@ -301,22 +307,24 @@ describe('review 2: the remembered original language per title, as a store', () 
         });
         return { box, titles };
     };
+    // A decision over `n` streams of one video, under the deciding rules' version.
+    const decided = (lang, n, video = 'tt1:1:1', rules = 1) => ({ lang, n, video, rules });
     test('what the full set decided reads back for the player', () => {
         const { titles } = store();
-        titles.remember('tt1', 'jpn', 40);
+        titles.remember('tt1', decided('jpn', 40));
         expect(titles.read('tt1')).toBe('jpn');
         expect(titles.read('tt2')).toBeNull();
     });
-    test('C: a smaller sample never forgets nor changes what a larger one decided', () => {
+    test('C: a smaller sample of the same video never forgets nor changes what a larger one decided', () => {
         const { titles } = store();
-        titles.remember('tt1', 'jpn', 40);
+        titles.remember('tt1', decided('jpn', 40));
         // One addon in with plain names: 6 streams say nothing of anime.
-        titles.remember('tt1', null, 6);
+        titles.remember('tt1', decided(null, 6));
         expect(titles.read('tt1')).toBe('jpn');
         // The same or a larger sample decides again.
-        titles.remember('tt1', null, 40);
+        titles.remember('tt1', decided(null, 40));
         expect(titles.read('tt1')).toBeNull();
-        titles.remember('tt1', 'jpn', 12);
+        titles.remember('tt1', decided('jpn', 12));
         expect(titles.read('tt1')).toBeNull();
     });
     test('C: only the full set, every addon in and no addon filter, is a sample', () => {
@@ -332,22 +340,81 @@ describe('review 2: the remembered original language per title, as a store', () 
         expect(titles.read('tt9')).toBeNull();
         expect(titles.read('tt9')).toBeNull();
         expect(box.reports).toHaveLength(1);
-        titles.remember('tt1', 'jpn', 10);
+        titles.remember('tt1', decided('jpn', 10));
         expect(titles.read('tt1')).toBe('jpn');
         expect(box.reports).toHaveLength(1);
-        expect(JSON.parse(box.raw).titles).toEqual({ tt1: { lang: 'jpn', n: 10, at: expect.any(Number) } });
+        expect(JSON.parse(box.raw).titles).toEqual({ tt1: { lang: 'jpn', n: 10, video: 'tt1:1:1', rules: 1, at: expect.any(Number) } });
     });
     test('F: a newer build\'s store is reported once and left for that build', () => {
         const newer = '{"version":99,"titles":{}}';
         const { box, titles } = store(newer);
-        titles.remember('tt1', 'jpn', 10);
+        titles.remember('tt1', decided('jpn', 10));
         expect(titles.read('tt1')).toBeNull();
         expect(box.raw).toBe(newer);
         expect(box.reports).toHaveLength(1);
     });
-    test('F: Clear data removes it with the profile\'s other keys', () => {
+    test('F: Clear data removes it with the profile\'s other keys, read from the store module itself', () => {
         const source = require('fs').readFileSync(require('path').join(__dirname, '../src/core/Error/Error.tsx'), 'utf8');
-        expect(source).toMatch(/TITLE_ORIGINAL_KEY|'rillio\.titleOriginalAudio'/);
+        expect(source).toMatch(/TITLE_ORIGINAL_KEY/);
+        expect(source).toMatch(/'rillio\/common\/titleOriginalAudio'/);
+        expect(source).not.toMatch(/'rillio\/common\/wantedStreamAudio'/);
+    });
+});
+
+// The third review (findings N2, N3, N6 and F's recency).
+describe('review 3: the title store never breaks the page, and follows the video played', () => {
+    const decided = (lang, n, video, rules = 1) => ({ lang, n, video, rules });
+    const store = ({ raw = null, save } = {}) => {
+        const box = { raw, reports: [], at: 0 };
+        const titles = require('../src/common/titleOriginalAudio').createTitleOriginals({
+            load: () => box.raw,
+            save: save ?? ((next) => { box.raw = next; }),
+            report: (message, error) => box.reports.push(String(error)),
+            now: () => { box.at += 1; return box.at; },
+        });
+        return { box, titles };
+    };
+    test('N2: a full storage is reported, never thrown into the page', () => {
+        const quota = () => { throw new Error('QuotaExceededError: the quota has been exceeded'); };
+        const { box, titles } = store({ save: quota });
+        expect(() => titles.remember('tt1', decided('jpn', 40, 'tt1:1:1'))).not.toThrow();
+        expect(box.reports.join()).toMatch(/QuotaExceededError/);
+        expect(titles.read('tt1')).toBeNull();
+    });
+    test('N3: each episode\'s full set decides for the episode played next', () => {
+        const { titles } = store();
+        // S01E01: 120 streams, 50 of them anime releases: not anime.
+        titles.remember('tt1', decided(null, 120, 'tt1:1:1'));
+        // S01E05: 40 streams, most of them anime releases.
+        titles.remember('tt1', decided('jpn', 40, 'tt1:1:5'));
+        expect(titles.read('tt1')).toBe('jpn');
+    });
+    test('N3: a decision under older rules is replaced by any full set', () => {
+        const { titles } = store();
+        titles.remember('tt1', decided(null, 120, 'tt1:1:1', 1));
+        titles.remember('tt1', decided('jpn', 30, 'tt1:1:1', 2));
+        expect(titles.read('tt1')).toBe('jpn');
+    });
+    test('N3: the rules version comes from the decider', () => {
+        expect(require('../src/common/streamAudio').TITLE_ORIGINAL_RULES).toEqual(expect.any(Number));
+    });
+    test('F: a smaller sample keeps the decision but refreshes its recency', () => {
+        const { box, titles } = store();
+        titles.remember('tt1', decided('jpn', 40, 'tt1:1:1'));
+        const first = JSON.parse(box.raw).titles.tt1.at;
+        titles.remember('tt1', decided(null, 6, 'tt1:1:1'));
+        const entry = JSON.parse(box.raw).titles.tt1;
+        expect(entry).toMatchObject({ lang: 'jpn', n: 40 });
+        expect(entry.at).toBeGreaterThan(first);
+    });
+});
+
+describe('review 3 N6: a multi-audio release with subtitles in the wanted language is a maybe', () => {
+    test('Multi Audio, English and Spanish subtitles: 1 for English, not 0', () => {
+        const ctx = audioContext({ want: want('eng'), metaId: 'tt1', titleName: 'Frieren' });
+        expect(level(torrentio('Frieren S01E05 1080p Multi Audio Eng Sub Spa Sub'), ctx)).toBe(1);
+        // Subtitles in the language and no multi audio: still a no.
+        expect(level(torrentio('Frieren S01E05 1080p ITA Eng Sub'), ctx)).toBe(0);
     });
 });
 

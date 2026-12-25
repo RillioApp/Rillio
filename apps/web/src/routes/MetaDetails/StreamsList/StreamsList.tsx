@@ -341,6 +341,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, series
                                         addonsLoading={countLoadingAddons}
                                         allAddons={selectedAddon === ALL_ADDONS_KEY}
                                         metaId={metaId ?? null}
+                                        videoId={videoId ?? null}
                                         titleName={metaName ?? null}
                                         episodeName={typeof video?.title === 'string' ? video.title : null}
                                         seriesAudioLanguage={seriesAudioLanguage}
