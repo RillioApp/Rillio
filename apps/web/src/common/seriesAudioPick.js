@@ -27,8 +27,12 @@
 
 const createSeriesAudioPicks = () => {
     let picked = null;
-    // Model reads under way (settle).
+    let picks = 0;
+    // Model reads (settle): how many were asked, how many are under way, and
+    // the latest asked of those answered since none was: { asked, model }.
+    let asks = 0;
     let reading = 0;
+    let latest = null;
     const listeners = new Set();
     const set = (next) => {
         if (next === picked) return;
@@ -38,27 +42,31 @@ const createSeriesAudioPicks = () => {
     return {
         // `from`: the model's value when the pick was made; `open` while a
         // read may still bring another one.
-        pick: (metaId, from, lang) => set({ metaId, from: [from], lang, open: reading > 0 }),
+        pick: (metaId, from, lang) => set({ id: ++picks, metaId, from: [from], lang, open: reading > 0 }),
         clear: () => set(null),
         // Reads the model again: `read` answers { metaId, lang }, the title
         // the model holds and its language, or null when it holds none.
+        // Of overlapping reads the one asked last decides.
         settle: async (read) => {
-            const before = picked;
+            const before = picked === null ? null : picked.id;
+            const asked = ++asks;
+            if (reading === 0) latest = null;
             reading += 1;
-            let model;
             try {
-                model = await read();
+                const model = await read();
+                if (latest === null || latest.asked < asked) latest = { asked, model };
             } finally {
                 reading -= 1;
                 if (picked !== null && picked.open && reading === 0) {
                     // Made during the read: the page may still say the old
                     // value or already the new one.
-                    const from = model && model.metaId === picked.metaId ? [...picked.from, model.lang] : picked.from;
+                    const model = latest === null ? null : latest.model;
+                    const from = model !== null && model.metaId === picked.metaId ? [...picked.from, model.lang] : picked.from;
                     set({ ...picked, from, open: false });
                 }
             }
-            if (before === null || picked !== before) return;
-            set(model !== null && model.metaId === before.metaId ? { ...before, lang: model.lang } : null);
+            if (picked === null || picked.id !== before) return;
+            set(latest.model !== null && latest.model.metaId === picked.metaId ? { ...picked, lang: latest.model.lang } : null);
         },
         effective: (metaId, modelValue) => (picked !== null && picked.metaId === metaId && (picked.open || picked.from.includes(modelValue)) ? picked.lang : modelValue),
         subscribe: (listener) => {

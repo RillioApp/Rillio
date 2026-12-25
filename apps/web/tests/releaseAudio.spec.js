@@ -362,6 +362,43 @@ describe('a flag line that only says subtitles flags subtitle languages, where t
     });
 });
 
+// The sixth review (findings F1, F2, F5, F6).
+describe('review 6', () => {
+    const anime = (stream) => { const audio = parseReleaseAudio(stream, 'Frieren', true); return { named: [...audio.named].sort(), subs: [...audio.subs].sort() }; };
+    test('F1: a bare Dub on an anime title: the tracker and the script speak before the flags', () => {
+        expect(anime(torrentio('Frieren 05 [1080p] Dub Multi Subs', { provider: 'Rutor', flags: 'Multi Subs / 🇬🇧 / 🇷🇺' }))).toEqual({ named: ['rus'], subs: ['eng'] });
+        expect(anime(torrentio('Фрірен 05 [1080p] Dub Multi Subs', { provider: 'Toloka', flags: 'Multi Subs / 🇬🇧 / 🇺🇦' }))).toEqual({ named: ['ukr'], subs: ['eng'] });
+        expect(anime(torrentio('Фрірен 05 [1080p] Dub Multi Subs', { provider: 'Toloka', flags: 'Multi Subs / 🇬🇧' }))).toEqual({ named: [], subs: ['eng'] });
+        expect(anime(torrentio('Frieren 05 [1080p] Dub Multi Subs', { flags: 'Multi Subs / 🇬🇧 / 🇷🇺' }))).toEqual({ named: ['eng'], subs: ['rus'] });
+    });
+    test('F5: a Japanese name does not hide the English of a bare Dub on an anime title, whatever the tracker', () => {
+        expect(anime(torrentio('葬送のフリーレン S01E05 1080p Dub', { provider: '1337x' })).named).toEqual(['eng']);
+    });
+    test.each([
+        ['Movie 2023 1080p Subs ENG FRE-CA ITA', ['eng', 'fra', 'ita']],
+        ['Movie 2023 1080p Subs ENG POR-EU ITA', ['eng', 'ita', 'por']],
+        ['Movie 2023 1080p Subs ENG SPA-AR ITA', ['eng', 'ita', 'spa']],
+        ['Movie 2023 1080p Subs ENG SPA-EU ITA', ['eng', 'ita', 'spa']],
+        ['Movie 2023 1080p Subs ENG-CA ITA', ['eng', 'ita']],
+        ['Movie 2023 1080p Subs ENG-AU ITA', ['eng', 'ita']],
+        ['Movie 2023 1080p Subs CHI-SG ITA', ['ita', 'zho']],
+    ])('F2: %s: subtitles only', (release, subs) => {
+        expect(read(release, {}, 'Movie')).toMatchObject({ named: [], subs });
+    });
+    test('F5: a lowercase two-letter word is no region', () => {
+        expect(read('Movie 2023 1080p Spanish es Sub', {}, 'Movie')).toMatchObject({ named: ['spa'], subs: [] });
+        expect(read('Movie 2023 1080p Spanish ES Sub', {}, 'Movie')).toMatchObject({ named: [], subs: ['spa'] });
+    });
+    test('F6: JP next to another language is Japanese', () => {
+        expect(read('[G] Movie - 05 [ENG JP][Multi-Subs]', { flags: 'Multi Subs / 🇬🇧 / 🇯🇵' }, 'Movie')).toMatchObject({ named: ['eng', 'jpn'], subs: [] });
+        expect(read('Movie 2023 1080p JP-ENG', {}, 'Movie').named).toEqual(['eng', 'jpn']);
+        expect(read('Movie 2023 1080p Subs ENG JP ITA', {}, 'Movie')).toMatchObject({ named: [], subs: ['eng', 'ita', 'jpn'] });
+    });
+    test.each([['[JP-Raws] Movie - 05 [1080p]'], ['Movie.2023.1080p.WEB.x264-JP'], ['Movie.2023.JP.1080p.WEB'], ['Movie 2023 1080p eng jp']])('F6: JP elsewhere is not read: %s', (release) => {
+        expect(read(release, {}, 'Movie').named).not.toContain('jpn');
+    });
+});
+
 // The fourth review (findings R4-1, R4-3).
 describe('review 4 R4-1: a region after a language is part of it, so a subtitle list goes on', () => {
     test('the Erai-raws list', () => {

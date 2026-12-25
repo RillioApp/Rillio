@@ -122,10 +122,11 @@ const SUBTITLE_LIST_CODES = {
 // Sub" the ES is Spanish. The two-letter ones only with a capital ("la",
 // "es" and "us" are words).
 const REGIONS = {
-    por: new Set(['br', 'pt', 'brazil', 'brasil', 'portugal', 'european']),
-    spa: new Set(['la', '419', 'mx', 'es', 'latam', 'latin', 'america', 'american', 'spain', 'european']),
-    eng: new Set(['us', 'gb', 'uk']),
-    zho: new Set(['cn', 'tw', 'hk', 'hans', 'hant', 'simplified', 'traditional']),
+    por: new Set(['br', 'pt', 'brazil', 'brasil', 'portugal', 'eu', 'european']),
+    spa: new Set(['la', '419', 'mx', 'es', 'latam', 'latin', 'america', 'american', 'spain', 'ar', 'eu', 'european']),
+    eng: new Set(['us', 'gb', 'uk', 'ca', 'au']),
+    fra: new Set(['ca']),
+    zho: new Set(['cn', 'tw', 'hk', 'sg', 'hans', 'hant', 'simplified', 'traditional']),
 };
 
 // Words that make the language next to them a subtitle language.
@@ -280,6 +281,13 @@ const joinRegions = (tokens) => {
     return out;
 };
 
+// "[ENG JP]", "JP-ENG": JP is Japanese next to another language; anywhere
+// else it is a country or part of a group's name.
+const readJP = (tokens) => {
+    const isLang = (token) => token !== undefined && classify(token).kind === 'lang';
+    return tokens.map((token, i) => (token === 'JP' && (isLang(tokens[i - 1]) || isLang(tokens[i + 1])) ? 'JPN' : token));
+};
+
 // The addon's language line when it speaks of subtitles alone: flags and
 // subtitle words ("Multi Subs / <flags>", "Subs"). Any other word ("Dual
 // Audio", "Multi Audio", "Dubbed", a release name) makes the flags audio, as
@@ -381,7 +389,7 @@ const parseReleaseAudio = (stream, names, animeTitle = false) => {
     const provider = providerOf(stream && typeof stream.description === 'string' ? cutPart(stream.description) : '');
     const { flags } = flagsOf(text);
     const flagLangs = flagLanguages(text);
-    const items = joinRegions(joinPairs(withoutTitle(tokenize(text), names))).map(classify);
+    const items = readJP(joinRegions(joinPairs(withoutTitle(tokenize(text), names)))).map(classify);
     const named = new Set(flagLangs.audio);
     const subs = new Set();
     let dub = false;
@@ -459,18 +467,17 @@ const parseReleaseAudio = (stream, names, animeTitle = false) => {
     const anime = isAnimeRelease(text, provider);
     const ofAnime = anime || animeTitle;
     // The flags of a "Multi Subs" line the name says nothing of: audio, or
-    // on anime subtitles, but for the language of a bare Dub (English when
-    // it is among them, as without flags; never the original).
+    // on anime subtitles, but for the language of a bare Dub: the one the
+    // tracker or the name's script says (bareDubLang), else the flags' that
+    // is neither the original nor, where the script rules it out, English.
     const unsaid = [...flagLangs.subtitleLine].filter((lang) => !named.has(lang) && !subs.has(lang));
-    const dubbed = ofAnime && bareDub && named.size === 0 ? unsaid.filter((lang) => lang !== 'jpn') : [];
-    const audioFlags = !ofAnime ? unsaid : (dubbed.includes('eng') ? ['eng'] : dubbed);
+    const dubLang = bareDub && named.size === 0 ? bareDubLang(text, provider, ofAnime) : null;
+    const dubbed = ofAnime && bareDub && named.size === 0 ? unsaid.filter((lang) => lang !== 'jpn' && lang !== 'eng') : [];
+    const audioFlags = !ofAnime ? unsaid : (dubLang === 'rus' || (dubLang === 'eng' && unsaid.includes('eng')) ? [dubLang] : dubbed);
     unsaid.forEach((lang) => (audioFlags.includes(lang) ? named : subs).add(lang));
     // A bare "Dub" when nothing else names the language (a Rutor release
     // flagged Russian with "| Dub |" is the Russian dub): see bareDubLang.
-    if (bareDub && named.size === 0) {
-        const lang = bareDubLang(text, provider, ofAnime);
-        if (lang !== null) named.add(lang);
-    }
+    if (dubLang !== null && named.size === 0) named.add(dubLang);
     // "Dual Audio" that lists no language: English plus the original.
     if (dual && named.size === 0) named.add('eng');
     // A dual release is one more language than it may list.
@@ -478,10 +485,10 @@ const parseReleaseAudio = (stream, names, animeTitle = false) => {
     return { flags, named, subs, dub, original, multi, dual, anime };
 };
 
-/** Every audio language a list of streams names (the picker's "In these streams"). */
-const namedLanguages = (streams, names) => {
+/** Every audio language a list of streams names; `names` and `animeTitle` as in parseReleaseAudio. */
+const namedLanguages = (streams, names, animeTitle = false) => {
     const out = new Set();
-    for (const stream of streams) parseReleaseAudio(stream, names).named.forEach((lang) => out.add(lang));
+    for (const stream of streams) parseReleaseAudio(stream, names, animeTitle).named.forEach((lang) => out.add(lang));
     return [...out];
 };
 

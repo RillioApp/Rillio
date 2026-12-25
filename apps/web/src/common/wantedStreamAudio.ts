@@ -90,12 +90,16 @@ const modelSeriesLanguage = ({ selected, metaItem }: any): { metaId: string, lan
 // top (it stays mounted under the player, where the language may have been
 // switched) and ends it when the page goes away. useModelState re-reads the
 // model for the page itself on coming back; the two answers may land in
-// either order (common/seriesAudioPick).
+// either order (common/seriesAudioPick). Not on mount: the page's first
+// state comes from the same model.
 export const useSettledSeriesAudioPick = (): void => {
     const core = useCore();
     const onTop = useRouteOnTop();
+    const covered = React.useRef(false);
     React.useEffect(() => {
-        if (!onTop) return;
+        if (!onTop) covered.current = true;
+        if (!onTop || !covered.current) return;
+        covered.current = false;
         seriesAudioPicks.settle(async () => modelSeriesLanguage(await core.transport.getState('meta_details')))
             .catch((error) => console.error('seriesAudioPick: the meta details could not be read again', error));
     }, [onTop]);

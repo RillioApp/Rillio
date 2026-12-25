@@ -21,7 +21,7 @@
 
 const { resolveColour, streamText, colourKey } = require('../../../common/colourKind');
 const { isSameTorrent, namesEpisodeFile } = require('./cachedEpisodeMatch');
-const { COUNTRY_LANG, flagsOf, namedLanguages, titleNames } = require('../../../common/releaseAudio');
+const { COUNTRY_LANG, flagsOf, namedLanguages } = require('../../../common/releaseAudio');
 const { streamAudio, audioLevel, MATCH } = require('../../../common/streamAudio');
 
 const SIZE_UNITS = { tb: 1099511627776, tib: 1099511627776, gb: 1073741824, gib: 1073741824, mb: 1048576, mib: 1048576 };
@@ -527,10 +527,10 @@ const flagFor = (lang) => {
     return null;
 };
 
-// Every audio language the given streams' names carry (common/releaseAudio;
-// the title's and the episode's own words are not tags).
-/** @type {(streams: any[], titleName: string | null, episodeName?: string | null) => string[]} */
-const availableLanguages = (streams, titleName, episodeName = null) => namedLanguages(streams, titleNames(titleName, episodeName));
+// Every audio language the given streams' names carry, read as the ranking
+// reads them (`ctx`: common/streamAudio audioContext).
+/** @type {(streams: any[], ctx: { titleNames: string[], anime: boolean }) => string[]} */
+const availableLanguages = (streams, ctx) => namedLanguages(streams, ctx.titleNames, ctx.anime);
 
 module.exports = {
     parseStream,

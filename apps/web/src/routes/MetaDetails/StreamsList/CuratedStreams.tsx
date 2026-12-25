@@ -552,6 +552,16 @@ const CuratedStreams = ({ streams, addonsLoading, addonsFailed, allAddons, metaI
         }
     }, [core, profile.settings]);
 
+    const serverUrl = profile.settings.streamingServerUrl;
+
+    // What the colour store read of these torrents' files (one played
+    // episode speaks for its season pack), and the title's audio context.
+    const torrentAudio = useTorrentAudio(streams, serverUrl);
+    const audio = React.useMemo(
+        () => audioContext({ want, metaId, titleName, episodeName, streams, torrentAudio }),
+        [want, metaId, titleName, episodeName, streams, torrentAudio],
+    );
+
     // Two groups: Original and the audio languages this title's streams name on
     // top (the useful answer to "what can I get HERE"), then the whole ISO-639
     // catalog.
@@ -562,7 +572,7 @@ const CuratedStreams = ({ streams, addonsLoading, addonsFailed, allAddons, metaI
         const byLabel = (a: string, b: string) => languages.label(a).localeCompare(languages.label(b));
         // Normalize through toCode so detected/current codes always dedupe against
         // the catalog's canonical ISO 639-2 codes ('deu' and 'ger' are one row).
-        const named = [...new Set(availableLanguages(streams, titleName, episodeName).map((code: string) => languages.toCode(code)))].sort(byLabel);
+        const named = [...new Set(availableLanguages(streams, audio).map((code: string) => languages.toCode(code)))].sort(byLabel);
         // Dedupe the catalog against the top group by code AND by VISUAL IDENTITY
         // (label + flag), so a language never appears twice across the two groups
         // whichever spelling of its code either side arrived with ('deu'/'ger' are
@@ -586,13 +596,12 @@ const CuratedStreams = ({ streams, addonsLoading, addonsFailed, allAddons, metaI
         }
         rest.sort(byLabel);
         return { inStreams: [ORIGINAL, ...named], rest };
-    }, [streams, titleName, episodeName]);
+    }, [streams, audio]);
 
     // The colour store's records for these streams (measured, probed, read
     // in an info window). Answers that arrive while the pointer is over the
     // streams, or while an info window is open, wait until it leaves (see
     // colourProbing.heldColours): a tile never moves under a click.
-    const serverUrl = profile.settings.streamingServerUrl;
     const tauri = useTauriApi();
     const { colours: live, remember } = useRememberedColours(streams, serverUrl);
     const [pointerOver, setPointerOver] = React.useState(false);
@@ -607,13 +616,6 @@ const CuratedStreams = ({ streams, addonsLoading, addonsFailed, allAddons, metaI
     }, [shown]);
     const infoHooks = React.useMemo<InfoHooks>(() => ({ onRead: remember, onOpenChange: setInfoOpen, serverUrl: serverUrl || null }), [remember, serverUrl]);
 
-    // What the colour store read of these torrents' files (one played
-    // episode speaks for its season pack), and the title's audio context.
-    const torrentAudio = useTorrentAudio(streams, serverUrl);
-    const audio = React.useMemo(
-        () => audioContext({ want, metaId, titleName, episodeName, streams, torrentAudio }),
-        [want, metaId, titleName, episodeName, streams, torrentAudio],
-    );
     // The original language decided over all these releases, for the player.
     useRememberedTitleOriginal({ metaId, videoId, titleOriginal: titleOriginalOf(audio), streams, addonsLoading, addonsFailed, allAddons });
 

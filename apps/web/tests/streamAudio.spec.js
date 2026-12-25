@@ -463,6 +463,16 @@ describe('a western release with a "Multi Subs" flag line', () => {
     });
 });
 
+describe('the picker\'s languages in these streams', () => {
+    test('of an anime title: those of a "Multi Subs" line are subtitles there too', () => {
+        const { availableLanguages } = require('../src/routes/MetaDetails/StreamsList/streamQuality');
+        const streams = [torrentio('Frieren.S01E05.1080p.Multi.Subs', { provider: '1337x', flags: 'Multi Subs / 🇬🇧 / 🇮🇹' })];
+        const names = (metaId) => availableLanguages(streams, audioContext({ want: want('eng'), metaId, titleName: 'Frieren', streams })).sort();
+        expect(names('kitsu:1')).toEqual([]);
+        expect(names('tt9')).toEqual(['eng', 'ita']);
+    });
+});
+
 describe('an anime release whose flag line lists subtitles', () => {
     const ctx = (lang) => audioContext({ want: want(lang), metaId: 'kitsu:1', titleName: 'Frieren' });
     const erai = (flags) => torrentio('[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]', { provider: 'NyaaSi', flags });
@@ -579,6 +589,35 @@ describe('review: one picked series language for the whole page (finding 9)', ()
         expect(picks.effective('tt1', 'fra')).toBe('ita');
         // From here it stands as any pick: a newer model value wins.
         expect(picks.effective('tt1', 'deu')).toBe('deu');
+    });
+    test('review 6: of overlapping reads the one asked last decides, in either order of answers', async () => {
+        for (const order of [[0, 1], [1, 0]]) {
+            const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+            picks.pick('tt1', 'jpn', 'eng');
+            const answer = [];
+            const reads = [0, 1].map(() => picks.settle(() => new Promise((resolve) => { answer.push(resolve); })));
+            for (const i of order) {
+                answer[i]({ metaId: 'tt1', lang: ['ita', 'fra'][i] });
+                await reads[i];
+            }
+            expect(picks.effective('tt1', 'jpn')).toBe('fra');
+        }
+    });
+    test('review 6: a pick made during overlapping reads stands on any model until the last answer is in', async () => {
+        const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+        const answer = [];
+        const reads = [0, 1].map(() => picks.settle(() => new Promise((resolve) => { answer.push(resolve); })));
+        picks.pick('tt1', 'jpn', 'ita');
+        // The page has the new model before the store has its answer.
+        expect(picks.effective('tt1', 'fra')).toBe('ita');
+        answer[0]({ metaId: 'tt1', lang: 'fra' });
+        await reads[0];
+        expect(picks.effective('tt1', 'deu')).toBe('ita');
+        answer[1]({ metaId: 'tt1', lang: 'deu' });
+        await reads[1];
+        expect(picks.effective('tt1', 'jpn')).toBe('ita');
+        expect(picks.effective('tt1', 'deu')).toBe('ita');
+        expect(picks.effective('tt1', 'fra')).toBe('fra');
     });
     test('review 5: a read that fails keeps the picks as they were', async () => {
         const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();

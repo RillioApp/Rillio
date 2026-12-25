@@ -11,6 +11,8 @@ const COMMON = path.join(__dirname, '../src/common');
 const load = () => {
     const box = { onTop: true, model: null, reads: 0, stored: null, errors: [] };
     const slots = [];
+    const refs = [];
+    let refAt = 0;
     let at = 0;
     const React = {
         useEffect: (run, deps) => {
@@ -19,6 +21,7 @@ const load = () => {
             const same = before !== undefined && deps.every((dep, k) => Object.is(dep, before.deps[k]));
             slots[i] = same ? before : { run, deps, stale: before };
         },
+        useRef: (value) => { const i = refAt++; refs[i] ??= { current: value }; return refs[i]; },
         useSyncExternalStore: (_, snapshot) => snapshot(),
     };
     const stubs = {
@@ -42,6 +45,7 @@ const load = () => {
         audio: module.exports,
         render: (hook) => {
             at = 0;
+            refAt = 0;
             hook();
             for (const slot of slots) {
                 if (slot.done) continue;
@@ -72,18 +76,22 @@ describe('useSettledSeriesAudioPick', () => {
         page.box.onTop = false;
         page.render(page.audio.useSettledSeriesAudioPick);
         await settled();
-        const reads = page.box.reads;
+        // The page's first state came from the same model: nothing read yet.
+        expect(page.box.reads).toBe(0);
         expect(shown(page, 'jpn')).toBe('eng');
         page.box.onTop = true;
         page.render(page.audio.useSettledSeriesAudioPick);
         await settled();
-        expect(page.box.reads).toBe(reads + 1);
+        expect(page.box.reads).toBe(1);
         expect(shown(page, 'jpn')).toBe('jpn');
     });
     test('a pick made during that read shows although the model comes back different', async () => {
         const page = load();
         page.box.model = details('fra');
-        page.render(page.audio.useSettledSeriesAudioPick);
+        for (const onTop of [true, false, true]) {
+            page.box.onTop = onTop;
+            page.render(page.audio.useSettledSeriesAudioPick);
+        }
         page.audio.pickSeriesAudioLanguage('tt1', 'jpn', 'ita');
         await settled();
         expect(shown(page, 'fra')).toBe('ita');
