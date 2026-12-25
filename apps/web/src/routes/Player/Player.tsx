@@ -434,14 +434,33 @@ const Player = () => {
         seek(time, video.state.duration, video.state.manifest?.name);
     }, [video.state.duration, video.state.manifest]);
 
+    // `skipUpdate` is the hold-to-2x boost: played, never remembered. A real
+    // choice is saved in the stream state, which the core carries to every
+    // later episode of the series (StreamsItem::adjusted_state).
     const onPlaybackSpeedChanged = React.useCallback((rate: number, skipUpdate?: boolean) => {
         video.setPlaybackSpeed(rate);
 
         if (skipUpdate) return;
 
+        if (rate !== playbackSpeed.current) {
+            streamStateChanged({ playbackSpeed: rate });
+        }
         playbackSpeed.current = rate;
+    }, [streamStateChanged]);
 
-    }, []);
+    // The remembered speed, applied once the stream is loaded (a load starts
+    // at 1x, see ShellVideo unload).
+    const storedSpeed = player.streamState?.playbackSpeed;
+    React.useEffect(() => {
+        if (video.state.stream === null) {
+            return;
+        }
+        const rate = typeof storedSpeed === 'number' ? storedSpeed : 1;
+        playbackSpeed.current = rate;
+        if (rate !== 1) {
+            video.setPlaybackSpeed(rate);
+        }
+    }, [storedSpeed, video.state.stream]);
 
     const onVideoScaleChanged = React.useCallback(() => {
         const currentScale = video.state.videoScale || 'contain';

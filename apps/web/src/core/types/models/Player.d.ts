@@ -65,6 +65,7 @@ type StreamState = {
     subtitleSize?: number,
     subtitleOffset?: number,
     audioTrack?: AudioTrackState,
+    playbackSpeed?: number,
     subtitleChoice?: SubtitleChoiceState | null,
     audioLanguage?: string | null,
 };
