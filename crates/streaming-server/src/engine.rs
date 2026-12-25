@@ -3785,7 +3785,31 @@ impl Engine {
         file_idx: usize,
         role: crate::holes::Role,
     ) -> anyhow::Result<crate::holes::PlayerReader> {
-        crate::holes::PlayerReader::open(&self.holes, handle, file_idx, role)
+        crate::holes::PlayerReader::open(&self.holes, handle, file_idx, role, self.player_request())
+    }
+
+    /// Number a request for a reader that comes in now, for
+    /// [`Self::player_reader_at`]: its reads began now, however long opening
+    /// the reader takes. In the same count as [`Self::player_read_mark`].
+    pub fn player_request(&self) -> u64 {
+        self.holes.next_jump()
+    }
+
+    /// [`Self::player_reader`] at `start`, for the request numbered `request`
+    /// ([`Self::player_request`]).
+    pub async fn player_reader_at(
+        &self,
+        handle: &Handle,
+        file_idx: usize,
+        role: crate::holes::Role,
+        start: u64,
+        request: u64,
+    ) -> anyhow::Result<crate::holes::PlayerReader> {
+        let mut reader = crate::holes::PlayerReader::open(&self.holes, handle, file_idx, role, request)?;
+        if start > 0 {
+            reader.jump_to(start, request).await?;
+        }
+        Ok(reader)
     }
 
     /// Where the player's reads stand now, for [`Self::release_player_reads`].

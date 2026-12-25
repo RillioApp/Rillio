@@ -27,6 +27,16 @@
 //!    seek's own read, parked on a hole at its target or on the way there,
 //!    waits for its piece like any other (round 7: released, it handed mpv
 //!    zeros over HTTP, and mpv's resync then held the next seek for good).
+//!    A jump counts from when it was asked for
+//!    ([`crate::Engine::player_request`]), not from when its reader was open:
+//!    over HTTP an earlier seek's request may still be opening when the mark
+//!    is taken, and its read, parked later, holds the seek like any earlier
+//!    one. The seek's own request cannot be mistaken for one of those: the
+//!    player makes it after the seek was queued, so after the mark. Known
+//!    limit: an earlier seek's request that reaches the engine only after the
+//!    mark (still on its way through the socket, or the second one of a seek
+//!    that makes several) looks like the seek's own and is not released; the
+//!    seek then waits for that read's piece, and the shell logs it.
 //!    An ask answers only the read parked at that moment
 //!    ([`ReadOutcome::Released`]), and any read again at that same offset for
 //!    [`RELEASE_WINDOW`], so the demuxer thread comes back and runs the seek;
@@ -334,6 +344,9 @@ pub struct ParkedHole {
     pub at: u64,
     /// The gap, as file offsets.
     pub gap: Range<u64>,
+    /// The number of the jump the read began at: past a mark
+    /// ([`crate::Engine::player_read_mark`]) when it began after it.
+    pub jump: u64,
 }
 
 impl ParkFlags {
@@ -444,8 +457,11 @@ impl HoleHub {
         self.events.subscribe()
     }
 
-    /// The next jump's number.
-    fn next_jump(&self) -> u64 {
+    /// The next jump's number. Taken when the jump is asked for, not when it
+    /// is done: opening a reader may take a while (the HTTP route looks up
+    /// the torrent first), and a mark taken meanwhile is a later seek's,
+    /// which this jump's reads may hold.
+    pub(crate) fn next_jump(&self) -> u64 {
         self.jumps.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -503,7 +519,7 @@ impl HoleHub {
             .filter_map(|(&reader, slot)| {
                 let park = slot.park();
                 let gap = park.hole.clone()?;
-                Some((reader, ParkedHole { at: park.at?, gap }))
+                Some((reader, ParkedHole { at: park.at?, gap, jump: slot.jump.load(Ordering::SeqCst) }))
             })
             .max_by_key(|(reader, _)| *reader)
             .map(|(_, hole)| hole)
@@ -572,13 +588,13 @@ impl HoleHub {
         (round.generation >= asked && round.ran).then_some(round.at)
     }
 
-    fn register(&self, info_hash: &str, file_idx: usize, role: Role) -> (u64, Arc<Slot>) {
+    fn register(&self, info_hash: &str, file_idx: usize, role: Role, jump: u64) -> (u64, Arc<Slot>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(Slot {
             info_hash: info_hash.to_owned(),
             file_idx,
             role,
-            jump: AtomicU64::new(self.next_jump()),
+            jump: AtomicU64::new(jump),
             park: Mutex::new(ParkFlags::default()),
             lowest_seek: Mutex::new(None),
             wake: Notify::new(),
@@ -681,7 +697,9 @@ pub struct PlayerReader {
 }
 
 impl PlayerReader {
-    pub(crate) fn open(hub: &Arc<HoleHub>, handle: &Handle, file_idx: usize, role: Role) -> anyhow::Result<Self> {
+    /// `jump`: the number of the open ([`HoleHub::next_jump`]), taken when it
+    /// was asked for.
+    pub(crate) fn open(hub: &Arc<HoleHub>, handle: &Handle, file_idx: usize, role: Role, jump: u64) -> anyhow::Result<Self> {
         let metadata = handle.metadata.load_full().ok_or_else(|| anyhow::anyhow!("torrent metadata is not resolved"))?;
         let file = metadata
             .file_infos
@@ -694,7 +712,7 @@ impl PlayerReader {
         };
         let stream = Arc::clone(handle).stream(file_idx)?;
         let info_hash = handle.info_hash().as_string();
-        let (id, slot) = hub.register(&info_hash, file_idx, role);
+        let (id, slot) = hub.register(&info_hash, file_idx, role, jump);
         Ok(Self {
             stream: Box::new(stream),
             handle: Arc::clone(handle),
@@ -727,6 +745,12 @@ impl PlayerReader {
 
     /// Reposition.
     pub async fn seek(&mut self, pos: u64) -> std::io::Result<u64> {
+        let jump = self.hub.next_jump();
+        self.jump_to(pos, jump).await
+    }
+
+    /// Go to `pos`, as the jump numbered `jump`.
+    pub(crate) async fn jump_to(&mut self, pos: u64, jump: u64) -> std::io::Result<u64> {
         let at = self.stream.seek(SeekFrom::Start(pos)).await?;
         if at != self.pos {
             // A jump (a seek to where the reader already is is none).
@@ -742,7 +766,7 @@ impl PlayerReader {
         // from now on began after it.
         let mut flags = self.slot.park();
         flags.released = None;
-        self.slot.jump.store(self.hub.next_jump(), Ordering::SeqCst);
+        self.slot.jump.store(jump, Ordering::SeqCst);
         drop(flags);
         Ok(at)
     }

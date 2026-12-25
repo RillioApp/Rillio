@@ -709,7 +709,13 @@ async fn a_park_is_stuck_only_on_its_own_hole_verdict() {
         // Parked, every peer known tried: all that is missing is the verdict.
         tokio::time::sleep(WATCH_TICK * 2).await;
         wait_for("every peer tried", || handle.piece_picture(MISSING as u32..MISSING as u32 + 1).is_ok_and(|p| p.untried_peers == 0)).await;
-        let stuck = || a.player_hole(&ih, 0).map(|h| (h.at, h.gap));
+        let mark = a.player_read_mark();
+        let stuck = || {
+            a.player_hole(&ih, 0).map(|h| {
+                assert!(h.jump <= mark, "the read began before a mark taken now: jump {}, mark {mark}", h.jump);
+                (h.at, h.gap)
+            })
+        };
         let before = (parked_at.elapsed(), stuck());
         let event = tokio::time::timeout(verdict_bound(), holes.recv()).await.expect("a hole verdict").unwrap();
         let on_verdict = stuck();
@@ -887,6 +893,45 @@ async fn a_release_never_answers_a_read_begun_after_its_seek() {
     assert_eq!(refused, 0, "asked within JUMP_GRACE");
     assert!(read.is_err(), "a refused ask answered the read later: {read:?}");
     drop(player);
+    b.session().stop().await;
+    a.session().stop().await;
+}
+
+/// The viewer holds an arrow key across a hole, over HTTP: an earlier seek's
+/// request came in, and while it is still being opened the last seek is
+/// queued and takes its mark. The earlier request's reader opens after that
+/// mark and parks on the hole, with the last seek queued behind it: it is
+/// released for that seek. The last seek's own request comes in after its
+/// mark, and is not, however long the asks go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_an_earlier_seek_asked_for_is_released_though_it_opened_after_the_mark() {
+    let data: Vec<u8> = payload().iter().map(|b| b ^ 0x69).collect();
+    let Swarm { a, handle, ih, b, player, _cleanup, .. } = swarm("held", "holes-late-reader.bin", &data).await;
+    drop(player);
+    let mut buf = vec![0u8; PIECE];
+    let gap = (MISSING * PIECE) as u64;
+    let past_the_grace = JUMP_GRACE + PARK_PROOF * 2;
+
+    let earlier = a.player_request();
+    let mark = a.player_read_mark();
+    let mut reader = a.player_reader_at(&handle, 0, Role::Player, gap, earlier).await.unwrap();
+    let (read, ()) = tokio::join!(tokio::time::timeout(past_the_grace, reader.read(&mut buf)), async {
+        let deadline = Instant::now() + past_the_grace;
+        while a.release_player_reads(&ih, mark) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let read = read.expect("the last seek is held by the earlier one's read, and nothing releases it").unwrap();
+    assert_eq!(read, ReadOutcome::Released(PIECE));
+    drop(reader);
+
+    let mark = a.player_read_mark();
+    let own = a.player_request();
+    let mut reader = a.player_reader_at(&handle, 0, Role::Player, gap, own).await.unwrap();
+    let (read, released) = tokio::join!(tokio::time::timeout(past_the_grace, reader.read(&mut buf)), asked_for(&a, &ih, mark, past_the_grace));
+    assert!(read.is_err(), "the seek's own read was answered without its piece: {read:?}");
+    assert_eq!(released, 0, "nothing the seek waited for is left to release");
+    drop(reader);
     b.session().stop().await;
     a.session().stop().await;
 }

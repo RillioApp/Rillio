@@ -102,6 +102,9 @@ async fn handle_stream(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
+    // Before anything that waits: a seek of the player's made while this
+    // request is still being opened is a later one (crate::holes).
+    let request = engine.player_request();
     if !torrent::is_valid_infohash(&info_hash) {
         return err500();
     }
@@ -190,7 +193,7 @@ async fn handle_stream(
     }
 
     let role = if flags.player { Role::Player } else { Role::Other };
-    let body = match open_body(&engine, &handle, i, start, content_len, role).await {
+    let body = match open_body(&engine, &handle, i, start, content_len, role, request).await {
         Ok(b) => b,
         Err(e) => {
             tracing::error!("stream {info_hash}: open_body failed: {e:#}");
@@ -230,11 +233,9 @@ async fn open_body(
     start: u64,
     len: u64,
     role: Role,
+    request: u64,
 ) -> anyhow::Result<Body> {
-    let mut reader = engine.player_reader(handle, file_id, role)?;
-    if start > 0 {
-        reader.seek(start).await?;
-    }
+    let reader = engine.player_reader_at(handle, file_id, role, start, request).await?;
     let chunks = futures_util::stream::unfold(
         (reader, len, vec![0u8; BODY_CHUNK_BYTES]),
         |(mut reader, remaining, mut buf)| async move {
