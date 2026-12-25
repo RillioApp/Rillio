@@ -6,6 +6,168 @@ The published crate, copied from the crates.io package as it is, with the
 changes listed below. `[patch.crates-io]` in `crates/streaming-server/Cargo.toml` and in
 `apps/desktop/src-tauri/Cargo.toml` points both workspaces at this copy.
 
+### Change 11: the session's keep-alive interval reaches every torrent's peers
+
+`src/torrent_state/mod.rs`, `src/session.rs`, `src/torrent_state/live/mod.rs`.
+Ours. 8.1.1 merges `PeerConnectionOptions::keep_alive_interval` into a
+torrent's peer options at add and then drops it (`ManagedTorrentOptions`
+carried only the connect and read/write timeouts), so every peer
+connection kept the 120 s default (upstream main does the same,
+2026-12-18). `ManagedTorrentOptions::peer_keep_alive_interval` now carries
+it to both the outgoing and the incoming connection.
+
+Why it matters here: the engine drops a connection silent for 60 s
+(`PEER_READ_WRITE_TIMEOUT` in `src/engine.rs`), so two engines with
+nothing to ask of each other dropped their connection every 60 s, and an
+incoming peer dropped that way is never redialed. The engine now sends a
+keep-alive every 30 s (`PEER_KEEP_ALIVE`). Test:
+`crates/streaming-server/tests/idle_peers_stay_connected.rs` (an idle
+connection watched for 90 s: dead with one error before, live after).
+
+Also in `src/peer_connection.rs` (review round 3): the writer waited for
+its next message under a fresh `timeout(keep_alive_interval, ..)` each time
+round its loop, and a Have the peer does not need (it has the piece) went
+round the loop without writing anything, restarting the wait. While pieces
+completed more often than the interval, a peer that has them (a seeder we
+are not asking anything of) heard nothing at all and dropped us. The
+keep-alive is now due an interval after the last write (`sleep_until`),
+whatever woke the writer meanwhile. Test:
+`crates/streaming-server/tests/keep_alive_under_haves.rs` (a bare peer
+that has every piece, while about a piece a second completes from another:
+silent 45 s of 45 s before, longest silence 30.0 s after).
+
+### Change 10: a piece completed after its reservation was released is still checked
+
+`src/torrent_state/live/mod.rs` (`write_to_disk`), `src/rillio_probe.rs`.
+Ours; upstream main has the same return (read 2026-12-18).
+
+A chunk write passes the steal check (the piece is still this peer's) and
+then marks its chunk. If the peer dies in between, Change 9's
+`on_peer_died` releases the piece: out of `inflight_pieces`, back to the
+queue, chunk bits reset. When the write then marked the chunk that
+completed the piece, it found no reservation and returned without checking
+the piece. The piece was left with every chunk bit set, not had, not
+checked: each later copy of it was "done by someone else, ignoring", so it
+never downloaded, and a stream stalled on it for good. Now a completed
+piece is always checked; the reservation, if any (another peer may have
+taken it in the meantime), is removed as before, and the download time is
+counted only when the reservation said when it started.
+
+Seen once in review round 2 as the setup of
+`tests/torrent_holes.rs::a_holder_being_redialed_is_never_a_hole` losing
+one piece. The probe event `ProbeEvent::ChunkWriteStarting` (emitted after
+the steal check, compiled out without the probe feature) lets
+`crates/streaming-server/tests/completed_piece_is_checked.rs` hold that
+window open: 3 runs of 3 lost the piece before, 3 of 3 pass after.
+
+Also in `src/chunk_tracker.rs` (`mark_piece_downloaded`, review round 3):
+the release put the piece back in the download queue, and the late check
+marked it had without taking it out, so another peer downloaded it again,
+and that copy was counted, timed and announced (Have) a second time. Now a
+had piece leaves the queue, `mark_piece_downloaded` says whether the piece
+was new, and `write_to_disk` counts and announces only a new one. The same
+test checks that no peer downloads the piece again (piece 7 was downloaded
+again from the second seeder before, not after).
+
+### Change 9: a dead or finished peer no longer strands a piece (upstream 9.x semantics)
+
+`src/torrent_state/live/mod.rs`, `src/torrent_state/live/peers/mod.rs`.
+The behaviour of upstream rqbit 9.x (read on main, 2026-12-18; there the
+code moved into `PieceTracker`), ported onto 8.1.1's layout. Three bugs,
+all seen together on one loopback swarm (`tests/torrent_holes.rs`, step d)
+and all on the path of a torrent stuck on its last pieces:
+
+- `on_peer_died`: a live peer's entries in `inflight_pieces` were left
+  behind (only its chunk requests were reset). A streamed piece stayed
+  reserved by a dead peer, so no live peer could take it through the
+  stream's priority list. Now the dead peer's pieces leave
+  `inflight_pieces` and go back to the queue (upstream
+  `release_pieces_owned_by`).
+- `try_steal_old_slow_piece` took the oldest in-flight piece without
+  asking whether the stealing peer has it, and then requested it from
+  that peer. A librqbit peer answers a request for a piece it lacks by
+  hanging up ("got request for a chunk that is not ready to upload"):
+  measured on the loopback swarm, the steal of the stranded piece cost
+  the torrent its only other peer. Now it steals only a piece its own
+  bitfield shows (upstream `peer_has_piece`). The bitfield is copied
+  before the state lock, keeping the lock order Change 1 relies on.
+- `task_peer_chunk_requester`: a finished torrent hung up on any peer that
+  was not (yet) interested. A leecher sends its bitfield before its
+  `interested`, so a librqbit seeder hung up on every leecher, at once,
+  and never dialed it again. Now it hangs up only on a peer that is not
+  interested AND has every piece (upstream
+  `is_peer_not_interested_and_has_full_torrent`).
+
+Before this change step d of `tests/torrent_holes.rs` failed: the full
+seeder that dialed in was hung up on at once, and the steal then dropped
+the other peer. After it, the missing piece arrives 62 ms after the seeder
+starts.
+
+### Change 8: what the swarm holds, and a peer search on demand
+
+`src/torrent_state/mod.rs`, `src/torrent_state/live/mod.rs`,
+`src/torrent_state/live/peer/mod.rs`, `src/session.rs`, `src/lib.rs`.
+Ours, not an upstream port.
+
+The engine needs two things 8.1.1 does not offer, to tell a hole (a piece
+no peer is known to have) from a slow piece, and to look harder for peers
+while the player waits on one (`crates/streaming-server/src/holes.rs`):
+
+- `ManagedTorrent::piece_picture(pieces)` -> `PiecePicture`: from the
+  first piece of the range, how many pieces in a row are neither had here
+  nor claimed by a peer (`unclaimed`), what ends that run (`PieceStop::Had`,
+  `PieceStop::Claimed`, or the range's end), how many peers are live with
+  known pieces and how many are not known yet. One walk of the peer table
+  (`TorrentStateLive::swarm_view`) that scans each bitfield only up to the
+  earliest claimed piece found so far, and stops at the first piece had,
+  so a parked read pays for its gap, not for the rest of the file.
+  Read-only; an error when the torrent is not live.
+  - Claimed: a live peer's bitfield has it, or a peer that librqbit will
+    redial advertised it the last time it was live (`Peer::last_advertised`,
+    set in `on_peer_died` when a retry is scheduled, kept across redials
+    that fail, cleared when the peer is no longer needed, gone with the
+    peer when its backoff gives up after a day). So a holder that chokes,
+    is slow, or keeps dropping and reconnecting is never taken for nobody.
+  - Not known yet: live with an empty bitfield (no bitfield yet, or a
+    super-seeder that revealed nothing; one that revealed some pieces
+    looks like a peer with only those, a known limit), queued, being
+    dialed, or an outgoing peer waiting out its backoff. An incoming peer
+    that died is never redialed and does not count.
+  - Not tried yet (`untried_peers`, a part of the above, added in review
+    round 2): queued or being dialed and never failed (librqbit's per-peer
+    `errors` is 0). holes.rs waits for these however long it takes; only a
+    peer that was tried and failed stops holding the verdict after the
+    patience.
+- `ManagedTorrent::search_peers_now(extra_trackers) -> Result<u64>`: asks
+  the peer adder (`spawn_peer_adder`, which now also selects on
+  `peer_search`) for a search and returns the request's generation. It
+  fails, and nothing is asked, when the torrent is private, when whether
+  it is private is not known (fail closed), when it is not live, or when no
+  peer adder runs. A search is NOT a re-announce: the adder starts a new
+  DHT lookup (the previous search's lookup ends; each ends after
+  `SEARCH_DHT_LOOKUP_SPAN`, two minutes, at the latest) and a first announce to
+  those of the extra trackers that no stream of this torrent announces to
+  yet (`Session::make_search_rx`); each of those then keeps its own
+  interval. Trackers already announced to are left on their schedule, so
+  no tracker is announced to ahead of its interval or min interval, and a
+  private torrent finds peers on its tracker's schedule only. In the app
+  the extras are the bundled public trackers, which every add already
+  announces to, so a search is in practice the DHT lookup.
+- `ManagedTorrent::peer_search_round()` -> `PeerSearchRound { generation,
+  ran, at }`: the adder's answer to the latest request it took up
+  (requests that arrive together are run as one, under the latest
+  generation). `ran` is false when there was nothing to search with (no
+  DHT, no new tracker: logged as a warning). holes.rs counts a round only
+  if its generation answers a request made after the read parked and it
+  ran, so a search that did not run cannot settle a verdict.
+
+The rate of searches is the caller's (`MIN_SEARCH_INTERVAL` in holes.rs).
+Tests: `crates/streaming-server/tests/torrent_holes.rs` (the torrent's own
+UDP tracker answers with a 1800 s interval and hears nothing more after the
+park; a search tracker hears one first announce; a holder that serves a
+corrupt piece and is redialed is never a hole while watched past the
+patience).
+
 ### Change 7: incoming connections open and close on a live session
 
 `src/rillio_incoming.rs` (new), `src/session.rs`, `src/torrent_state/mod.rs`,

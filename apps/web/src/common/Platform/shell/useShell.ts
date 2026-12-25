@@ -26,7 +26,7 @@ const off = (name: string, listener: (arg: any) => void) => events.off(name, lis
 // In the shell every send goes over Tauri's invoke, waiting for the API if a
 // send comes first; never chrome.webview.postMessage, which the shell drops
 // without a word (shellBridge.js says why).
-const send: (method: string, ...args: (string | number | object)[]) => void = createShellSend({
+const send: (method: string, ...args: (string | number | object)[]) => Promise<boolean> = createShellSend({
     inShell: isShell,
     getApi: getTauri,
     postMessage: (message: string) => {

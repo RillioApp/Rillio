@@ -34,6 +34,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # The model download tests (src/download.rs) stand up a local range-capable
 # HTTP server. Same axum line the streaming server pulls in.
 axum = "0.8"
+# The hole test (src/hole_skip.rs) seeds a loopback swarm with a librqbit
+# session of its own and hashes the pieces of its torrent. Both are already
+# in the graph through the streaming server (the [patch] below applies), so
+# this adds no crate, only the names.
+librqbit = { version = "=8.1.1", default-features = false }
+librqbit-sha1-wrapper = { version = "4.1", default-features = false, features = ["sha1-crypto-hash"] }
 
 [dependencies]
 tauri = { version = "2", features = [] }

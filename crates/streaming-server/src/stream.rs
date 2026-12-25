@@ -12,11 +12,16 @@ use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
+use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
 
 use crate::engine::{Engine, FileRef, Handle};
+use crate::holes::{ReadOutcome, Role};
 use crate::torrent;
+
+/// The most one body chunk carries. A read returns at most to the end of the
+/// piece under it, so this bounds memory per response, not throughput.
+const BODY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// `contentFeatures.dlna.org` - byte-for-byte from server.js:18291, including
 /// the embedded space after `017000` (a blob bug we reproduce for parity).
@@ -65,6 +70,11 @@ struct Flags {
     /// `sources` on the url as they are, `tracker:<url>` and `dht:<ih>`),
     /// for a fresh add. The engine vets them ([`crate::trackers`]).
     trackers: Vec<String>,
+    /// `?player=1`: the desktop shell's own player reads this response (the
+    /// shell adds it to the stream urls it plays). Only such a reader is
+    /// released when the player seeks ([`crate::holes::Role`]); a seek
+    /// preview or an external player is not.
+    player: bool,
 }
 
 fn parse_flags(query: &Option<String>) -> Flags {
@@ -77,6 +87,7 @@ fn parse_flags(query: &Option<String>) -> Flags {
             "subtitles" => flags.subtitles = Some(v.into_owned()),
             "f" => flags.f.push(v.into_owned()),
             "tr" => flags.trackers.push(v.into_owned()),
+            "player" => flags.player = v == "1",
             _ => {}
         }
     }
@@ -91,6 +102,9 @@ async fn handle_stream(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
+    // Before anything that waits: a seek of the player's made while this
+    // request is still being opened is a later one (crate::holes).
+    let request = engine.player_request();
     if !torrent::is_valid_infohash(&info_hash) {
         return err500();
     }
@@ -178,7 +192,8 @@ async fn handle_stream(
         return (status, resp_headers).into_response();
     }
 
-    let body = match open_body(&handle, i, start, content_len).await {
+    let role = if flags.player { Role::Player } else { Role::Other };
+    let body = match open_body(&engine, &handle, i, start, content_len, role, request).await {
         Ok(b) => b,
         Err(e) => {
             tracing::error!("stream {info_hash}: open_body failed: {e:#}");
@@ -188,15 +203,64 @@ async fn handle_stream(
     (status, resp_headers, body).into_response()
 }
 
-/// Open a librqbit FileStream, seek to `start`, limit to `len` bytes, and adapt
-/// it to an axum body. The read parks until each covering piece is verified and
-/// the seek re-prioritizes download (librqbit FileStream; spec §4).
-async fn open_body(handle: &Handle, file_id: usize, start: u64, len: u64) -> anyhow::Result<Body> {
-    let mut fs = Arc::clone(handle).stream(file_id)?;
-    if start > 0 {
-        fs.seek(std::io::SeekFrom::Start(start)).await?;
-    }
-    Ok(Body::from_stream(ReaderStream::new(fs.take(len))))
+/// Open a reader on the file ([`crate::holes::PlayerReader`] over a librqbit
+/// FileStream), seek to `start`, limit to `len` bytes, and adapt it to an axum
+/// body. A read parks until its piece is verified, and the seek
+/// re-prioritizes the download (librqbit FileStream; spec §4).
+///
+/// A player reader that gets released answers that one read of a missing
+/// piece with ZEROS (never written to the cache, never marked as had: this
+/// response only); the next read waits for its piece again. Zeros, not a
+/// cut body (the HTTP form of the read error the `rillio://` byte plane
+/// answers with). Measured 2026-12-18 (desktop
+/// `stream_cb::tests::measure_http_release_arms_on_mkv_and_mp4`, production
+/// libmpv, MKV and MP4; the test asserts it): with zeros a seek past the gap
+/// plays at its target 232-234 ms after the seek, and a seek into the gap
+/// parks again on a new request; a cut body never lets the seek happen,
+/// because ffmpeg reconnects at the very offset that is missing ("Will
+/// reconnect at ...") and parks the demuxer thread again. The player
+/// releases only after it queued a seek that reopens the stream (a target
+/// its demuxer cache holds is not released), so its demuxer discards what
+/// this connection still delivers. One read's zeros may not be enough: when
+/// they start on a Matroska element, mpv's demuxer resyncs, scanning on for
+/// the next cluster without looking at the queued seek (mpv's "Corrupt file
+/// detected", traced 2026-12-25), so the player asks again until its seek
+/// ran (desktop `hole_skip::Seeks`).
+async fn open_body(
+    engine: &Engine,
+    handle: &Handle,
+    file_id: usize,
+    start: u64,
+    len: u64,
+    role: Role,
+    request: u64,
+) -> anyhow::Result<Body> {
+    let reader = engine.player_reader_at(handle, file_id, role, start, request).await?;
+    let chunks = futures_util::stream::unfold(
+        (reader, len, vec![0u8; BODY_CHUNK_BYTES]),
+        |(mut reader, remaining, mut buf)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            let want = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
+            let chunk = match reader.read(&mut buf[..want]).await {
+                Ok(ReadOutcome::Data(n)) => Ok(Bytes::copy_from_slice(&buf[..n])),
+                Ok(ReadOutcome::Released(n)) => match reader.advance_released(n).await {
+                    Ok(()) => Ok(Bytes::from(vec![0u8; n])),
+                    Err(e) => Err(e),
+                },
+                Ok(ReadOutcome::Eof) => return None,
+                Err(e) => Err(e),
+            };
+            let remaining = match &chunk {
+                Ok(bytes) => remaining - bytes.len() as u64,
+                // An error ends the body after it is sent.
+                Err(_) => 0,
+            };
+            Some((chunk, (reader, remaining, buf)))
+        },
+    );
+    Ok(Body::from_stream(chunks))
 }
 
 /// Best-effort tail prefetch. On the first stream of `(info_hash, file_id)`,

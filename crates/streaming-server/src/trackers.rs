@@ -41,10 +41,11 @@ pub const TRACKER_VET_DEADLINE: Duration = Duration::from_secs(2);
 pub enum TrackerReach {
     /// Public addresses only (the app).
     Public,
-    /// Public addresses and this machine's loopback: an engine built
-    /// local-only, whose tests run their trackers on 127.0.0.1. Private and
-    /// link-local addresses stay refused.
-    PublicAndLoopback,
+    /// This machine's loopback only: an engine built local-only, whose tests
+    /// run their trackers on 127.0.0.1 and which must reach nothing off the
+    /// machine. A host name is refused without being looked up (a lookup is
+    /// itself a query that may leave the machine).
+    LoopbackOnly,
 }
 
 /// Why a tracker was refused.
@@ -55,6 +56,8 @@ pub enum Refused {
     Scheme(String),
     NoHost,
     Blocked(IpAddr),
+    /// Off this machine, for an engine that may reach loopback only.
+    OffMachine,
     Unresolved,
     OverCap,
 }
@@ -86,11 +89,12 @@ fn check_form(tracker: &str) -> Result<Url, Refused> {
 }
 
 fn check_ip(ip: IpAddr, reach: TrackerReach) -> Result<(), Refused> {
-    let loopback_ok = reach == TrackerReach::PublicAndLoopback && ip.is_loopback();
-    if crate::ssrf::is_blocked_ip(ip) && !loopback_ok {
-        return Err(Refused::Blocked(ip));
+    match reach {
+        TrackerReach::Public if crate::ssrf::is_blocked_ip(ip) => Err(Refused::Blocked(ip)),
+        TrackerReach::Public => Ok(()),
+        TrackerReach::LoopbackOnly if ip.is_loopback() => Ok(()),
+        TrackerReach::LoopbackOnly => Err(Refused::OffMachine),
     }
-    Ok(())
 }
 
 /// The system resolver. `lookup_host` runs `getaddrinfo` on the blocking
@@ -112,13 +116,20 @@ where
         None => Err(Refused::NoHost),
         Some(Host::Ipv4(v4)) => check_ip(IpAddr::V4(v4), reach),
         Some(Host::Ipv6(v6)) => check_ip(IpAddr::V6(v6), reach),
-        Some(Host::Domain(name)) => {
-            let addrs = resolve(name.to_owned()).await.map_err(|_| Refused::Unresolved)?;
-            if addrs.is_empty() {
-                return Err(Refused::Unresolved);
+        Some(Host::Domain(name)) => match name.parse::<IpAddr>() {
+            // A `udp://` url is not a "special" scheme to the url crate, so
+            // its IPv4 literal arrives as a domain: an address is checked as
+            // one, with no lookup.
+            Ok(ip) => check_ip(ip, reach),
+            Err(_) if reach == TrackerReach::LoopbackOnly => Err(Refused::OffMachine),
+            Err(_) => {
+                let addrs = resolve(name.to_owned()).await.map_err(|_| Refused::Unresolved)?;
+                if addrs.is_empty() {
+                    return Err(Refused::Unresolved);
+                }
+                addrs.into_iter().try_for_each(|ip| check_ip(ip, reach))
             }
-            addrs.into_iter().try_for_each(|ip| check_ip(ip, reach))
-        }
+        },
     }
 }
 
@@ -138,16 +149,17 @@ pub async fn vet(raw: &str, reach: TrackerReach) -> Result<Url, Refused> {
 /// [`MAX_OWN_TRACKERS`] of what is left vetted, all at once, within
 /// [`TRACKER_VET_DEADLINE`]. The rest are refused unresolved, so a source
 /// listing thousands costs at most [`MAX_OWN_TRACKERS`] lookups.
-pub async fn vetted(own: &[String], always: &[&str], reach: TrackerReach) -> Vec<String> {
+pub async fn vetted<S: AsRef<str>>(own: &[String], always: &[S], reach: TrackerReach) -> Vec<String> {
     vetted_with(own, always, reach, system_resolve).await
 }
 
-async fn vetted_with<F, Fut>(own: &[String], always: &[&str], reach: TrackerReach, resolve: F) -> Vec<String>
+async fn vetted_with<S, F, Fut>(own: &[String], always: &[S], reach: TrackerReach, resolve: F) -> Vec<String>
 where
+    S: AsRef<str>,
     F: Fn(String) -> Fut,
     Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
 {
-    let always: HashSet<String> = always.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let always: HashSet<String> = always.iter().map(|t| t.as_ref().to_ascii_lowercase()).collect();
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     let mut over_cap = 0usize;
@@ -194,6 +206,8 @@ mod tests {
     use super::*;
 
     const PUBLIC: &str = "udp://93.184.216.34:1337/announce";
+    /// No engine defaults to leave out.
+    const NO_DEFAULTS: &[&str] = &[];
 
     async fn one(raw: &str, reach: TrackerReach) -> Result<Url, Refused> {
         vet(raw, reach).await
@@ -266,18 +280,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_local_only_engine_may_use_loopback_but_still_not_the_lan() {
-        assert!(one("udp://127.0.0.1:6969/announce", TrackerReach::PublicAndLoopback).await.is_ok());
-        assert_eq!(
-            one("udp://192.168.1.1:6969/announce", TrackerReach::PublicAndLoopback).await,
-            Err(Refused::Blocked("192.168.1.1".parse().unwrap()))
-        );
+    async fn a_local_only_engine_may_use_loopback_and_nothing_else() {
+        assert!(one("udp://127.0.0.1:6969/announce", TrackerReach::LoopbackOnly).await.is_ok());
+        assert!(one("http://[::1]:80/announce", TrackerReach::LoopbackOnly).await.is_ok());
+        for t in ["udp://192.168.1.1:6969/announce", PUBLIC, "http://169.254.169.254/latest"] {
+            assert_eq!(one(t, TrackerReach::LoopbackOnly).await, Err(Refused::OffMachine), "{t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_only_engine_looks_no_name_up() {
+        let own = vec!["udp://tracker.example:80/announce".to_owned(), "udp://localhost:6969/announce".to_owned()];
+        let asked = std::sync::Mutex::new(Vec::new());
+        let kept = vetted_with(&own, NO_DEFAULTS, TrackerReach::LoopbackOnly, recording_resolver(&asked)).await;
+        assert!(kept.is_empty(), "a name may point anywhere: refused");
+        assert!(asked.into_inner().unwrap().is_empty(), "and never looked up");
     }
 
     #[tokio::test]
     async fn trackers_past_the_count_bound_are_dropped() {
         let own: Vec<String> = (0..MAX_OWN_TRACKERS + 8).map(|i| format!("udp://93.184.216.34:{}/announce", 1000 + i)).collect();
-        let kept = vetted(&own, &[], TrackerReach::Public).await;
+        let kept = vetted(&own, NO_DEFAULTS, TrackerReach::Public).await;
         assert_eq!(kept, own[..MAX_OWN_TRACKERS].to_vec(), "the first ones, in order");
     }
 
@@ -301,7 +324,7 @@ mod tests {
     async fn a_thousand_trackers_cost_at_most_the_cap_in_lookups() {
         let own: Vec<String> = (0..1000).map(|i| format!("tracker:udp://t{i}.example:80/announce")).collect();
         let asked = std::sync::Mutex::new(Vec::new());
-        let kept = vetted_with(&own, &[], TrackerReach::Public, recording_resolver(&asked)).await;
+        let kept = vetted_with(&own, NO_DEFAULTS, TrackerReach::Public, recording_resolver(&asked)).await;
         let asked = asked.into_inner().unwrap();
         assert_eq!(asked.len(), MAX_OWN_TRACKERS, "only the capped candidates are resolved");
         let first: Vec<String> = (0..MAX_OWN_TRACKERS).map(|i| format!("t{i}.example")).collect();
@@ -319,7 +342,7 @@ mod tests {
         ];
         let asked = std::sync::Mutex::new(Vec::new());
         let started = tokio::time::Instant::now();
-        let kept = vetted_with(&own, &[], TrackerReach::Public, recording_resolver(&asked)).await;
+        let kept = vetted_with(&own, NO_DEFAULTS, TrackerReach::Public, recording_resolver(&asked)).await;
         assert_eq!(kept, vec![own[0].clone(), own[2].clone()]);
         // Paused time: the vetting ended exactly at the one shared deadline.
         assert_eq!(started.elapsed(), TRACKER_VET_DEADLINE);

@@ -307,6 +307,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             trace!("sent unchoke");
 
             let mut broadcast_closed = false;
+            // RILLIO (Change 11): the keep-alive is due an interval after the
+            // last write, whatever woke the writer meanwhile. A fresh
+            // `timeout(keep_alive_interval, ..)` each time round restarted
+            // the wait on every Have the peer did not need (the `continue`s
+            // below), so while pieces completed faster than the interval a
+            // peer that has them heard nothing, and dropped us at its read
+            // timeout.
+            let mut keep_alive_at = tokio::time::Instant::now() + keep_alive_interval;
 
             loop {
                 let req = loop {
@@ -326,13 +334,13 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                             },
                             _ => continue
                         },
-                        r = timeout(keep_alive_interval, outgoing_chan.recv()) => match r {
-                            Ok(Some(msg)) => msg,
-                            Ok(None) => {
+                        r = outgoing_chan.recv() => match r {
+                            Some(msg) => msg,
+                            None => {
                                 anyhow::bail!("closing writer, channel closed");
                             }
-                            Err(_) => WriterRequest::Message(MessageOwned::KeepAlive),
-                        }
+                        },
+                        _ = tokio::time::sleep_until(keep_alive_at) => WriterRequest::Message(MessageOwned::KeepAlive),
                     };
                 };
 
@@ -401,6 +409,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 with_timeout(rwtimeout, write.write_all(&write_buf[..len]))
                     .await
                     .context("error writing the message to peer")?;
+                keep_alive_at = tokio::time::Instant::now() + keep_alive_interval;
 
                 if let Some(uploaded_add) = uploaded_add {
                     self.handler.on_uploaded_bytes(uploaded_add)

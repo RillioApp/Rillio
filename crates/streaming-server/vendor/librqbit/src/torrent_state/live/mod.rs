@@ -118,6 +118,24 @@ struct InflightPiece {
     started: Instant,
 }
 
+/// RILLIO (Change 8): see [`TorrentStateLive::swarm_view`].
+pub(crate) struct SwarmView {
+    /// The first piece of the range some peer is known to have (a live
+    /// peer advertises it, or a peer waiting to be redialed advertised it
+    /// when it dropped); `None`: none in the range.
+    pub first_claimed: Option<u32>,
+    /// Live peers that have advertised at least one piece.
+    pub live_peers: usize,
+    /// Peers whose pieces are not known yet: queued (to dial, or behind the
+    /// connection limit), connecting, dropped and waiting to be redialed,
+    /// and live peers that have advertised nothing yet (no bitfield yet, a
+    /// peer starting empty, or a super-seeder that has not revealed a piece).
+    pub unknown_peers: usize,
+    /// Of `unknown_peers`, the queued or connecting ones that never failed:
+    /// not tried yet, or a first try under way.
+    pub untried_peers: usize,
+}
+
 fn make_piece_bitfield(lengths: &Lengths) -> BF {
     BF::from_boxed_slice(vec![0; lengths.piece_bitfield_bytes()].into_boxed_slice())
 }
@@ -486,7 +504,8 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
             read_write_timeout: self.shared.options.peer_read_write_timeout,
-            ..Default::default()
+            // RILLIO (Change 11).
+            keep_alive_interval: self.shared.options.peer_keep_alive_interval,
         };
         let peer_connection = PeerConnection::new(
             checked_peer.addr,
@@ -553,7 +572,8 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
             read_write_timeout: state.shared.options.peer_read_write_timeout,
-            ..Default::default()
+            // RILLIO (Change 11).
+            keep_alive_interval: state.shared.options.peer_keep_alive_interval,
         };
         let peer_connection = PeerConnection::new(
             addr,
@@ -702,6 +722,59 @@ impl TorrentStateLive {
 
     fn transmit_haves(&self, index: ValidPieceIndex) {
         let _ = self.have_broadcast_tx.send(index);
+    }
+
+    /// RILLIO (vendor/README-RILLIO.md, Change 8): the first piece of
+    /// `pieces` some peer is known to have, and how many peers are live and
+    /// known or not known yet (see [`SwarmView`]). One walk of the peer
+    /// table; each peer's bits are scanned only up to the earliest claimed
+    /// piece found so far, so a caller that wants the run of unclaimed pieces
+    /// from a parked read pays for that run, not for the rest of the file.
+    /// Never under the live-state lock (Change 1's lock order).
+    pub(crate) fn swarm_view(&self, pieces: std::ops::Range<u32>) -> SwarmView {
+        let mut out = SwarmView {
+            first_claimed: None,
+            live_peers: 0,
+            unknown_peers: 0,
+            untried_peers: 0,
+        };
+        let mut end = pieces.end;
+        let claim = |bf: &BF, end: &mut u32, first_claimed: &mut Option<u32>| {
+            let hi = (*end as usize).min(bf.len());
+            let lo = pieces.start as usize;
+            if lo >= hi {
+                return;
+            }
+            if let Some(i) = bf[lo..hi].first_one() {
+                *end = pieces.start + i as u32;
+                *first_claimed = Some(*end);
+            }
+        };
+        for peer in self.peers.states.iter() {
+            let peer = peer.value();
+            match peer.get_state() {
+                PeerState::Live(live) if live.bitfield.any() => {
+                    out.live_peers += 1;
+                    claim(&live.bitfield, &mut end, &mut out.first_claimed);
+                }
+                PeerState::Live(_) => out.unknown_peers += 1,
+                PeerState::Queued | PeerState::Connecting(_) => {
+                    out.unknown_peers += 1;
+                    if peer.stats.counters.errors.load(Ordering::Relaxed) == 0 {
+                        out.untried_peers += 1;
+                    }
+                }
+                // Outgoing: waiting out its backoff to be redialed (a peer
+                // whose backoff ran out is dropped from the table).
+                // Incoming: never redialed by us, gone.
+                PeerState::Dead if peer.outgoing_address.is_some() => out.unknown_peers += 1,
+                PeerState::Dead | PeerState::NotNeeded => continue,
+            }
+            if let Some(bf) = &peer.last_advertised {
+                claim(bf, &mut end, &mut out.first_claimed);
+            }
+        }
+        out
     }
 
     pub(crate) fn add_peer_if_not_seen(&self, addr: SocketAddr) -> anyhow::Result<bool> {
@@ -1219,11 +1292,32 @@ impl PeerHandler {
             }
         };
         let prev = pe.value_mut().take_state(peers);
+        // RILLIO (Change 8): what a live peer advertised, kept below if it is
+        // retried (`Peer::last_advertised`).
+        let mut advertised: Option<BF> = None;
 
         match prev {
             PeerState::Connecting(_) => {}
-            PeerState::Live(live) => {
+            PeerState::Live(mut live) => {
+                advertised = Some(std::mem::take(&mut live.bitfield)).filter(|bf| bf.any());
                 let mut g = self.state.lock_write("mark_chunk_requests_canceled");
+                // RILLIO (Change 9, backport of upstream rqbit 9.x
+                // `release_pieces_owned_by`): the pieces this peer was
+                // fetching go back to the queue. Left in `inflight_pieces`,
+                // a dead peer kept a streamed piece reserved (no live peer
+                // could reserve it through the stream's priority list) until
+                // another peer "stole" it.
+                let owned: Vec<ValidPieceIndex> = g
+                    .inflight_pieces
+                    .iter()
+                    .filter(|(_, r)| r.peer == handle)
+                    .map(|(piece, _)| *piece)
+                    .collect();
+                for piece in owned {
+                    g.inflight_pieces.remove(&piece);
+                    g.get_chunks_mut()?.mark_piece_broken_if_not_have(piece);
+                    self.state.new_pieces_notify.notify_waiters();
+                }
                 for req in live.inflight_requests {
                     trace!(
                         "peer dead, marking chunk request cancelled, index={}, chunk={}",
@@ -1278,6 +1372,12 @@ impl PeerHandler {
         }
 
         let backoff = pe.value_mut().stats.backoff.next_backoff();
+        if let (Some(_), Some(advertised)) = (backoff, advertised) {
+            // RILLIO (Change 8): it will be redialed; until then its pieces
+            // are not "nobody's". A redial that fails (no bitfield this
+            // time) keeps what it advertised before.
+            pe.value_mut().last_advertised = Some(advertised);
+        }
 
         // Prevent deadlocks.
         drop(pe);
@@ -1377,6 +1477,13 @@ impl PeerHandler {
     /// If this returns, an existing in-flight piece was marked to be ours.
     fn try_steal_old_slow_piece(&self, threshold: f64) -> Option<ValidPieceIndex> {
         let my_avg_time = self.counters.average_piece_download_time()?;
+        // RILLIO (Change 9, as upstream rqbit 9.x `peer_has_piece`): steal only
+        // a piece this peer advertises. Asking a peer for a piece it lacks
+        // makes it hang up (librqbit: "chunk that is not ready to upload"),
+        // which cost a stuck torrent its last peer. Copied before the state
+        // lock: the peer table is never locked inside it
+        // (`reserve_next_needed_piece` takes them in the other order).
+        let my_pieces = self.state.peers.with_live(self.addr, |live| live.bitfield.clone())?;
 
         let (stolen_idx, from_peer) = {
             let mut g = self.state.lock_write("try_steal_old_slow_piece");
@@ -1385,6 +1492,7 @@ impl PeerHandler {
                 .iter_mut()
                 // don't steal from myself
                 .filter(|(_, r)| r.peer != self.addr)
+                .filter(|(p, _)| my_pieces.get(p.get() as usize).is_some_and(|b| *b))
                 .map(|(p, r)| (p, r.started.elapsed(), r))
                 .max_by_key(|(_, e, _)| *e)?;
 
@@ -1561,7 +1669,13 @@ impl PeerHandler {
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
                 update_interest(self, false)?;
-                if !self.state.peers.is_peer_interested(self.addr) {
+                // RILLIO (Change 9): was `!is_peer_interested`, which hung up
+                // on a leecher whose `interested` had not arrived yet.
+                if self
+                    .state
+                    .peers
+                    .is_peer_not_interested_and_has_full_torrent(self.addr, self.state.lengths.total_pieces() as usize)
+                {
                     debug!("nothing left to do, neither of us is interested, disconnecting peer");
                     self.tx.send(WriterRequest::Disconnect(Ok(())))?;
                     // wait until the receiver gets the message so that it doesn't finish with an error.
@@ -1786,6 +1900,11 @@ impl PeerHandler {
 
                 ppl
             };
+            crate::rillio_probe::emit(|| crate::rillio_probe::ProbeEvent::ChunkWriteStarting {
+                info_hash: state.shared.info_hash,
+                addr,
+                piece: piece.index,
+            });
 
             // While we hold per piece lock, noone can steal it.
             // So we can proceed writing knowing that the piece is ours now and will still be by the time
@@ -1807,11 +1926,22 @@ impl PeerHandler {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
                         // This will prevent others from stealing it.
-                        {
-                            let piece = chunk_info.piece_index;
-                            g.inflight_pieces.remove(&piece)
-                        }
-                        .map(|t| t.started.elapsed())
+                        // RILLIO (Change 10): the piece is checked whether or
+                        // not its reservation is still here. Change 9's
+                        // `on_peer_died` can release it (and reset its chunk
+                        // bits) after this write passed the steal check above;
+                        // returning here then left every chunk bit set and the
+                        // piece neither had nor checked, so every later copy
+                        // of it was "done by someone else" and it never
+                        // downloaded. The time is unknown without the
+                        // reservation (`None`), not zero.
+                        Some(
+                            {
+                                let piece = chunk_info.piece_index;
+                                g.inflight_pieces.remove(&piece)
+                            }
+                            .map(|t| t.started.elapsed()),
+                        )
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         // TODO: we might need to send cancellations here.
@@ -1843,10 +1973,17 @@ impl PeerHandler {
                 .with_context(|| format!("error checking piece={index}"))?
             {
                 true => {
-                    {
+                    // RILLIO (Change 10): a piece completed twice (the late
+                    // write above, and a copy from the peer it went back to)
+                    // is counted, timed and announced by the first only.
+                    let newly_had = {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         g.get_chunks_mut()?
-                            .mark_piece_downloaded(chunk_info.piece_index);
+                            .mark_piece_downloaded(chunk_info.piece_index)
+                    };
+                    if !newly_had {
+                        debug!("piece={} was already had, not counted again", index);
+                        return Ok(());
                     }
 
                     // Global piece counters.
@@ -1867,14 +2004,20 @@ impl PeerHandler {
                         .stats
                         .have_bytes
                         .fetch_add(piece_len, Ordering::Relaxed);
-                    #[allow(clippy::cast_possible_truncation)]
-                    state.stats.total_piece_download_ms.fetch_add(
-                        full_piece_download_time.as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
+                    // RILLIO (Change 10): timed only when the reservation
+                    // said when it started; a piece completed after its
+                    // reservation was released does not skew the averages
+                    // steals are judged by.
+                    if let Some(full_piece_download_time) = full_piece_download_time {
+                        #[allow(clippy::cast_possible_truncation)]
+                        state.stats.total_piece_download_ms.fetch_add(
+                            full_piece_download_time.as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
 
-                    // Per-peer piece counters.
-                    counters.on_piece_completed(piece_len, full_piece_download_time);
+                        // Per-peer piece counters.
+                        counters.on_piece_completed(piece_len, full_piece_download_time);
+                    }
                     state.peers.reset_peer_backoff(addr);
 
                     debug!("piece={} successfully downloaded and verified", index);

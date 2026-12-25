@@ -25,6 +25,13 @@ pub(crate) struct Peer {
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
     pub outgoing_address: Option<SocketAddr>,
+    /// RILLIO (vendor/README-RILLIO.md, Change 8): the pieces this peer
+    /// advertised the last time it was live and dropped with a retry
+    /// scheduled. Kept while it waits and redials (also across redials that
+    /// fail), so a piece a reconnecting peer has is not taken for one nobody
+    /// has; replaced when it drops again after advertising, cleared once it
+    /// is no longer needed. Dropped with the peer when its backoff runs out.
+    pub last_advertised: Option<BF>,
 }
 
 impl Peer {
@@ -43,6 +50,7 @@ impl Peer {
             state,
             stats: Default::default(),
             outgoing_address: None,
+            last_advertised: None,
         }
     }
 
@@ -52,6 +60,7 @@ impl Peer {
             outgoing_address: Some(addr),
             stats: Default::default(),
             state: Default::default(),
+            last_advertised: None,
         }
     }
 
@@ -142,6 +151,10 @@ impl Peer {
     pub fn set_state(&mut self, new: PeerState, counters: &PeerStates) -> PeerState {
         for counter in [&counters.session_stats.peers, &counters.stats] {
             counter.incdec(&self.state, &new);
+        }
+        // RILLIO (Change 8): see `last_advertised`.
+        if matches!(&new, PeerState::NotNeeded) {
+            self.last_advertised = None;
         }
         if let Some(addr) = self.outgoing_address {
             if matches!(&self.state, PeerState::Live(..)) {

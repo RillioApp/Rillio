@@ -89,6 +89,19 @@ impl NativePlayer {
             NativePlayer::Mpv(ctrl) => ctrl.mpv.set_property(name, value),
         }
     }
+    /// Seek to `target` seconds, releasing a read parked on a missing piece
+    /// so the seek happens now ([`crate::hole_skip::Seeks`]). Under the
+    /// player's seek lock, which the hole skipper holds across a whole look.
+    /// The viewer's seek: it ends a hole skipper's landing in flight.
+    fn seek(&self, app: &AppHandle, target: f64) -> Result<(), String> {
+        use tauri::Manager;
+        let server = app.state::<crate::ServerHandle>().get();
+        match self {
+            NativePlayer::Mpv(ctrl) => {
+                ctrl.seeks.seek(&ctrl.mpv, server.as_ref().map(|s| &s.engine), target).map(|_| ())
+            }
+        }
+    }
     fn observe_property(&self, name: &str) -> Result<(), String> {
         match self {
             NativePlayer::Mpv(ctrl) => ctrl.mpv.observe_property(name),
@@ -169,6 +182,16 @@ pub struct Controller {
     /// The colour kind of the file playing, measured once per load and
     /// remembered by the colour store (see [`crate::colour::Measurement`]).
     colour: Mutex<crate::colour::Measurement>,
+    /// Counts `loadfile`s: the hole skipper forgets what it knew of the
+    /// previous load when this moves on (crate::hole_skip::Skipper).
+    /// Moves only under `seeks`.
+    load_count: std::sync::atomic::AtomicU64,
+    /// The player's seeks (crate::hole_skip::Seeks): the viewer's seek and
+    /// the hole skipper's whole look (what it read, then its seek) are made
+    /// under this lock, and so is each `loadfile`, so a landing decided
+    /// before a viewer's seek or a new load is never made after it (review
+    /// round 4, B7).
+    seeks: crate::hole_skip::PlayerSeeks,
 }
 
 /// The web player's load ids by mpv playlist entry. ShellVideo sends each
@@ -737,6 +760,8 @@ impl Controller {
             blur_apply: Mutex::new(()),
             loads: Mutex::new(LoadIds::default()),
             colour: Mutex::new(crate::colour::Measurement::default()),
+            load_count: std::sync::atomic::AtomicU64::new(0),
+            seeks: crate::hole_skip::PlayerSeeks::default(),
         })
     }
 
@@ -835,8 +860,19 @@ impl Controller {
             // or stripped build that returned None would let that one load play
             // untracked - a knowingly accepted cost, chosen over refusing
             // playback on such a build.
-            let entry = self.mpv.command_entry(&["loadfile", url, "replace"])?;
-            self.colour.lock().unwrap_or_else(|e| e.into_inner()).loaded(url);
+            // The local HTTP stream marks its response as the player's
+            // (`player=1`, see crate::hole_skip::player_url). The colour
+            // store gets the url mpv got: it matches mpv's `path` against it.
+            let played = crate::hole_skip::player_url(url);
+            // The seek lock spans the new load: a seek or a landing for the
+            // previous one is made before it or not at all (it then sees a
+            // load it was not decided for).
+            let mut seeks = self.seeks.lock();
+            seeks.new_load();
+            self.load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let entry = self.mpv.command_entry(&["loadfile", &played, "replace"])?;
+            drop(seeks);
+            self.colour.lock().unwrap_or_else(|e| e.into_inner()).loaded(&played);
             tracing::debug!("mpv loadfile url={url} start={start:?} entry={entry:?} load={load_id:?}");
             match (entry, load_id) {
                 (Some(entry), Some(load_id)) => loads.record(entry, load_id),
@@ -986,6 +1022,124 @@ fn spawn_event_loop(ctrl: Arc<Controller>, app: AppHandle) {
             }
         })
         .expect("spawn mpv-events thread");
+}
+
+/// Where the web's `rillio-hole-skip` goes: the skipper's thread, which takes
+/// the offer at its next look, made at once. Managed state once the skipper
+/// runs.
+struct HoleClicks(tokio::sync::mpsc::Sender<u64>);
+
+/// Clicks waiting for the skipper: it takes each at once, and the web sends
+/// one an offer, so more than a few is not the player's.
+const HOLE_CLICKS_CAPACITY: usize = 8;
+
+/// The skipper: for the app's lifetime, take the engine's hole reports, and
+/// offer the viewer a skip once playback is stuck at a hole and the engine
+/// still calls it one ([`crate::hole_skip::Skipper`]). Only the viewer's
+/// click on the offer moves the player. The web hears of each change as
+/// `rillio-hole-notice` ([`hole_notice`]). While a report waits it looks
+/// every [`crate::hole_skip::SKIP_POLL`]. A plain thread: it blocks on the
+/// engine's runtime, never on a worker.
+pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server::Engine, runtime: tokio::runtime::Handle) {
+    use crate::hole_skip::{Skipper, SKIP_POLL};
+    use tauri::Manager;
+    use tokio::sync::broadcast::error::RecvError;
+    let mut holes = engine.subscribe_holes();
+    let (sender, mut clicks) = tokio::sync::mpsc::channel(HOLE_CLICKS_CAPACITY);
+    if !app.manage(HoleClicks(sender)) {
+        tracing::error!("holes: a skipper already runs");
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("hole-skipper".into()).spawn(move || {
+        let mut skipper = Skipper::default();
+        loop {
+            let reported = runtime.block_on(async {
+                tokio::select! {
+                    reported = holes.recv() => Some(reported),
+                    Some(offer) = clicks.recv() => {
+                        tracing::info!("holes: the viewer asks to skip ahead (offer {offer})");
+                        skipper.click(offer);
+                        None
+                    }
+                    _ = tokio::time::sleep(SKIP_POLL), if skipper.waiting() => None,
+                }
+            });
+            match reported {
+                Some(Ok(event)) => {
+                    tracing::info!(
+                        "holes: {}#{}: hole at bytes {}..{} reported; judged once playback is stuck there",
+                        event.info_hash,
+                        event.file_idx,
+                        event.gap_start,
+                        event.gap_end
+                    );
+                    skipper.report(event);
+                }
+                Some(Err(RecvError::Lagged(missed))) => tracing::warn!("holes: the skipper missed {missed} hole reports"),
+                Some(Err(RecvError::Closed)) => return,
+                None => {}
+            }
+            look(&app, &engine, &mut skipper);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::error!("holes: could not start the skipper thread: {e}");
+    }
+}
+
+/// What the web's hole notice hears of a look (`rillio-hole-notice`, read by
+/// apps/web routes/Player/holeSkip.js): `offer` with the id a click sends
+/// back, `skipping` once the click's landing is made, `withdrawn` when an
+/// offer or a skip under way ends with no outcome, `skipped` with the seconds,
+/// `failed`. `None`: nothing changed for the viewer.
+fn hole_notice(looked: &crate::hole_skip::Looked) -> Option<Value> {
+    use crate::hole_skip::Looked;
+    match looked {
+        Looked::Nothing | Looked::Landed { first: false, .. } => None,
+        Looked::Landed { first: true, .. } => Some(serde_json::json!({ "kind": "skipping" })),
+        Looked::Offered { id } => Some(serde_json::json!({ "kind": "offer", "id": id })),
+        Looked::Withdrawn => Some(serde_json::json!({ "kind": "withdrawn" })),
+        Looked::Skipped { skipped } => Some(serde_json::json!({ "kind": "skipped", "skippedSeconds": skipped })),
+        Looked::GaveUp { .. } => Some(serde_json::json!({ "kind": "failed" })),
+    }
+}
+
+/// One look of the skipper at the player ([`crate::hole_skip::look`]), under
+/// the player's seek lock; the viewer is told what changed.
+fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut crate::hole_skip::Skipper) {
+    use crate::hole_skip::Looked;
+    use std::sync::atomic::Ordering;
+    use tauri::Manager;
+    if !skipper.waiting() {
+        return;
+    }
+    let ctrl = {
+        let state = app.state::<ShellState>();
+        let guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(NativePlayer::Mpv(ctrl)) => Some(Arc::clone(ctrl)),
+            None => None,
+        }
+    };
+    let tell = |looked: &Looked| {
+        if let Some(notice) = hole_notice(looked) {
+            emit(app, "rillio-hole-notice", notice);
+        }
+    };
+    let Some(ctrl) = ctrl else {
+        if skipper.forget("no player") {
+            tell(&Looked::Withdrawn);
+        }
+        return;
+    };
+    let mut seeks = ctrl.seeks.lock();
+    let load = ctrl.load_count.load(Ordering::SeqCst);
+    let looked = crate::hole_skip::look(&ctrl.mpv, engine, &mut seeks, load, skipper);
+    drop(seeks);
+    if matches!(looked, Looked::Landed { .. } | Looked::GaveUp { .. }) {
+        ctrl.seeks.see_through(&ctrl.mpv, engine);
+    }
+    tell(&looked);
 }
 
 fn emit(app: &AppHandle, event: &str, payload: Value) {
@@ -1724,6 +1878,16 @@ pub fn shell_send(
             let value = json_to_mpv_str(list.get(1).unwrap_or(&Value::Null));
             let player = state.ensure(&app)?;
             tracing::debug!("mpv set-prop {name} = {value}");
+            // A seek must happen even while the read is parked on a missing
+            // piece (crate::hole_skip).
+            if name == "time-pos" {
+                let target: f64 = value.parse().map_err(|_| format!("mpv-set-prop time-pos: {value:?} is not a time"))?;
+                if let Err(e) = player.seek(&app, target) {
+                    // As any refused set-prop below (e.g. nothing loaded yet).
+                    tracing::warn!("mpv seek to {target} failed: {e}");
+                }
+                return Ok(());
+            }
             if let Err(e) = player.set_property(name, &value) {
                 // A minimal build may reject a prop (e.g. vo=gpu-next); log but
                 // don't fail the whole load sequence.
@@ -1762,6 +1926,15 @@ pub fn shell_send(
             let available = state.ensure(&app).map(|p| p.stream_cb()).unwrap_or(false);
             emit(&app, "rillio-stream-cb", serde_json::json!({ "available": available }));
             Ok(())
+        }
+        // The viewer clicked "Skip ahead" on the hole notice. The only thing it
+        // names is the offer: where the player goes, and whether it moves at
+        // all, is judged by the skipper under the player's seek lock.
+        "rillio-hole-skip" => {
+            use tauri::Manager;
+            let offer = check_hole_skip(&args)?;
+            let clicks = app.try_state::<HoleClicks>().ok_or("rillio-hole-skip: the streaming server is not running")?;
+            clicks.0.try_send(offer).map_err(|e| format!("rillio-hole-skip: {e}"))
         }
         // Fullscreen: the web player drives it through the shell when active
         // (FullscreenProvider). Toggle the native window and echo the state back
@@ -1924,6 +2097,19 @@ fn check_mpv_setprop(name: &str) -> Result<(), String> {
     }
     tracing::error!("shell: BLOCKED disallowed mpv-set-prop {name:?}");
     Err(format!("mpv-set-prop {name:?} is not allowed"))
+}
+
+/// SECURITY: `rillio-hole-skip` takes exactly one argument, the id of an offer
+/// the shell made (a whole number): never a time or a byte, so web content
+/// cannot say where the player goes. Anything else is refused, loudly.
+fn check_hole_skip(args: &[Value]) -> Result<u64, String> {
+    match args {
+        [id] if id.is_u64() => Ok(id.as_u64().expect("checked")),
+        _ => {
+            tracing::error!("shell: BLOCKED malformed rillio-hole-skip {args:?}");
+            Err(format!("rillio-hole-skip: expected one offer id, got {args:?}"))
+        }
+    }
 }
 
 /// SECURITY (S5): a `loadfile` target must be a plain http(s) stream URL (the
@@ -2163,6 +2349,43 @@ mod tests {
                 "loadfile should reject {bad:?}"
             );
         }
+    }
+
+    /// The hole notice's one command carries an offer's id and nothing else;
+    /// it opens no way to mpv's own commands.
+    #[test]
+    fn a_hole_skip_names_an_offer_and_nothing_else() {
+        use serde_json::json;
+        assert_eq!(check_hole_skip(&[json!(3)]), Ok(3));
+        for bad in [
+            vec![],
+            vec![json!(null)],
+            vec![json!("3")],
+            vec![json!(-1)],
+            vec![json!(3.5)],
+            vec![json!([3])],
+            vec![json!({ "id": 3 })],
+            vec![json!(3), json!(120.0)],
+        ] {
+            assert!(check_hole_skip(&bad).is_err(), "should refuse {bad:?}");
+        }
+        assert!(check_mpv_command(&["rillio-hole-skip", "3"]).is_err());
+        assert!(check_mpv_command(&["seek", "60"]).is_err());
+    }
+
+    /// What the web's hole notice hears (tests/holeSkip.spec.js reads the same
+    /// shapes).
+    #[test]
+    fn the_hole_notice_hears_the_offer_its_end_and_the_outcome() {
+        use crate::hole_skip::Looked;
+        use serde_json::json;
+        assert_eq!(hole_notice(&Looked::Nothing), None);
+        assert_eq!(hole_notice(&Looked::Offered { id: 7 }), Some(json!({ "kind": "offer", "id": 7 })));
+        assert_eq!(hole_notice(&Looked::Withdrawn), Some(json!({ "kind": "withdrawn" })));
+        assert_eq!(hole_notice(&Looked::Landed { target: 40.0, released: 1, first: true }), Some(json!({ "kind": "skipping" })));
+        assert_eq!(hole_notice(&Looked::Landed { target: 42.0, released: 1, first: false }), None, "told once a skip, not each landing");
+        assert_eq!(hole_notice(&Looked::Skipped { skipped: 4.5 }), Some(json!({ "kind": "skipped", "skippedSeconds": 4.5 })));
+        assert_eq!(hole_notice(&Looked::GaveUp { back_to: 30.0 }), Some(json!({ "kind": "failed" })));
     }
 
     /// volume-max is the shell's to set (at init), never the web's: the web

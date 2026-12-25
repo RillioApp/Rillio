@@ -52,6 +52,7 @@ import { SnapshotBackdropContext } from './SnapshotBackdrop';
 import { ShaderBlurContext } from './ShaderBlurRect';
 import Video from './Video';
 import Indicator from './Indicator/Indicator';
+import HoleNotice from './HoleNotice/HoleNotice';
 import useMediaSession from './useMediaSession';
 
 const { trackLanguage, audioLanguageRecord, readAudioLanguage } = require('./subtitleChoice');
@@ -1346,6 +1347,9 @@ const Player = () => {
                         onNextVideoRequested={onNextVideoRequested}
                     />
                 </PromptSlot>
+                {/* Not gated on the chrome either: playback is stuck, and this is
+                  * the way on. */}
+                <HoleNotice stream={video.state.stream} />
                 {/* Only with the chrome: an offer with minutes left on it should
                   * not sit over the film the whole time. */}
                 <PromptSlot id={'preload'} when={nextEpisodePreload.promptVisible && !overlayHidden && error === null}>

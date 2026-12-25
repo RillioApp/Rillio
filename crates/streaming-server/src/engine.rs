@@ -201,6 +201,20 @@ pub fn incoming_wanted(listen_on: bool, proxy: bool, active: bool) -> Result<(),
 /// used when the listener was a startup option).
 const INCOMING_PORTS: std::ops::Range<u16> = 6881..6889;
 
+/// How long a peer connection may go without a message (or a write may
+/// block) before it is dropped: dead and stalled peers free their slot.
+pub const PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often an otherwise silent connection sends a keep-alive. Half of
+/// [`PEER_READ_WRITE_TIMEOUT`], so one late keep-alive does not end it.
+/// librqbit's default (120 s) is longer than our timeout, so two engines with
+/// nothing to ask of each other dropped their connection every 60 s, and an
+/// incoming peer dropped that way is never redialed (measured on the loopback
+/// swarm of `tests/torrent_holes.rs`: the seeder without the missing piece
+/// died 60 s after its last piece). Reaches each torrent's peers through
+/// vendored Change 11 (`tests/idle_peers_stay_connected.rs`).
+pub const PEER_KEEP_ALIVE: Duration = Duration::from_secs(30);
+
 /// How often the supervisor re-checks "is a torrent wanted" without being
 /// woken. A product choice, not a measurement: the longest a port may
 /// outlive the last reader or download (a stream closing, a finish or a pause
@@ -266,8 +280,18 @@ pub struct EngineEnv {
     /// (so tests never touch the network's router).
     pub upnp: bool,
     /// Where a source's own trackers may point ([`crate::trackers`]):
-    /// public addresses in the app; loopback too for a local-only engine.
+    /// public addresses in the app; loopback only for a local-only engine.
     pub tracker_reach: crate::trackers::TrackerReach,
+    /// The trackers every managed add announces to after the source's own
+    /// ([`DEFAULT_TRACKERS`] in the app; none for a local-only engine).
+    pub default_trackers: Vec<String>,
+    /// Run a DHT node. On in the app; off for a local-only engine, whose
+    /// node would bootstrap from public routers.
+    pub dht: bool,
+    /// The trackers a peer search for a stuck playback adds ([`crate::holes`]):
+    /// the bundled public list in the app; none for a local-only engine (it
+    /// reaches no public tracker of its own accord; a test sets its own).
+    pub search_trackers: Vec<String>,
 }
 
 impl EngineEnv {
@@ -292,14 +316,22 @@ impl EngineEnv {
             incoming_ports: INCOMING_PORTS,
             upnp: !incoming_bind.is_loopback(),
             tracker_reach: crate::trackers::TrackerReach::Public,
+            default_trackers: DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect(),
+            dht: true,
+            search_trackers: DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect(),
         })
     }
 
-    /// Reachable from this machine only, and nothing read from the
-    /// environment: the DHT socket and the listener (when the rule opens it)
-    /// are on the loopback address, on ports the system picks, with no UPnP. Tests and tools
-    /// build engines this way, so no test binary ever listens on the network,
-    /// raises a firewall prompt or asks the router for a mapping.
+    /// Reachable from this machine only and reaching nothing outside it, and
+    /// nothing read from the environment: the listener (when the rule opens
+    /// it) is on the loopback address, on a port the system picks, with no
+    /// UPnP; no DHT; no bundled public tracker on any add or search; a
+    /// source's own trackers only on loopback, a magnet's and a `.torrent`
+    /// blob's alike (a blob's web seeds and DHT nodes are left out). Tests
+    /// and tools build engines
+    /// this way, so no test binary ever listens on the network, raises a
+    /// firewall prompt, asks the router for a mapping, or talks to anything
+    /// off the machine (tests/local_only_stays_local.rs).
     pub fn local_only() -> Self {
         Self {
             socks_proxy: None,
@@ -307,7 +339,10 @@ impl EngineEnv {
             incoming_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             incoming_ports: LOCAL_ONLY_PORTS,
             upnp: false,
-            tracker_reach: crate::trackers::TrackerReach::PublicAndLoopback,
+            tracker_reach: crate::trackers::TrackerReach::LoopbackOnly,
+            default_trackers: Vec::new(),
+            dht: false,
+            search_trackers: Vec::new(),
         }
     }
 }
@@ -397,11 +432,11 @@ fn rate_limit_from_env(var: &str) -> Option<std::num::NonZeroU32> {
 /// DEFAULT_TRACKERS doc warns about). Putting them in the URI is the only channel
 /// librqbit reads. Values are percent-encoded; `Magnet::parse` reads them back
 /// through `url::Url::query_pairs`, which decodes.
-fn magnet_with_trackers(info_hash: &str, own: &[String]) -> String {
+fn magnet_with_trackers(info_hash: &str, own: &[String], defaults: &[String]) -> String {
     let mut out = format!("magnet:?xt=urn:btih:{info_hash}");
     let mut seen = std::collections::HashSet::new();
     let own = own.iter().map(|t| t.trim()).filter(|t| !t.is_empty());
-    for tracker in own.chain(DEFAULT_TRACKERS.iter().copied()) {
+    for tracker in own.chain(defaults.iter().map(String::as_str)) {
         if seen.insert(tracker) {
             out.push_str("&tr=");
             out.extend(form_urlencoded::byte_serialize(tracker.as_bytes()));
@@ -416,13 +451,14 @@ fn magnet_with_trackers(info_hash: &str, own: &[String]) -> String {
 /// leaving it there on every add is exactly how streaming one episode of a
 /// season pack used to download the whole pack. Every caller states which
 /// files it wants (see [`Pick`]).
-fn add_torrent_options(only_files: Vec<usize>) -> librqbit::AddTorrentOptions {
+fn add_torrent_options(only_files: Vec<usize>, default_trackers: &[String]) -> librqbit::AddTorrentOptions {
     librqbit::AddTorrentOptions {
         only_files: Some(only_files),
+        // The engine's default trackers ([`EngineEnv::default_trackers`]).
         // Honoured on the .torrent-bytes path only. Every managed add is one
         // (see Engine::add_source), but a magnet's metadata resolution before
         // it ignores this, which is why magnets also carry them in the URI.
-        trackers: Some(DEFAULT_TRACKERS.iter().map(|s| s.to_string()).collect()),
+        trackers: Some(default_trackers.to_vec()),
         // Reuse existing cache files instead of failing on them. With
         // allow_overwrite=false librqbit's fs storage opens files with
         // `create_new` (fs.rs), so re-adding a torrent whose files already exist
@@ -586,6 +622,9 @@ pub struct Engine {
     resolve_timeout: Duration,
     /// Where a source's own trackers may point (see [`EngineEnv::tracker_reach`]).
     tracker_reach: crate::trackers::TrackerReach,
+    /// What every managed add announces to after the source's own trackers
+    /// (see [`EngineEnv::default_trackers`]).
+    default_trackers: Arc<Vec<String>>,
     /// Absolute cache root; torrents whose files would escape it are refused.
     cache_root: Arc<PathBuf>,
     /// Last time each torrent (by lowercase hex infohash) was streamed or queried.
@@ -752,6 +791,9 @@ pub struct Engine {
     /// Incoming connections: open while a torrent is active, the user did not
     /// refuse, and no proxy is configured. See [`Engine::apply_incoming`].
     incoming: Arc<IncomingCtl>,
+    /// Player reads parked on missing pieces: release, peer search, hole
+    /// verdicts ([`crate::holes`]).
+    holes: Arc<crate::holes::HoleHub>,
     /// Test-only pause points ([`Checkpoint`]).
     #[cfg(test)]
     holds: Arc<Mutex<HashMap<Checkpoint, Hold>>>,
@@ -1686,8 +1728,8 @@ impl Engine {
     /// non-executable. There is no per-torrent size cap - a streaming server
     /// plays a window of a torrent regardless of its total size.
     ///
-    /// This engine is reachable from this machine only ([`EngineEnv::local_only`]):
-    /// what tests and tools build. The app builds its engine with
+    /// This engine is reachable from this machine only and reaches nothing
+    /// off it ([`EngineEnv::local_only`]): what tests and tools build. The app builds its engine with
     /// [`Engine::new_from_env`].
     pub async fn new(cache_dir: PathBuf) -> anyhow::Result<Self> {
         Self::new_with_env(cache_dir, EngineEnv::local_only()).await
@@ -1735,8 +1777,9 @@ impl Engine {
         let socks_proxy = env.socks_proxy;
 
         let opts = SessionOptions {
-            // DHT on: with trackers off it is the only peer source for a magnet.
-            disable_dht: false,
+            // DHT on in the app: with trackers off it is the only peer source
+            // for a magnet. Off for a local-only engine (EngineEnv::dht).
+            disable_dht: !env.dht,
             // No DHT routing-table cache file. A streaming server does not need a
             // persisted peer cache, and the shared cache path otherwise serializes
             // multiple Session instances (e.g. concurrent tests) onto one file.
@@ -1759,8 +1802,8 @@ impl Engine {
             // ones instead of sitting idle on a stalled handshake.
             peer_opts: Some(librqbit::PeerConnectionOptions {
                 connect_timeout: Some(Duration::from_secs(10)),
-                read_write_timeout: Some(Duration::from_secs(60)),
-                keep_alive_interval: None,
+                read_write_timeout: Some(PEER_READ_WRITE_TIMEOUT),
+                keep_alive_interval: Some(PEER_KEEP_ALIVE),
             }),
             // Optional rate caps (KiB/s via env, uncapped by default). A modest
             // UPLOAD cap is the useful one: on an asymmetric link, a saturated
@@ -1811,6 +1854,8 @@ impl Engine {
         let session = Session::new_with_opts(cache_dir, opts).await?;
         let mut engine = Self::from_session(session, cache_root);
         engine.tracker_reach = env.tracker_reach;
+        engine.default_trackers = Arc::new(env.default_trackers);
+        engine.holes = Arc::new(crate::holes::HoleHub::new(&env.search_trackers));
         engine.cache_lock = Arc::new(Mutex::new(Some(cache_lock)));
         {
             // The lock belongs to the running session, not to the last clone of
@@ -2035,7 +2080,7 @@ impl Engine {
                 // A record written by an older build may hold trackers that
                 // were never vetted.
                 let own = self.vetted_trackers(&record.trackers).await;
-                let magnet = magnet_with_trackers(ih, &own);
+                let magnet = magnet_with_trackers(ih, &own, &self.default_trackers);
                 self.resolve_metadata(AddTorrent::from_url(magnet)).await?.torrent_bytes.to_vec()
             }
         };
@@ -2223,7 +2268,12 @@ impl Engine {
             #[cfg(test)]
             holds: Arc::new(Mutex::new(HashMap::new())),
             incoming: Arc::new(IncomingCtl::inert()),
-            tracker_reach: crate::trackers::TrackerReach::Public,
+            // Reaching nothing until told otherwise: an engine built straight
+            // from a session (tests) has no default or search trackers and
+            // takes loopback trackers only; `new_with_env` sets the env's.
+            holes: Arc::new(crate::holes::HoleHub::new::<&str>(&[])),
+            tracker_reach: crate::trackers::TrackerReach::LoopbackOnly,
+            default_trackers: Arc::new(Vec::new()),
         }
     }
 
@@ -2970,9 +3020,59 @@ impl Engine {
     /// Add a raw `.torrent` blob (`POST /create`), downloading only `pick`.
     /// Metadata is immediate. Re-adding a managed torrent returns it untouched.
     pub async fn add_blob(&self, bytes: Vec<u8>, pick: Pick<'_>) -> anyhow::Result<Handle> {
+        let bytes = match self.tracker_reach {
+            crate::trackers::TrackerReach::LoopbackOnly => self.loopback_only_blob(&bytes).await?,
+            // The app's blobs keep their own list (an open item of review
+            // round 3: they are not vetted like a magnet's trackers yet).
+            crate::trackers::TrackerReach::Public => bytes,
+        };
         // A user's add: a probe torrent it finds becomes theirs, inside the
         // registration step (see `add_source`).
         self.add_source(AddTorrent::from_bytes(bytes), pick, Owner::User).await
+    }
+
+    /// A local-only engine's copy of a `.torrent` blob: the same info dict
+    /// (so the same infohash), and of its own trackers only those
+    /// [`Engine::vetted_trackers`] keeps (and the engine's defaults it
+    /// names), as `announce` and a one-tier-each `announce-list`. Everything
+    /// else outside the info dict is left out, web seeds and DHT nodes
+    /// included: nothing in a blob reaches off this machine (review round 3,
+    /// F7; [`EngineEnv::local_only`]).
+    async fn loopback_only_blob(&self, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes_ext::<ByteBuf>(bytes)
+            .context("parsing the torrent's metadata")?;
+        let own: Vec<String> =
+            parsed.meta.iter_announce().map(|t| String::from_utf8_lossy(t.as_ref()).into_owned()).collect();
+        let vetted = self.vetted_trackers(&own).await;
+        let mut kept: Vec<&String> = Vec::new();
+        for t in &own {
+            if (vetted.contains(t) || self.default_trackers.iter().any(|d| d == t)) && !kept.contains(&t) {
+                kept.push(t);
+            }
+        }
+        let refused: Vec<&String> = own.iter().filter(|t| !kept.contains(t)).collect();
+        if !refused.is_empty() {
+            tracing::info!("local-only engine: a .torrent's trackers {refused:?} are not announced to");
+        }
+        let mut out = b"d".to_vec();
+        if let Some(first) = kept.first() {
+            out.extend_from_slice(format!("8:announce{}:{first}13:announce-listl", first.len()).as_bytes());
+            for t in &kept {
+                out.extend_from_slice(format!("l{}:{t}e", t.len()).as_bytes());
+            }
+            out.push(b'e');
+        }
+        out.extend_from_slice(b"4:info");
+        out.extend_from_slice(parsed.info_bytes.as_ref());
+        out.push(b'e');
+        let rebuilt = torrent_from_bytes::<ByteBuf>(&out).context("bug: the rebuilt .torrent does not parse")?;
+        anyhow::ensure!(
+            rebuilt.info_hash == parsed.meta.info_hash,
+            "bug: the rebuilt .torrent changed the infohash ({} to {})",
+            parsed.meta.info_hash.as_string(),
+            rebuilt.info_hash.as_string()
+        );
+        Ok(out)
     }
 
     /// The one place a torrent enters the session. The selection is set AT ADD
@@ -3159,7 +3259,7 @@ impl Engine {
         initial_peers: Vec<std::net::SocketAddr>,
     ) -> anyhow::Result<Handle> {
         let info_hash = info_hash.to_owned();
-        let mut opts = add_torrent_options(selection);
+        let mut opts = add_torrent_options(selection, &self.default_trackers);
         if !initial_peers.is_empty() {
             opts.initial_peers = Some(initial_peers);
         }
@@ -3256,7 +3356,7 @@ impl Engine {
     /// ([`crate::trackers::vetted`]; the defaults are left out, they are
     /// added anyway).
     async fn vetted_trackers(&self, own: &[String]) -> Vec<String> {
-        crate::trackers::vetted(own, DEFAULT_TRACKERS, self.tracker_reach).await
+        crate::trackers::vetted(own, &self.default_trackers, self.tracker_reach).await
     }
 
     /// Get-or-create a torrent from its infohash and the source's own trackers
@@ -3298,7 +3398,7 @@ impl Engine {
             Some(handle) => handle,
             None => {
                 let own = self.vetted_trackers(own_trackers).await;
-                let magnet = magnet_with_trackers(info_hash, &own);
+                let magnet = magnet_with_trackers(info_hash, &own, &self.default_trackers);
                 self.add_source(AddTorrent::from_url(magnet), pick, owner).await?
             }
         };
@@ -3673,6 +3773,98 @@ impl Engine {
             .with_context(|| format!("{info_hash}: no file {idx}"))?
             .length;
         Ok((handle.stream(idx)?, len))
+    }
+
+    /// A reader of file `file_idx` of `handle` that a player reads through:
+    /// parks on missing pieces like a `FileStream`, searches for peers and
+    /// reports holes while it does, and can be released
+    /// ([`Self::release_player_reads`]). See [`crate::holes`].
+    pub fn player_reader(
+        &self,
+        handle: &Handle,
+        file_idx: usize,
+        role: crate::holes::Role,
+    ) -> anyhow::Result<crate::holes::PlayerReader> {
+        crate::holes::PlayerReader::open(&self.holes, handle, file_idx, role, self.player_request())
+    }
+
+    /// Number a request for a reader that comes in now, for
+    /// [`Self::player_reader_at`]: its reads began now, however long opening
+    /// the reader takes. In the same count as [`Self::player_read_mark`].
+    pub fn player_request(&self) -> u64 {
+        self.holes.next_jump()
+    }
+
+    /// [`Self::player_reader`] at `start`, for the request numbered `request`
+    /// ([`Self::player_request`]).
+    pub async fn player_reader_at(
+        &self,
+        handle: &Handle,
+        file_idx: usize,
+        role: crate::holes::Role,
+        start: u64,
+        request: u64,
+    ) -> anyhow::Result<crate::holes::PlayerReader> {
+        let mut reader = crate::holes::PlayerReader::open(&self.holes, handle, file_idx, role, request)?;
+        if start > 0 {
+            reader.jump_to(start, request).await?;
+        }
+        Ok(reader)
+    }
+
+    /// Where the player's reads stand now, for [`Self::release_player_reads`].
+    /// Take it right before a seek of the player's is queued.
+    pub fn player_read_mark(&self) -> u64 {
+        self.holes.player_read_mark()
+    }
+
+    /// Release the parked read of every player reader of `info_hash` that
+    /// began before `mark` ([`Self::player_read_mark`]): that one read
+    /// returns at once without its piece, so the player's demuxer comes back
+    /// and runs the seek queued after the mark. Never the seek's own read,
+    /// which began after it, and not a read within
+    /// [`crate::holes::JUMP_GRACE`] of the reader's last jump. The reader's
+    /// next read waits again: ask again for as long as the seek has not run
+    /// (a demuxer may need more than one read to get back to it). Returns how
+    /// many parked reads were released.
+    pub fn release_player_reads(&self, info_hash: &str, mark: u64) -> usize {
+        self.holes.release_player_reads(&info_hash.to_ascii_lowercase(), mark)
+    }
+
+    /// Holes the player's reads are parked on, as they are found.
+    pub fn subscribe_holes(&self) -> tokio::sync::broadcast::Receiver<crate::holes::HoleEvent> {
+        self.holes.subscribe()
+    }
+
+    /// The gap (file offsets) player reader `reader` is parked on at `at`,
+    /// while the verdict on it is still a hole (re-made every
+    /// [`crate::holes::WATCH_TICK`]); `None` once the read moved on, got its
+    /// piece, or a peer is known to have it.
+    pub fn open_hole(&self, reader: u64, at: u64) -> Option<std::ops::Range<u64>> {
+        self.holes.open_hole(reader, at)
+    }
+
+    /// Where the player's read of `info_hash`'s file `file_idx` is parked
+    /// and the gap, while that park's own latest verdict is a hole; `None`
+    /// otherwise. What a player's landing inside a gap looks like once the
+    /// engine is sure: it will not move on its own.
+    pub fn player_hole(&self, info_hash: &str, file_idx: usize) -> Option<crate::holes::ParkedHole> {
+        self.holes.player_hole(&info_hash.to_ascii_lowercase(), file_idx)
+    }
+
+    /// From now on [`Self::lowest_player_seek`] answers for the seeks of the
+    /// player's readers of `info_hash`'s file `file_idx` made after this.
+    /// Call it right before a seek of the player's.
+    pub fn mark_player_seeks(&self, info_hash: &str, file_idx: usize) {
+        self.holes.mark_player_seeks(&info_hash.to_ascii_lowercase(), file_idx)
+    }
+
+    /// The lowest offset the player's reader of `info_hash`'s file
+    /// `file_idx` was sought to since [`Self::mark_player_seeks`]: once the
+    /// player plays from the spot it seeked to, the byte its read of that
+    /// spot started at. `None` when it was not sought.
+    pub fn lowest_player_seek(&self, info_hash: &str, file_idx: usize) -> Option<u64> {
+        self.holes.lowest_player_seek(&info_hash.to_ascii_lowercase(), file_idx)
     }
 
     /// What the swarm delivered to this torrent so far, in bytes (the cost
@@ -4078,13 +4270,18 @@ mod tests {
     };
     use crate::types::TorrentSettings;
 
+    /// The app's default trackers, as `EngineEnv::from_env` gives them.
+    fn defaults() -> Vec<String> {
+        DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect()
+    }
+
     // The contract that matters is not the string we build, it is what librqbit
     // parses back out of it - that is the step where opts.trackers was silently
     // dropped and left every infohash-only add on DHT alone.
     #[test]
     fn librqbit_parses_our_default_trackers_out_of_a_bare_magnet() {
         let parsed =
-            librqbit::Magnet::parse(&magnet_with_trackers(&"a".repeat(40), &[])).unwrap();
+            librqbit::Magnet::parse(&magnet_with_trackers(&"a".repeat(40), &[], &defaults())).unwrap();
         assert_eq!(
             parsed.trackers,
             DEFAULT_TRACKERS.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
@@ -4102,7 +4299,7 @@ mod tests {
             String::new(),
         ];
         let parsed =
-            librqbit::Magnet::parse(&magnet_with_trackers(&"b".repeat(40), &own)).unwrap();
+            librqbit::Magnet::parse(&magnet_with_trackers(&"b".repeat(40), &own, &defaults())).unwrap();
         let mut expected = vec!["udp://addon.example:1337/announce".to_owned(), DEFAULT_TRACKERS[1].to_owned()];
         expected.extend(DEFAULT_TRACKERS.iter().filter(|t| **t != DEFAULT_TRACKERS[1]).map(|t| t.to_string()));
         assert_eq!(parsed.trackers, expected);
@@ -4745,7 +4942,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_probe_announces_to_its_streams_trackers_only_as_the_vetting_allows() {
         use crate::trackers::TrackerReach;
-        for (seed, reach, announced) in [(0xa1u8, TrackerReach::Public, false), (0xa2u8, TrackerReach::PublicAndLoopback, true)] {
+        for (seed, reach, announced) in [(0xa1u8, TrackerReach::Public, false), (0xa2u8, TrackerReach::LoopbackOnly, true)] {
             let mut engine = offline_engine(&format!("probe-vetted-{seed:02x}"), std::time::Duration::from_secs(3)).await;
             engine.tracker_reach = reach;
             let tracker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

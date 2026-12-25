@@ -1250,6 +1250,8 @@ impl Session {
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
+                    // RILLIO (Change 11): see `ManagedTorrentOptions`.
+                    peer_keep_alive_interval: peer_opts.keep_alive_interval,
                     allow_overwrite: opts.overwrite,
                     output_folder,
                     disk_write_queue: self.disk_write_tx.clone(),
@@ -1279,6 +1281,10 @@ impl Session {
                 state_change_notify: Notify::new(),
                 shared: minfo,
                 metadata: ArcSwapOption::new(Some(metadata.clone())),
+                // RILLIO (Change 8).
+                peer_search: tokio::sync::watch::Sender::new(0),
+                peer_search_rounds: tokio::sync::watch::Sender::new(None),
+                extra_trackers: RwLock::new(Default::default()),
             });
 
             g.add_torrent(handle.clone(), id);
@@ -1417,12 +1423,63 @@ impl Session {
         let is_private = t.with_metadata(|m| m.info.private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
-            t.shared().trackers.iter().cloned().collect(),
+            // RILLIO (Change 8): the torrent's own trackers plus any a peer
+            // search added (empty for a private torrent).
+            t.announce_trackers(),
             announce_port,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
         )
+    }
+
+    /// RILLIO (Change 8): the peers one search turns up: a new DHT lookup
+    /// (none for a private torrent, or without a DHT), and a tracker stream
+    /// for `new_trackers` only (trackers never announced to by this
+    /// torrent, so their first announce is not ahead of any interval; the
+    /// stream then announces on each tracker's own interval).
+    pub(crate) fn make_search_rx(
+        self: &Arc<Self>,
+        t: &Arc<ManagedTorrent>,
+        announce_port: Option<u16>,
+        new_trackers: Vec<url::Url>,
+    ) -> anyhow::Result<(Option<PeerStream>, Option<PeerStream>)> {
+        use crate::rillio_probe::{emit, PeerSource, ProbeEvent};
+        let private = t
+            .with_metadata(|m| m.info.private)
+            .context("whether the torrent is private is not known")?;
+        anyhow::ensure!(!private, "a private torrent is not searched");
+        let info_hash = t.info_hash();
+        let tag = move |source: PeerSource| {
+            move |addr: &SocketAddr| {
+                let addr = *addr;
+                emit(|| ProbeEvent::Discovered { info_hash, addr, source })
+            }
+        };
+        let dht = self.dht.as_ref().map(|dht| {
+            dht.get_peers(info_hash, announce_port)
+                .inspect(tag(PeerSource::Dht))
+                .boxed()
+        });
+        let trackers = if new_trackers.is_empty() {
+            None
+        } else {
+            TrackerComms::start(
+                info_hash,
+                self.peer_id,
+                new_trackers.into_iter().collect(),
+                Box::new(PeerRxTorrentInfo {
+                    info_hash,
+                    session: self.clone(),
+                }),
+                t.shared().options.force_tracker_interval,
+                announce_port,
+                self.reqwest_client.clone(),
+                self.udp_tracker_client.clone(),
+            )
+            .map(|s| s.inspect(tag(PeerSource::Tracker)).boxed())
+        };
+        Ok((dht, trackers))
     }
 
     // Get a peer stream from both DHT and trackers.
