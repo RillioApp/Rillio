@@ -875,9 +875,11 @@ async fn a_release_never_answers_a_read_begun_after_its_seek() {
     let (read, released) = tokio::join!(tokio::time::timeout(past_the_grace, player.read(&mut buf)), asked_for(&a, &ih, mark, past_the_grace));
     assert!(read.is_err(), "the new reader's read was answered without its piece: {read:?}");
     assert_eq!(released, 0);
+
     // A refused ask (JUMP_GRACE) is not remembered: with no further ask, the
-    // read waits for its piece past the grace.
-    player.seek(gap).await.unwrap();
+    // read waits for its piece past the grace. (To another offset: a seek to
+    // where the reader already is is no jump.)
+    player.seek(gap + 1).await.unwrap();
     let (read, refused) = tokio::join!(tokio::time::timeout(past_the_grace, player.read(&mut buf)), async {
         tokio::time::sleep(WATCH_TICK).await;
         a.release_player_reads(&ih, a.player_read_mark())
