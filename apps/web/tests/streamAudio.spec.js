@@ -434,16 +434,38 @@ describe('review 3: the title store never breaks the page, and follows the video
 
 describe('review 4 R4-4: an unmarked western release with subtitles in the wanted language is a maybe', () => {
     const western = (lang) => audioContext({ want: want(lang), metaId: 'tt9', titleName: 'Movie' });
-    const anime = (lang) => audioContext({ want: want(lang), metaId: 'kitsu:1', titleName: 'Frieren' });
     test('English.Subs: 1 for English, below an unmarked release, above a named other language', () => {
         expect(level(torrentio('Movie.2023.1080p.BluRay.English.Subs'), western('eng'))).toBe(1);
         expect(level(torrentio('Movie.2023.1080p.WEB'), western('eng'))).toBe(2);
         expect(level(torrentio('Movie.2023.iTA.1080p.English.Subs'), western('eng'))).toBe(0);
     });
-    test('still a no: subtitles in a language the release is not presumed to speak, and English subtitles on anime', () => {
+    test('still a no: subtitles in a language the release is not presumed to speak', () => {
         expect(level(torrentio('Movie.2023.1080p.SUB.ITA'), western('ita'))).toBe(0);
         expect(level(torrentio('Movie.2023.VOSTFR.1080p'), western('fra'))).toBe(0);
-        expect(level(torrentio('Frieren S01E05 1080p English Subs'), anime('eng'))).toBe(0);
+    });
+});
+
+describe('an anime release whose flag line lists subtitles', () => {
+    const ctx = (lang) => audioContext({ want: want(lang), metaId: 'kitsu:1', titleName: 'Frieren' });
+    const erai = (flags) => torrentio('[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]', { provider: 'NyaaSi', flags });
+    const plain = torrentio('[SubsPlease] Frieren - 05 (1080p) [1A2B3C4D].mkv', { provider: 'NyaaSi' });
+    test('a match for Original and Japanese, a no for Italian, for English as a plain fansub release', () => {
+        const stream = erai('Multi Subs / 🇬🇧 / 🇮🇹 / 🇪🇸');
+        expect(level(stream, ctx(ORIGINAL))).toBe(2);
+        expect(level(stream, ctx('jpn'))).toBe(2);
+        expect(level(stream, ctx('ita'))).toBe(0);
+        expect(level(plain, ctx('eng'))).toBe(1);
+        expect(level(stream, ctx('eng'))).toBe(1);
+        // The flag line changes nothing the name did not say.
+        expect(level(erai(''), ctx('eng'))).toBe(1);
+    });
+    test('Japanese among the subtitles does not take the Japanese audio away', () => {
+        const stream = erai('Multi Subs / 🇬🇧 / 🇯🇵');
+        expect(level(stream, ctx(ORIGINAL))).toBe(2);
+        expect(level(stream, ctx('jpn'))).toBe(2);
+    });
+    test('an English dub still ranks above it for English', () => {
+        expect(level(torrentio('[Yameii] Frieren - 05 [English Dub] [1080p]', { provider: 'NyaaSi' }), ctx('eng'))).toBe(2);
     });
 });
 

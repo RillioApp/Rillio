@@ -10,8 +10,10 @@
 // Plain CommonJS (jest requires it directly: tests/releaseAudio.spec.js).
 //
 // The rules, each from how release names are written:
-// - A flag emoji is an audio language (Torrentio flags the audio languages
-//   it detects in the name).
+// - A flag emoji is an audio language, except on an addon's language line
+//   that says nothing but subtitles ("Multi Subs / <flags>"): those are
+//   subtitle languages (isSubtitleFlagLine). Torrentio builds the line
+//   from the languages it detects in the name.
 // - Language words (ITALIAN, FRENCH, Hindi) count in any case; three-letter
 //   codes (ITA, iTA, GER, ENG) with a capital in them, and lowercase only
 //   the ones that are no word ("ukr", "rus"), so prose words ("por", "spa")
@@ -273,6 +275,17 @@ const joinRegions = (tokens) => {
     return out;
 };
 
+// The addon's language line when it speaks of subtitles alone: flags and
+// subtitle words ("Multi Subs / <flags>", "Subs"). Torrentio builds the line
+// from what it parsed out of the title, so its flags are then the title's
+// subtitle list. Any other word ("Dual Audio", "Multi Audio", "Dubbed", a
+// release name) makes the flags audio, as does no word at all.
+const isSubtitleFlagLine = (line) => {
+    const items = tokenize(line).map(classify);
+    return items.length > 0 && items.every((item, i) => item.kind === 'subWord' || item.kind === 'subTag' ||
+        (item.kind === 'multi' && items[i + 1] !== undefined && items[i + 1].kind === 'subWord'));
+};
+
 const flagsOf = (text) => {
     const flags = [];
     const langs = new Set();
@@ -285,6 +298,18 @@ const flagsOf = (text) => {
         if (COUNTRY_LANG[country]) langs.add(COUNTRY_LANG[country]);
     }
     return { flags, langs };
+};
+// The languages the flags stand for: { audio, subs }.
+const flagLanguages = (text) => {
+    const audio = new Set();
+    const subs = new Set();
+    for (const line of text.split('\n')) {
+        const { langs } = flagsOf(line);
+        if (langs.size === 0) continue;
+        const into = isSubtitleFlagLine(line) ? subs : audio;
+        langs.forEach((lang) => into.add(lang));
+    }
+    return { audio, subs };
 };
 
 const isFansubLine = (line) => {
@@ -348,9 +373,10 @@ const releaseText = (stream) => {
 const parseReleaseAudio = (stream, names) => {
     const text = releaseText(stream);
     const provider = providerOf(stream && typeof stream.description === 'string' ? cutPart(stream.description) : '');
-    const { flags, langs: flagLangs } = flagsOf(text);
+    const { flags } = flagsOf(text);
+    const flagLangs = flagLanguages(text);
     const items = joinRegions(joinPairs(withoutTitle(tokenize(text), names))).map(classify);
-    const named = new Set(flagLangs);
+    const named = new Set(flagLangs.audio);
     const subs = new Set();
     let dub = false;
     let original = false;
@@ -424,6 +450,8 @@ const parseReleaseAudio = (stream, names) => {
                 break;
         }
     });
+    // What the name gives as audio stays audio ("iTA ... Multi Subs").
+    flagLangs.subs.forEach((lang) => { if (!named.has(lang)) subs.add(lang); });
     // A bare "Dub" when nothing else names the language (a Rutor release
     // flagged Russian with "| Dub |" is the Russian dub): see bareDubLang.
     const anime = isAnimeRelease(text, provider);

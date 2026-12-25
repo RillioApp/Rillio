@@ -38,9 +38,8 @@
 //                to carry it (the ranking's "in the wanted language");
 //   1 maybe:     no preference, MULTi without the language listed, an
 //                unmarked release presumed to carry another language, a
-//                file whose untagged track might be it, a western release
-//                that names only its subtitles, in the language it is
-//                presumed to speak, or (Original, the original language
+//                file whose untagged track might be it, a release that
+//                names no audio but English subtitles (for English), or (Original, the original language
 //                unknown) a MULTi or Dual Audio release;
 //   0 no:        confirmed or named other languages only, any other
 //                subtitle-only mention of the language, an explicit dub in
@@ -224,10 +223,18 @@ const audioLevel = (audio, ctx) => {
     // Several audio languages, not all listed: a maybe, whatever its
     // subtitles ("Multi Audio Eng Sub" may well carry English audio too).
     if (audio.multi) return 1;
-    // Subtitles in the language. A western release that names no audio is
-    // presumed to speak it all the same ("BluRay.English.Subs" is as often
-    // an English film as a foreign one): a maybe. Anywhere else it is a no.
-    if (audio.subs.has(target)) return unmarked(audio) && audio.originalLang === null && audio.presumed === target ? 1 : 0;
+    // Subtitles in the language, on a release that names no audio: the
+    // original's own subtitles take nothing from it (a Japanese release with
+    // Japanese among its subtitles is still Japanese). English ones are a
+    // maybe: a western release is presumed to speak it ("BluRay.English.Subs"
+    // is as often an English film as a foreign one), and an anime release
+    // has them whether it says so or not, so it ranks like one that does
+    // not. Any other subtitle language is a no.
+    if (audio.subs.has(target)) {
+        if (!unmarked(audio)) return 0;
+        if (target === audio.originalLang) return MATCH;
+        return target === 'eng' ? 1 : 0;
+    }
     if (unmarked(audio)) return audio.presumed === target ? MATCH : 1;
     return 0;
 };

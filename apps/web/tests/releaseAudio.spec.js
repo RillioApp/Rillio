@@ -314,6 +314,31 @@ describe('review 2 G: a dotted group name is a fansub group, a real domain a sit
     });
 });
 
+describe('a flag line that only says subtitles flags subtitle languages', () => {
+    const erai = '[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]';
+    test('the Erai-raws name with "Multi Subs" flags: subtitles only, as the name says', () => {
+        expect(read(erai, { provider: 'NyaaSi', flags: 'Multi Subs / 🇬🇧 / 🇮🇹 / 🇪🇸' }, 'Frieren'))
+            .toMatchObject({ named: [], subs: ['ara', 'deu', 'eng', 'fra', 'ita', 'por', 'rus', 'spa'], multi: false });
+    });
+    test.each([['Multi Subs / 🇬🇧 / 🇮🇹'], ['Multi Sub / 🇬🇧 / 🇮🇹'], ['Subs / 🇬🇧 / 🇮🇹'], ['MultiSubs 🇬🇧 🇮🇹']])('%s: subtitles', (flags) => {
+        expect(read('Movie.2023.1080p.WEB', { flags }, 'Movie')).toMatchObject({ named: [], subs: ['eng', 'ita'] });
+    });
+    test.each([
+        ['Dual Audio / 🇬🇧 / 🇯🇵', ['eng', 'jpn']],
+        ['🇮🇹', ['ita']],
+        ['Multi Audio / Multi Subs / 🇬🇧 🇫🇷', ['eng', 'fra']],
+        ['Dubbed / Multi Subs / 🇮🇹', ['ita']],
+    ])('%s: audio', (flags, named) => {
+        expect(read('Movie.2023.1080p.WEB', { flags }, 'Movie').named).toEqual(named);
+    });
+    test('a language the name gives as audio stays audio', () => {
+        expect(read('Movie.2023.iTA.1080p.Multi.Subs', { flags: 'Multi Subs / 🇮🇹' }, 'Movie')).toMatchObject({ named: ['ita'], subs: [] });
+    });
+    test('flags in a release name that also says Multi Subs are the name\'s, not a language line', () => {
+        expect(read('Movie 2023 🇮🇹 1080p Multi Subs', {}, 'Movie').named).toEqual(['ita']);
+    });
+});
+
 // The fourth review (findings R4-1, R4-3).
 describe('review 4 R4-1: a region after a language is part of it, so a subtitle list goes on', () => {
     test('the Erai-raws list', () => {
