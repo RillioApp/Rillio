@@ -50,7 +50,7 @@ const { seriesAudioPicks } = require('./seriesAudioPick') as {
     seriesAudioPicks: {
         pick: (metaId: string, from: string | null, lang: string) => void,
         clear: () => void,
-        settle: (read: () => Promise<unknown>) => Promise<void>,
+        settle: (read: () => Promise<{ metaId: string, lang: string | null } | null>) => Promise<void>,
         effective: (metaId: string | null, modelValue: string | null) => string | null,
         subscribe: (listener: () => void) => () => void,
         snapshot: () => unknown,
@@ -79,24 +79,31 @@ export const useSeriesAudioLanguage = (metaId: string | null, modelValue: string
 
 export const pickSeriesAudioLanguage = (metaId: string, from: string | null, lang: string) => seriesAudioPicks.pick(metaId, from, lang);
 
-// For the meta details page, after its useMetaDetails: ends the pick when
-// the page comes back on top (it stays mounted under the player, where the
-// language may have been switched) and when it goes away. useModelState
-// re-reads the model on coming back; this read is asked after that one and
-// answered after it, so the page never shows the old value in between.
+// The title the meta details model holds and its series language, as the
+// page reads them (MetaDetails.tsx, metaId and seriesAudioLanguage); null
+// until the title is there.
+const modelSeriesLanguage = ({ selected, metaItem }: any): { metaId: string, lang: string | null } | null =>
+    (selected && metaItem?.content.type === 'Ready' ?
+        { metaId: selected.metaPath.id, lang: metaItem.content.content.seriesAudioLanguage ?? null } : null);
+
+// For the meta details page: settles the pick when the page comes back on
+// top (it stays mounted under the player, where the language may have been
+// switched) and ends it when the page goes away. useModelState re-reads the
+// model for the page itself on coming back; the two answers may land in
+// either order (common/seriesAudioPick).
 export const useSettledSeriesAudioPick = (): void => {
     const core = useCore();
     const onTop = useRouteOnTop();
     React.useEffect(() => {
         if (!onTop) return;
-        seriesAudioPicks.settle(() => core.transport.getState('meta_details'))
+        seriesAudioPicks.settle(async () => modelSeriesLanguage(await core.transport.getState('meta_details')))
             .catch((error) => console.error('seriesAudioPick: the meta details could not be read again', error));
     }, [onTop]);
     React.useEffect(() => () => seriesAudioPicks.clear(), []);
 };
 
 const { TITLE_ORIGINAL_KEY } = titleOriginalAudio;
-export const { sampleSize: titleOriginalSample, failedAddons } = titleOriginalAudio;
+export const { failedAddons } = titleOriginalAudio;
 
 // The active profile's store; an unreadable one is said in the console once.
 const titleOriginals = titleOriginalAudio.createTitleOriginals({
@@ -112,8 +119,20 @@ const titleOriginals = titleOriginalAudio.createTitleOriginals({
 export const readTitleOriginal = (metaId: string | null): string | null =>
     (metaId === null ? null : titleOriginals.read(metaId));
 
-// Remember what the ranking decided (null: no original) over the `n`
-// streams of `video` (titleOriginalSample), under the current rules;
-// `complete`: no addon failed (failedAddons).
-export const rememberTitleOriginal = (metaId: string, lang: string | null, n: number, video: string, complete: boolean): void =>
-    titleOriginals.remember(metaId, { lang, n, video, rules: streamAudio.TITLE_ORIGINAL_RULES, complete });
+// Remembers what the ranking decided over the streams shown
+// (`titleOriginal`, null: no original) for the player, which sees only the
+// stream it plays. Only the full set decides it: every addon in, no addon
+// filter (sampleSize). Decided for this video, the one played next (a
+// movie's is the title).
+export const useRememberedTitleOriginal = ({ metaId, videoId, titleOriginal, streams, addonsLoading, addonsFailed, allAddons }: {
+    metaId: string | null, videoId: string | null, titleOriginal: string | null,
+    streams: any[], addonsLoading: number, addonsFailed: number, allAddons: boolean,
+}): void => {
+    const sample = titleOriginalAudio.sampleSize({ streams, addonsLoading, allAddons });
+    const video = videoId ?? metaId;
+    const complete = addonsFailed === 0;
+    React.useEffect(() => {
+        if (metaId === null || video === null || sample === null) return;
+        titleOriginals.remember(metaId, { lang: titleOriginal, n: sample, video, rules: streamAudio.TITLE_ORIGINAL_RULES, complete });
+    }, [metaId, video, titleOriginal, sample, complete]);
+};

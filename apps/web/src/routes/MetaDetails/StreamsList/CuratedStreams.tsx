@@ -22,7 +22,7 @@ import { useProfile, languages } from 'rillio/common';
 import { useScreenCapability } from 'rillio/common/useScreenCapability';
 import {
     ORIGINAL, UNDETERMINED, audioContext, defaultSubtitlesLanguage, shownAudio, wantedStreamAudio,
-    useSeriesAudioLanguage, pickSeriesAudioLanguage, titleOriginalOf, rememberTitleOriginal, titleOriginalSample,
+    useSeriesAudioLanguage, pickSeriesAudioLanguage, titleOriginalOf, useRememberedTitleOriginal,
 } from 'rillio/common/wantedStreamAudio';
 import useCacheDownload from 'rillio/common/useCacheDownload';
 import { cn } from 'rillio/components/ui/cn';
@@ -614,16 +614,8 @@ const CuratedStreams = ({ streams, addonsLoading, addonsFailed, allAddons, metaI
         () => audioContext({ want, metaId, titleName, episodeName, streams, torrentAudio }),
         [want, metaId, titleName, episodeName, streams, torrentAudio],
     );
-    // The original language decided over all these releases, for the
-    // player, which sees only the stream it plays (common/titleOriginalAudio).
-    // Only the full set decides it: every addon in, no addon filter.
-    const titleOriginal = titleOriginalOf(audio);
-    // Decided for this video, the one played next (a movie's is the title).
-    const sample = titleOriginalSample({ streams, addonsLoading, allAddons });
-    const decidedFor = videoId ?? metaId;
-    React.useEffect(() => {
-        if (metaId !== null && decidedFor !== null && sample !== null) rememberTitleOriginal(metaId, titleOriginal, sample, decidedFor, addonsFailed === 0);
-    }, [metaId, decidedFor, titleOriginal, sample, addonsFailed]);
+    // The original language decided over all these releases, for the player.
+    useRememberedTitleOriginal({ metaId, videoId, titleOriginal: titleOriginalOf(audio), streams, addonsLoading, addonsFailed, allAddons });
 
     const curated = React.useMemo(() => curateStreams(streams, audio, colourOf, watching), [streams, audio, colourOf, watching]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, audio, onDevice), [curated, preset, screen, audio, onDevice]);

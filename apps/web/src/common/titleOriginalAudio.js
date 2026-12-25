@@ -13,10 +13,11 @@
 // was open, the one played next, so the latest video's full set decides:
 // another episode's replaces it, unless an addon failed there and the
 // stored one was made with every addon answering (`complete`): a few
-// leftover streams are not the full set. Within one video a decision over fewer
-// streams (an addon that failed this time) never replaces, nor forgets, one
-// over more; a decision under other rules (streamAudio.TITLE_ORIGINAL_RULES)
-// gives way to any. "No original" is a decision too, kept the same way.
+// leftover streams are not the full set. Within one video a decision over
+// fewer streams (an addon that failed this time) never replaces, nor
+// forgets, one over more; a decision under other rules
+// (streamAudio.TITLE_ORIGINAL_RULES) gives way to any. "No original" is a
+// decision too, kept the same way.
 //
 // A derived cache, rebuilt by every visit to a title's streams: per profile
 // (common/profileStorage, through common/wantedStreamAudio.ts), bounded to
@@ -75,8 +76,8 @@ const replaces = (stored, decision) => stored === undefined || stored.rules !== 
 
 /**
  * The titles with `metaId`'s `decision` ({ lang (null: no original), n
- * streams, video, rules, complete (no addon failed) }) at `now`, unless the stored one stands (its
- * recency refreshed then); at most MAX_TITLES.
+ * streams, video, rules, complete (no addon failed) }) at `now`, unless
+ * the stored one stands (its recency refreshed then); at most MAX_TITLES.
  */
 const withTitleOriginal = (titles, metaId, decision, now) => {
     const stored = titles[metaId];

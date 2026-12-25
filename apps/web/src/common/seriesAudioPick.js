@@ -11,14 +11,24 @@
 // when the pick was made (`from`); a model that brings any other value
 // (the page reloaded after the core stored the pick) is newer, and wins.
 // The same value can be newer too (jpn remembered, English picked here,
-// switched back to Japanese in the player), so a pick also ends when the
-// model has been read again (`settle`, on coming back to the page: the
-// router keeps it mounted under the player) and with the page (`clear`).
+// switched back to Japanese in the player), so on coming back to the page
+// (the router keeps it mounted under the player) the model is read again
+// and its answer decides (`settle`). With the page the pick goes (`clear`).
+//
+// The page renders the same answer from its own model, a little before or
+// after the store hears of it. So the answer replaces the pick's language
+// instead of ending the pick: whichever comes first, the page says the new
+// value, never the old one in between.
+//
+// A pick made while the model is being read is newer than what the read
+// brings: it stands whatever that is, then counts from it.
 //
 // Plain CommonJS (jest requires it directly: tests/streamAudio.spec.js).
 
 const createSeriesAudioPicks = () => {
     let picked = null;
+    // Model reads under way (settle).
+    let reading = 0;
     const listeners = new Set();
     const set = (next) => {
         if (next === picked) return;
@@ -26,18 +36,31 @@ const createSeriesAudioPicks = () => {
         listeners.forEach((listener) => listener());
     };
     return {
-        // `from`: the model's value when the pick was made.
-        pick: (metaId, from, lang) => set({ metaId, from, lang }),
+        // `from`: the model's value when the pick was made; `open` while a
+        // read may still bring another one.
+        pick: (metaId, from, lang) => set({ metaId, from: [from], lang, open: reading > 0 }),
         clear: () => set(null),
-        // Reads the model (`read`), then drops the pick it now holds; one
-        // made during the read is newer than it and stays.
+        // Reads the model again: `read` answers { metaId, lang }, the title
+        // the model holds and its language, or null when it holds none.
         settle: async (read) => {
             const before = picked;
-            if (before === null) return;
-            await read();
-            if (picked === before) set(null);
+            reading += 1;
+            let model;
+            try {
+                model = await read();
+            } finally {
+                reading -= 1;
+                if (picked !== null && picked.open && reading === 0) {
+                    // Made during the read: the page may still say the old
+                    // value or already the new one.
+                    const from = model && model.metaId === picked.metaId ? [...picked.from, model.lang] : picked.from;
+                    set({ ...picked, from, open: false });
+                }
+            }
+            if (before === null || picked !== before) return;
+            set(model !== null && model.metaId === before.metaId ? { ...before, lang: model.lang } : null);
         },
-        effective: (metaId, modelValue) => (picked !== null && picked.metaId === metaId && picked.from === modelValue ? picked.lang : modelValue),
+        effective: (metaId, modelValue) => (picked !== null && picked.metaId === metaId && (picked.open || picked.from.includes(modelValue)) ? picked.lang : modelValue),
         subscribe: (listener) => {
             listeners.add(listener);
             return () => { listeners.delete(listener); };

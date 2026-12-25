@@ -445,6 +445,24 @@ describe('review 4 R4-4: an unmarked western release with subtitles in the wante
     });
 });
 
+describe('a western release with a "Multi Subs" flag line', () => {
+    const ctx = audioContext({ want: want('eng'), metaId: 'tt9', titleName: 'Movie' });
+    test.each([
+        ['Movie.2023.HUN.1080p.Multi.Subs', '🇭🇺', 0],
+        ['Movie.2023.1080p.WEB-DL.PL.Dubbing.MultiSubs', '🇵🇱', 0],
+        ['Movie 2023 1080p BluRay Multi Subs', '🇬🇧', 2],
+        ['Movie.2023.1080p.BluRay.English.Subs', '🇬🇧', 1],
+    ])('%s, %s: %i for English', (release, flag, expected) => {
+        expect(level(torrentio(release, { flags: `Multi Subs / ${flag}` }), ctx)).toBe(expected);
+    });
+    test('of an anime title: subtitles, whatever tracker it comes from', () => {
+        const stream = torrentio('Frieren.S01E05.1080p.WEB.Multi.Subs', { provider: '1337x', flags: 'Multi Subs / 🇬🇧 / 🇮🇹' });
+        const anime = (lang) => audioContext({ want: want(lang), metaId: 'kitsu:1', titleName: 'Frieren' });
+        expect(level(stream, anime(ORIGINAL))).toBe(2);
+        expect(level(stream, anime('ita'))).toBe(0);
+    });
+});
+
 describe('an anime release whose flag line lists subtitles', () => {
     const ctx = (lang) => audioContext({ want: want(lang), metaId: 'kitsu:1', titleName: 'Frieren' });
     const erai = (flags) => torrentio('[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]', { provider: 'NyaaSi', flags });
@@ -512,22 +530,65 @@ describe('review: one picked series language for the whole page (finding 9)', ()
         expect(picks.effective('tt1', 'jpn')).toBe('eng');
         const heard = [];
         picks.subscribe(() => heard.push(picks.effective('tt1', 'jpn')));
-        answer();
+        answer({ metaId: 'tt1', lang: 'jpn' });
         await settled;
         expect(heard).toEqual(['jpn']);
         expect(picks.effective('tt1', 'jpn')).toBe('jpn');
     });
+    test('review 5: the old value never shows on return, whether the page or the store has the answer first', async () => {
+        const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+        // Remembered jpn, English picked: the core stored it, the page's
+        // model still says jpn.
+        picks.pick('tt1', 'jpn', 'eng');
+        await picks.settle(async () => ({ metaId: 'tt1', lang: 'eng' }));
+        expect(picks.effective('tt1', 'jpn')).toBe('eng');
+        expect(picks.effective('tt1', 'eng')).toBe('eng');
+        // And then switched back to Japanese in the player.
+        expect(picks.effective('tt1', 'eng')).toBe('eng');
+        await picks.settle(async () => ({ metaId: 'tt1', lang: 'jpn' }));
+        expect(picks.effective('tt1', 'jpn')).toBe('jpn');
+        // Another language from the player.
+        expect(picks.effective('tt1', 'fra')).toBe('fra');
+    });
+    test('review 5: a model that holds another title, or none yet, ends the pick', async () => {
+        for (const model of [{ metaId: 'tt2', lang: 'fra' }, null]) {
+            const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+            picks.pick('tt1', 'jpn', 'eng');
+            await picks.settle(async () => model);
+            expect(picks.effective('tt1', 'jpn')).toBe('jpn');
+        }
+    });
     test('R4-2: a pick made while the model is being read is newer, and stays', async () => {
         const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
         picks.pick('tt1', 'jpn', 'eng');
-        await picks.settle(async () => { picks.pick('tt1', 'jpn', 'ita'); });
+        await picks.settle(async () => { picks.pick('tt1', 'jpn', 'ita'); return { metaId: 'tt1', lang: 'jpn' }; });
         expect(picks.effective('tt1', 'jpn')).toBe('ita');
     });
-    test('R4-2: nothing picked reads nothing; leaving the page drops the pick', async () => {
+    test.each([['after an earlier pick', true], ['with no earlier pick', false]])('review 5: a pick made during the read shows although the read brings another value, %s', async (_, earlier) => {
         const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
-        const read = jest.fn(async () => {});
-        await picks.settle(read);
-        expect(read).not.toHaveBeenCalled();
+        if (earlier) picks.pick('tt1', 'jpn', 'eng');
+        let answer;
+        const settled = picks.settle(() => new Promise((resolve) => { answer = resolve; }));
+        // The page still shows the old model; the player made it French.
+        picks.pick('tt1', 'jpn', 'ita');
+        expect(picks.effective('tt1', 'jpn')).toBe('ita');
+        answer({ metaId: 'tt1', lang: 'fra' });
+        await settled;
+        // The page's own model may be a moment behind.
+        expect(picks.effective('tt1', 'jpn')).toBe('ita');
+        expect(picks.effective('tt1', 'fra')).toBe('ita');
+        // From here it stands as any pick: a newer model value wins.
+        expect(picks.effective('tt1', 'deu')).toBe('deu');
+    });
+    test('review 5: a read that fails keeps the picks as they were', async () => {
+        const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+        picks.pick('tt1', 'jpn', 'eng');
+        await expect(picks.settle(async () => { throw new Error('down'); })).rejects.toThrow('down');
+        expect(picks.effective('tt1', 'jpn')).toBe('eng');
+        expect(picks.effective('tt1', 'fra')).toBe('fra');
+    });
+    test('R4-2: leaving the page drops the pick', () => {
+        const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
         picks.pick('tt1', 'jpn', 'eng');
         picks.clear();
         expect(picks.effective('tt1', 'jpn')).toBe('jpn');
