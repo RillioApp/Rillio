@@ -314,6 +314,41 @@ describe('review 2 G: a dotted group name is a fansub group, a real domain a sit
     });
 });
 
+// The third review (findings N1, N4, N5).
+describe('review 3 N1: a dub word in a language of its own does not take the language before it', () => {
+    test.each([
+        ['Movie 2023 1080p Legendas ENG Dublado', ['por']],
+        ['Movie 2023 1080p Sub ENG Doblado', ['spa']],
+        ['Movie 2023 1080p Subtitulado ENG Doblaje', ['spa']],
+        ['Movie 2023 1080p Legendado ENG Dublagem', ['por']],
+    ])('%s: English subtitles, %p audio', (release, named) => {
+        expect(read(release, {}, 'Movie')).toMatchObject({ named, subs: ['eng'], dub: true });
+    });
+    test('a bare Dub still takes it', () => {
+        expect(read('Show S01E05 1080p Eng Sub Ita Dub', {}, 'Show')).toMatchObject({ named: ['ita'], subs: ['eng'] });
+    });
+});
+
+describe('review 3 N4: the Japanese title of an anime release does not hide its English dub', () => {
+    test('a Nyaa release, and fansub naming, with kana and Han in the name', () => {
+        expect(read('Frieren (葬送のフリーレン) - S01E05 [1080p][Dub]', { provider: 'NyaaSi' }, 'Frieren')).toMatchObject({ named: ['eng'], dub: true });
+        expect(read('[Group] Frieren (葬送のフリーレン) - 05 [1080p][Dub]', {}, 'Frieren')).toMatchObject({ named: ['eng'], dub: true });
+        expect(read('[Group] 장송의 프리렌 Frieren - 05 [1080p][Dub]', {}, 'Frieren')).toMatchObject({ named: ['eng'], dub: true });
+    });
+    test('outside anime releases those scripts still name no language', () => {
+        expect(read('葬送のフリーレン Frieren S01E05 1080p Dub', {}, 'Frieren')).toMatchObject({ named: [], dub: true });
+    });
+    test('Cyrillic in an anime release still does', () => {
+        expect(read('Фрирен / Frieren - S01E05 [1080p][Dub]', { provider: 'NyaaSi' }, 'Frieren')).toMatchObject({ named: [], dub: true });
+    });
+});
+
+describe('review 3 N5: letters of no script are no other script', () => {
+    test.each([['Hawaiʻi 2023 1080p Dub'], ['Taʼu 2023 1080p Dub'], ['Movie µ 2023 1080p Dub']])('%s', (release) => {
+        expect(read(release, {}, 'Movie')).toMatchObject({ named: ['eng'], dub: true });
+    });
+});
+
 describe('review 2 H: the end of a long description is still read', () => {
     const files = Array.from({ length: 80 }, (_, i) => `Show.S01E${String(i + 1).padStart(2, '0')}.1080p.WEB.H264-GRP.mkv`).join('\n');
     test('a flag line after a long file list', () => {

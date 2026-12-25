@@ -27,8 +27,10 @@
 //   Dub", "Hindi Dubbed", "iTA DUB"); alone, with nothing else naming a
 //   language (a Russian-flagged "| Dub |" is Russian), it is the Russian
 //   dub on Rutor and RuTracker, an English dub in a name written in Latin
-//   letters only (the English trackers' convention), and no language named
-//   in any other script. It marks the release as NOT the original.
+//   letters only (the English trackers' convention; an anime release's
+//   Japanese, Chinese or Korean title aside), and no language named in any
+//   other script. "Dublado", "Doblaje" name their own language and take no
+//   other. It marks the release as NOT the original.
 // - VO, VOST*, "Subbed" are the original version. "Dual Audio" is the
 //   original plus English (anime's convention) unless it lists its
 //   languages ("Dual Audio Hindi-English"). "MULTi" is several languages,
@@ -127,8 +129,12 @@ const ANIME_TRACKERS = new Set([
 ]);
 // Trackers whose bare "Dub" is the Russian dub (bareDubLang).
 const RUSSIAN_TRACKERS = new Set(['rutor', 'rutracker']);
-// A letter of any script but Latin.
-const OTHER_SCRIPT = /[^\P{L}\p{Script=Latin}]/u;
+// A letter of a script other than Latin (letters of no script of their own,
+// Common and Inherited, do not count: "Hawaiʻi", "µ"). On an anime release
+// the Japanese, Chinese and Korean scripts do not count either: its
+// original title is written in them ("Frieren (葬送のフリーレン) [Dub]").
+const OTHER_SCRIPT = /[^\P{L}\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/u;
+const OTHER_SCRIPT_ANIME = /[^\P{L}\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 // Fansub naming: a line "[Group] Title - 05 ...", and the CRC32 tag
 // "[1A2B3C4D]". Read one line at a time with no multiline anchors (a
 // `^\s*` under the m flag rescans every following newline: quadratic on a
@@ -272,10 +278,11 @@ const isAnimeRelease = (text, provider) => ANIME_TRACKERS.has(provider) ||
 // in a name written in Latin letters alone: a name with Cyrillic, Greek,
 // Arabic or any other script comes from a tracker whose bare "Dub" is its
 // own language, and the script does not say which (Cyrillic is Russian,
-// Ukrainian, Bulgarian, Serbian...), so it names none.
-const bareDubLang = (text, provider) => {
+// Ukrainian, Bulgarian, Serbian...), so it names none. An anime release's
+// Japanese, Chinese or Korean title is no such sign (OTHER_SCRIPT_ANIME).
+const bareDubLang = (text, provider, anime) => {
     if (RUSSIAN_TRACKERS.has(provider)) return 'rus';
-    return OTHER_SCRIPT.test(text) ? null : 'eng';
+    return (anime ? OTHER_SCRIPT_ANIME : OTHER_SCRIPT).test(text) ? null : 'eng';
 };
 
 // One part of the text, at most MAX_PART: its head and its last TAIL
@@ -326,8 +333,10 @@ const parseReleaseAudio = (stream, names) => {
     // one before it reaches it.
     const subtitle = new Set();
     const runsAfter = new Map();
+    // A dub word in a language of its own ("Dublado", "Doblaje") takes no
+    // language: "Legendas ENG Dublado" is English subtitles, Portuguese dub.
     const ownsBefore = (k) => items[k] !== undefined &&
-        (items[k].kind === 'dub' || (items[k].kind === 'subWord' && runsAfter.get(k) === 0));
+        ((items[k].kind === 'dub' && items[k].lang === null) || (items[k].kind === 'subWord' && runsAfter.get(k) === 0));
     for (let i = items.length - 1; i >= 0; i--) {
         if (items[i].kind !== 'subWord') continue;
         let j = i + 1;
@@ -382,15 +391,16 @@ const parseReleaseAudio = (stream, names) => {
     });
     // A bare "Dub" when nothing else names the language (a Rutor release
     // flagged Russian with "| Dub |" is the Russian dub): see bareDubLang.
+    const anime = isAnimeRelease(text, provider);
     if (bareDub && named.size === 0) {
-        const lang = bareDubLang(text, provider);
+        const lang = bareDubLang(text, provider, anime);
         if (lang !== null) named.add(lang);
     }
     // "Dual Audio" that lists no language: English plus the original.
     if (dual && named.size === 0) named.add('eng');
     // A dual release is one more language than it may list.
     if (dual) multi = multi || named.size < 2;
-    return { flags, named, subs, dub, original, multi, dual, anime: isAnimeRelease(text, provider) };
+    return { flags, named, subs, dub, original, multi, dual, anime };
 };
 
 /** Every audio language a list of streams names (the picker's "In these streams"). */
