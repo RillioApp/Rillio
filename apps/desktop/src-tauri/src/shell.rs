@@ -98,8 +98,7 @@ impl NativePlayer {
         let server = app.state::<crate::ServerHandle>().get();
         match self {
             NativePlayer::Mpv(ctrl) => {
-                let mut seeks = ctrl.seeks.lock().unwrap_or_else(|e| e.into_inner());
-                seeks.seek(&ctrl.mpv, server.as_ref().map(|s| &s.engine), target).map(|_| ())
+                ctrl.seeks.seek(&ctrl.mpv, server.as_ref().map(|s| &s.engine), target).map(|_| ())
             }
         }
     }
@@ -192,7 +191,7 @@ pub struct Controller {
     /// under this lock, and so is each `loadfile`, so a landing decided
     /// before a viewer's seek or a new load is never made after it (review
     /// round 4, B7).
-    seeks: Mutex<crate::hole_skip::Seeks>,
+    seeks: crate::hole_skip::PlayerSeeks,
 }
 
 /// The web player's load ids by mpv playlist entry. ShellVideo sends each
@@ -762,7 +761,7 @@ impl Controller {
             loads: Mutex::new(LoadIds::default()),
             colour: Mutex::new(crate::colour::Measurement::default()),
             load_count: std::sync::atomic::AtomicU64::new(0),
-            seeks: Mutex::new(crate::hole_skip::Seeks::default()),
+            seeks: crate::hole_skip::PlayerSeeks::default(),
         })
     }
 
@@ -868,7 +867,8 @@ impl Controller {
             // The seek lock spans the new load: a seek or a landing for the
             // previous one is made before it or not at all (it then sees a
             // load it was not decided for).
-            let seeks = self.seeks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seeks = self.seeks.lock();
+            seeks.new_load();
             self.load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let entry = self.mpv.command_entry(&["loadfile", &played, "replace"])?;
             drop(seeks);
@@ -1087,10 +1087,13 @@ fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut
         skipper.forget("no player");
         return;
     };
-    let mut seeks = ctrl.seeks.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seeks = ctrl.seeks.lock();
     let load = ctrl.load_count.load(Ordering::SeqCst);
     let looked = crate::hole_skip::look(&ctrl.mpv, engine, &mut seeks, load, skipper);
     drop(seeks);
+    if matches!(looked, Looked::Landed { .. } | Looked::GaveUp { .. }) {
+        ctrl.seeks.see_through(&ctrl.mpv, engine);
+    }
     if let Looked::Skipped { skipped } = looked {
         emit(app, "rillio-hole-skipped", serde_json::json!({ "skippedSeconds": skipped }));
     }

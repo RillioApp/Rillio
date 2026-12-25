@@ -16,21 +16,29 @@
 //! for the player's readers only ([`Role::Player`]; any other reader parks
 //! like a plain `FileStream`):
 //!
-//! 1. RELEASE. The embedder releases the player's readers of a torrent
-//!    ([`crate::Engine::release_player_reads`]) once the player has queued a
-//!    seek that must reopen the stream. A release answers the read that is
-//!    parked at that moment ([`ReadOutcome::Released`]), and any read again
-//!    at that same offset for [`RELEASE_WINDOW`], so the demuxer thread comes
-//!    back and runs the seek; once the reader seeks or moves, or the window
-//!    is over, a read waits for its piece again. A reader that is not parked
-//!    is not released, and a release never reaches another offset, so a seek
-//!    that mpv answers without a stream seek (inside its stream buffer)
-//!    cannot carry it to a later read. A read within [`JUMP_GRACE`] of the
-//!    reader's last jump (such as MKV's index read on a first seek, which may
-//!    span pieces) is released only once that is over: released, it would
-//!    cost the player its index. Nothing is written to the cache and no piece is
-//!    marked as had: what a released read hands out goes to that reader
-//!    only, and the piece downloads normally if a peer with it shows up.
+//! 1. RELEASE. A read parked on a missing piece holds the player's queued
+//!    seek, so the embedder has that read released
+//!    ([`crate::Engine::release_player_reads`]). A release belongs to the
+//!    seek it is asked for: the embedder takes a mark
+//!    ([`crate::Engine::player_read_mark`]) before it queues the seek, and
+//!    only a read that began before the mark is ever released. A reader's
+//!    reads begin at its last jump (its open, or a seek of the stream), so
+//!    once the player's seek ran, nothing matches the mark any more: the
+//!    seek's own read, parked on a hole at its target or on the way there,
+//!    waits for its piece like any other (round 7: released, it handed mpv
+//!    zeros over HTTP, and mpv's resync then held the next seek for good).
+//!    An ask answers only the read parked at that moment
+//!    ([`ReadOutcome::Released`]), and any read again at that same offset for
+//!    [`RELEASE_WINDOW`], so the demuxer thread comes back and runs the seek;
+//!    once the reader seeks or moves, or the window is over, a read waits for
+//!    its piece again. Nothing is remembered: a read that is not parked, or
+//!    that parked within [`JUMP_GRACE`] of the reader's last jump (such as
+//!    MKV's index read on a first seek, which may span pieces: released, it
+//!    would cost the player its index), is not released, and the embedder
+//!    asks again for as long as its seek has not run. Nothing is written to
+//!    the cache and no piece is marked as had: what a released read hands out
+//!    goes to that reader only, and the piece downloads normally if a peer
+//!    with it shows up.
 //! 2. LOOK HARDER. While a player's read is parked on a piece no peer is
 //!    known to have, the engine asks for a peer search (vendored librqbit,
 //!    Change 8): a new DHT lookup, and a first announce to the bundled public
@@ -139,7 +147,7 @@ pub const MIN_SEARCH_INTERVAL: Duration = Duration::from_secs(20);
 pub const RELEASE_WINDOW: Duration = Duration::from_millis(500);
 
 /// How long after a reader's jump (its open, or a seek that moved it) a seek
-/// waits before it releases the reader's parked read. A read soon after a
+/// is refused the release of the reader's parked read. A read soon after a
 /// jump is usually the demuxer's own: MKV reads its index
 /// (Cues, at the end of the file) on its first seek, and when that read is
 /// released mpv drops the index for the whole load and builds one by reading
@@ -313,9 +321,6 @@ struct ParkFlags {
     /// until the deadline ([`RELEASE_WINDOW`]), or until the reader seeks or
     /// moves. Granted only to a read parked at that offset.
     released: Option<(u64, Instant)>,
-    /// A seek asked for a release that [`JUMP_GRACE`] held back: it is
-    /// granted once the park is that old, unless the reader seeks first.
-    release_wanted: bool,
     /// The gap, as file offsets, while the latest verdict on this park is a
     /// hole.
     hole: Option<Range<u64>>,
@@ -331,19 +336,15 @@ pub struct ParkedHole {
 }
 
 impl ParkFlags {
-    /// A seek wants the parked read released: granted now when the reader's
-    /// last jump is [`JUMP_GRACE`] old, otherwise remembered until then.
-    /// Whether it was granted now.
+    /// A seek wants the parked read released: granted when there is one and
+    /// the reader's last jump is [`JUMP_GRACE`] old. Whether it was.
     fn ask_release(&mut self, now: Instant) -> bool {
         let Some(at) = self.at else { return false };
-        if self.hold_until.is_none_or(|t| now >= t) {
+        let granted = self.hold_until.is_none_or(|t| now >= t);
+        if granted {
             self.released = Some((at, now + RELEASE_WINDOW));
-            self.release_wanted = false;
-            true
-        } else {
-            self.release_wanted = true;
-            false
         }
+        granted
     }
 
     /// Whether a read at `pos` is released now; drops a release that no
@@ -364,6 +365,9 @@ struct Slot {
     info_hash: String,
     file_idx: usize,
     role: Role,
+    /// The number of the reader's last jump, its open or a seek of it
+    /// ([`HoleHub::jumps`]): when its reads began.
+    jump: AtomicU64,
     park: Mutex<ParkFlags>,
     /// The lowest offset the reader was sought to since it was opened or
     /// since [`HoleHub::mark_player_seeks`].
@@ -392,7 +396,6 @@ impl Drop for Unparked {
         let mut park = self.0.park();
         park.at = None;
         park.hold_until = None;
-        park.release_wanted = false;
         park.hole = None;
     }
 }
@@ -411,6 +414,8 @@ pub(crate) struct HoleHub {
     searches: Mutex<HashMap<String, Search>>,
     events: broadcast::Sender<HoleEvent>,
     next_id: AtomicU64,
+    /// Counts the jumps of all readers, their opens and seeks, in order.
+    jumps: AtomicU64,
     /// The public trackers a search adds (the engine's bundled list).
     bundled: Vec<url::Url>,
 }
@@ -429,6 +434,7 @@ impl HoleHub {
             searches: Mutex::new(HashMap::new()),
             events: broadcast::channel(HOLE_EVENTS_CAPACITY).0,
             next_id: AtomicU64::new(1),
+            jumps: AtomicU64::new(0),
             bundled,
         }
     }
@@ -437,23 +443,35 @@ impl HoleHub {
         self.events.subscribe()
     }
 
-    /// Release the parked read of every player reader of `info_hash`, at
-    /// once where the reader's last jump is [`JUMP_GRACE`] old, otherwise
-    /// once it is; returns how many were released at once.
-    pub(crate) fn release_player_reads(&self, info_hash: &str) -> usize {
+    /// The next jump's number.
+    fn next_jump(&self) -> u64 {
+        self.jumps.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Where the readers' jumps stand now: a read begun after this belongs
+    /// to a later jump.
+    pub(crate) fn player_read_mark(&self) -> u64 {
+        self.jumps.load(Ordering::SeqCst)
+    }
+
+    /// Release the parked read of every player reader of `info_hash` whose
+    /// reads began before `mark` and whose last jump is [`JUMP_GRACE`] old;
+    /// returns how many were.
+    pub(crate) fn release_player_reads(&self, info_hash: &str, mark: u64) -> usize {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let mut released = 0;
         for slot in readers.values().filter(|s| s.role == Role::Player && s.info_hash == info_hash) {
+            // Under the park's lock, as the reader's seek numbers its jump:
+            // no jump comes between this look and the release.
             let mut park = slot.park();
-            let Some(at) = park.at else { continue };
-            // Wakes the read either way: to return, or to wait for the grace.
-            slot.wake.notify_one();
+            if slot.jump.load(Ordering::SeqCst) > mark {
+                continue;
+            }
             if park.ask_release(now) {
                 released += 1;
-                tracing::debug!("holes {info_hash}: released the player's read parked at byte {at}");
-            } else {
-                tracing::debug!("holes {info_hash}: the player's read at byte {at} follows a jump; released {JUMP_GRACE:?} after it");
+                slot.wake.notify_one();
+                tracing::debug!("holes {info_hash}: released the player's read parked at byte {}", park.at.expect("a released read is parked"));
             }
         }
         released
@@ -559,6 +577,7 @@ impl HoleHub {
             info_hash: info_hash.to_owned(),
             file_idx,
             role,
+            jump: AtomicU64::new(self.next_jump()),
             park: Mutex::new(ParkFlags::default()),
             lowest_seek: Mutex::new(None),
             wake: Notify::new(),
@@ -718,11 +737,12 @@ impl PlayerReader {
             let mut lowest = self.slot.lowest_seek();
             *lowest = Some(lowest.map_or(at, |low| low.min(at)));
         }
-        // The seek a release was for ran: it ends here (also one still held
-        // back by JUMP_GRACE).
+        // The seek a release was for ran: it ends here, and what is read
+        // from now on began after it.
         let mut flags = self.slot.park();
         flags.released = None;
-        flags.release_wanted = false;
+        self.slot.jump.store(self.hub.next_jump(), Ordering::SeqCst);
+        drop(flags);
         Ok(at)
     }
 
@@ -769,17 +789,10 @@ impl PlayerReader {
         let _unparked = Unparked(Arc::clone(&self.slot));
         loop {
             let piece = self.geometry.piece_at(self.pos);
-            let release_due;
             {
-                let now = Instant::now();
                 let mut flags = self.slot.park();
                 flags.at = Some(self.pos);
                 flags.hold_until = Some(self.jumped_at + JUMP_GRACE);
-                if flags.release_wanted {
-                    flags.ask_release(now);
-                }
-                // When a held-back release falls due (the loop wakes for it).
-                release_due = flags.release_wanted.then_some(flags.hold_until).flatten();
                 if flags.take_release(self.pos) {
                     drop(flags);
                     if let Some(park) = &mut self.park {
@@ -795,12 +808,10 @@ impl PlayerReader {
             }
             self.watch(piece);
             let notified = self.slot.wake.notified();
-            let tick = Instant::now() + WATCH_TICK;
-            let wake_at = release_due.map_or(tick, |due| due.min(tick));
             let read = tokio::select! {
                 read = self.stream.read(buf) => Some(read?),
                 () = notified => None,
-                () = tokio::time::sleep_until(wake_at.into()) => None,
+                () = tokio::time::sleep(WATCH_TICK) => None,
             };
             if let Some(n) = read {
                 return Ok(self.got(n));

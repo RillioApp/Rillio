@@ -125,9 +125,13 @@ enum Did {
     GaveUp { back_to: f64 },
 }
 
-/// One look of the skipper: the shell's own ([`super::look`]).
-fn look(mpv: &Mpv, rig: &Rig, seeks: &mut Seeks, load: u64, skipper: &mut Skipper) -> Vec<Did> {
-    match super::look(mpv, &rig.a, seeks, load, skipper) {
+/// One look of the skipper, as the shell makes it (`shell::look`).
+fn look(mpv: &Arc<Mpv>, rig: &Rig, seeks: &PlayerSeeks, load: u64, skipper: &mut Skipper) -> Vec<Did> {
+    let looked = super::look(mpv, &rig.a, &mut seeks.lock(), load, skipper);
+    if matches!(looked, Looked::Landed { .. } | Looked::GaveUp { .. }) {
+        seeks.see_through(mpv, &rig.a);
+    }
+    match looked {
         Looked::Nothing => Vec::new(),
         Looked::Landed { target, released } => vec![Did::Seek { target, released }],
         Looked::Skipped { skipped } => vec![Did::Notice { skipped }],
@@ -302,7 +306,7 @@ impl Rig {
 /// The player, as the shell builds it (no cache option: mpv's own default,
 /// as in `shell::Controller::create`), CPU only, muted, no window, with its
 /// seeks (load 1).
-fn player(rig: &Rig, url: &str, extra: &[(&str, &str)]) -> (Mpv, Seeks) {
+fn player(rig: &Rig, url: &str, extra: &[(&str, &str)]) -> (Arc<Mpv>, PlayerSeeks) {
     let mpv = Mpv::load(&test_media::libmpv()).expect("load libmpv");
     crate::stream_cb::register(&mpv, crate::stream_cb::EngineSources::new(rig.a.clone(), rig.rt.handle().clone())).unwrap();
     // network-timeout as the shell sets it.
@@ -315,12 +319,12 @@ fn player(rig: &Rig, url: &str, extra: &[(&str, &str)]) -> (Mpv, Seeks) {
     mpv.initialize().unwrap();
     mpv.command(&["loadfile", url]).unwrap();
     until("mpv opens the file", HANG, || num(&mpv, "duration").is_some_and(|d| d > 1.0));
-    (mpv, Seeks::default())
+    (Arc::new(mpv), PlayerSeeks::default())
 }
 
 /// The viewer's seek to `target`, once mpv takes one (it refuses a seek until
 /// playback started).
-fn seek_when_taken(mpv: &Mpv, rig: &Rig, seeks: &mut Seeks, target: f64) -> usize {
+fn seek_when_taken(mpv: &Arc<Mpv>, rig: &Rig, seeks: &PlayerSeeks, target: f64) -> usize {
     let mut released = 0;
     until("mpv takes the seek", HANG, || match seeks.seek(mpv, Some(&rig.a), target) {
         Ok(n) => {
@@ -368,24 +372,24 @@ fn over_http_a_hole_is_never_skipped_and_the_viewers_seek_still_works() {
     let missing = pieces / 2;
     let mut rig = Rig::new("http-gate", "hole.mkv", &data, PIECE, missing..missing + 1);
     let url = rig.http_url();
-    let (mpv, mut seeks) = player(&rig, &url, &[]);
+    let (mpv, seeks) = player(&rig, &url, &[]);
     let load = 1;
     let duration = num(&mpv, "duration").unwrap();
     let gap = (missing * PIECE) as u64..((missing + 1) * PIECE) as u64;
     let file_len = rig.file_len;
     let gap_time = move |byte: u64| byte as f64 / file_len as f64 * duration;
-    seek_when_taken(&mpv, &rig, &mut seeks, gap_time(gap.start) - 5.0);
+    seek_when_taken(&mpv, &rig, &seeks, gap_time(gap.start) - 5.0);
     let stuck = stalled(&mpv);
     let event = rig.wait_hole(missing);
     assert_eq!(rig.a.open_hole(event.reader, event.at), Some(gap.clone()), "still a hole, the read still parked there");
-    let stall = Moment::from_player(&mpv, load, seeks.viewer_seeks()).stall;
+    let stall = Moment::from_player(&mpv, load, seeks.lock().viewer_seeks()).stall;
     assert_eq!(stall.stalled_at_gap(), Ok(()), "playback is stuck at the gap (the case under test): {stall:?}");
     let mut skipper = Skipper::default();
     skipper.report(event);
     let watched = Instant::now();
     let mut did = Vec::new();
     while watched.elapsed() < HTTP_WATCH && did.is_empty() {
-        did = look(&mpv, &rig, &mut seeks, load, &mut skipper);
+        did = look(&mpv, &rig, &seeks, load, &mut skipper);
         std::thread::sleep(SKIP_POLL);
     }
     let at = num(&mpv, "time-pos");
@@ -400,6 +404,39 @@ fn over_http_a_hole_is_never_skipped_and_the_viewers_seek_still_works() {
     drop(mpv);
     rig.finish();
 }
+
+/// Round 7: a demuxer that lost its place in the gap (mpv's "Corrupt file
+/// detected", after zeros that start on a Matroska element) scans on for the
+/// next cluster, through zeros too, and looks at no queued seek until it
+/// finds one. One release gives it one body chunk of zeros, and the read
+/// parks again; the viewer's seek is asked for until it runs.
+#[test]
+#[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole.mkv (commands: hole_skip::test_media)"]
+fn over_http_the_viewers_seek_gets_a_resyncing_demuxer_through_the_gap() {
+    init_tracing();
+    const PIECE: usize = 256 * 1024;
+    let data = std::fs::read(test_media::path("hole.mkv")).unwrap();
+    let missing = data.len().div_ceil(PIECE) / 2;
+    let rig = Rig::new("http-resync", "hole.mkv", &data, PIECE, missing..missing + 1);
+    let (mpv, seeks) = player(&rig, &rig.http_url(), &[]);
+    let duration = num(&mpv, "duration").unwrap();
+    let time = |piece: usize| (piece * PIECE) as f64 / rig.file_len as f64 * duration;
+    seek_when_taken(&mpv, &rig, &seeks, time(missing) - 5.0);
+    // Zeros with no seek to run: the demuxer resyncs and parks in the gap.
+    until("zeros into the demuxer", HANG, || rig.a.release_player_reads(&rig.ih, rig.a.player_read_mark()) == 1);
+    let stuck = stalled(&mpv);
+    let target = time(missing + 1) + 5.0;
+    let released = seeks.seek(&mpv, Some(&rig.a), target).unwrap();
+    let took = until("the viewer's seek past the gap plays", HANG, || num(&mpv, "time-pos").is_some_and(|t| t >= target + PLAYING_PROOF));
+    eprintln!("[http resync] stalled at {stuck:.2}s; the viewer's seek to {target:.1}s released {released} at once, playing after {took:?}");
+    assert!(took < RESYNC_PROMPT, "the viewer's seek plays soon ({took:?})");
+    drop(mpv);
+    rig.finish();
+}
+
+/// "Soon" for a seek held by a resync: RELEASE_WINDOW before it is asked for
+/// again, a few asks ASK_ON apart for the 256 KiB gap, and the seek itself.
+const RESYNC_PROMPT: Duration = Duration::from_secs(3);
 
 /// hole.mkv's and hole.mp4's keyframe interval (`-g 48` at 24 frames a
 /// second, see `hole_skip::test_media`; their packet lists show one every
@@ -439,7 +476,7 @@ fn the_byte_plane_keeps_no_cached_ranges() {
     // About two thirds in: room for an older range well before it.
     let missing = pieces * 2 / 3;
     let rig = Rig::new("rillio-cache", "hole.mkv", &data, PIECE, missing..missing + 1);
-    let (mpv, mut seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &[]);
+    let (mpv, seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &[]);
     let duration = num(&mpv, "duration").unwrap();
     let gap_start = (missing * PIECE) as f64 / rig.file_len as f64 * duration;
     let options = ["cache", "demuxer-seekable-cache", "cache-secs", "demuxer-max-bytes"].map(|o| (o, mpv.get_property_string(&format!("options/{o}"))));
@@ -479,7 +516,7 @@ fn run_main(name: &str) {
     let pieces = data.len().div_ceil(PIECE);
     let missing = pieces / 2;
     let mut rig = Rig::new(&format!("main-{}", name.replace('.', "-")), name, &data, PIECE, missing..missing + 1);
-    let (mpv, mut seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &[]);
+    let (mpv, seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &[]);
     let load = 1;
     let duration = num(&mpv, "duration").unwrap();
     let gap = (missing * PIECE) as u64..((missing + 1) * PIECE) as u64;
@@ -490,9 +527,9 @@ fn run_main(name: &str) {
     // 1. Play into the hole. (`seek` is refused until playback started.)
     // The read parks; the engine searches and, once its round settled,
     // reports the hole.
-    seek_when_taken(&mpv, &rig, &mut seeks, gap_time(gap.start) - 5.0);
+    seek_when_taken(&mpv, &rig, &seeks, gap_time(gap.start) - 5.0);
     let stuck = stalled(&mpv);
-    eprintln!("[e2e] stalled at {stuck:.2}s: {:?}", Moment::from_player(&mpv, load, seeks.viewer_seeks()).stall);
+    eprintln!("[e2e] stalled at {stuck:.2}s: {:?}", Moment::from_player(&mpv, load, seeks.lock().viewer_seeks()).stall);
     let event = rig.wait_hole(missing);
     assert_eq!((event.gap_start, event.gap_end), (gap.start, gap.end), "the hole is exactly the missing piece");
     assert_eq!(rig.a.open_hole(event.reader, event.at), Some(gap.clone()), "still a hole, and the read still parked there");
@@ -503,7 +540,7 @@ fn run_main(name: &str) {
     mpv.set_property("pause", "yes").unwrap();
     let held_from = Instant::now();
     while held_from.elapsed() < HOLD_PROOF {
-        let did = look(&mpv, &rig, &mut seeks, load, &mut skipper);
+        let did = look(&mpv, &rig, &seeks, load, &mut skipper);
         assert!(did.is_empty(), "paused by the viewer: {did:?}");
         std::thread::sleep(SKIP_POLL);
     }
@@ -523,7 +560,7 @@ fn run_main(name: &str) {
     let started = Instant::now();
     while resumed.is_none() || notice.is_none() {
         rig.stand_in_for_the_dht(&mut stood_in);
-        for d in look(&mpv, &rig, &mut seeks, load, &mut skipper) {
+        for d in look(&mpv, &rig, &seeks, load, &mut skipper) {
             eprintln!("[e2e] {name}: +{:.1}s {d:?} (time-pos {:?})", started.elapsed().as_secs_f64(), num(&mpv, "time-pos"));
             match d {
                 Did::Seek { target, released } => landings.push((target, released, Instant::now())),
@@ -626,13 +663,13 @@ fn run_vbr(tag: &str, pick: impl Fn(&[(f64, u64)]) -> std::ops::Range<usize>, wa
     let first_keyframe_after = keys.iter().find(|(_, p)| *p >= gap.end).expect("a keyframe after the gap").0;
     eprintln!("[vbr {tag}] pieces {missing:?} missing: bytes {gap:?}, video {gap_start:.2}s on, the first keyframe after it at {first_keyframe_after:.2}s");
     let mut rig = Rig::new(&format!("vbr-{tag}"), "vbr.mkv", &data, PIECE, missing.clone());
-    let (mpv, mut seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &[]);
+    let (mpv, seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &[]);
     let load = 1;
-    seek_when_taken(&mpv, &rig, &mut seeks, gap_start - 4.0);
+    seek_when_taken(&mpv, &rig, &seeks, gap_start - 4.0);
     let stalled_at = stalled(&mpv);
     eprintln!(
         "[vbr {tag}] stalled at {stalled_at:.2}s: {:?}; video-bitrate {:?} audio-bitrate {:?}",
-        Moment::from_player(&mpv, load, seeks.viewer_seeks()).stall,
+        Moment::from_player(&mpv, load, seeks.lock().viewer_seeks()).stall,
         num(&mpv, "video-bitrate"),
         num(&mpv, "audio-bitrate")
     );
@@ -645,7 +682,7 @@ fn run_vbr(tag: &str, pick: impl Fn(&[(f64, u64)]) -> std::ops::Range<usize>, wa
     let mut stood_in = Instant::now();
     loop {
         rig.stand_in_for_the_dht(&mut stood_in);
-        for did in look(&mpv, &rig, &mut seeks, load, &mut skipper) {
+        for did in look(&mpv, &rig, &seeks, load, &mut skipper) {
             eprintln!(
                 "[vbr {tag}] +{:.1}s {did:?} (time-pos {:?}, video-bitrate {:?}, lowest seek {:?})",
                 started.elapsed().as_secs_f64(),
@@ -810,7 +847,7 @@ fn measure_a_quick_double_seek_before_the_index_arrived() {
         extra.push(("log-file", log.as_str()));
         extra.push(("msg-level", "all=debug"));
     }
-    let (mpv, mut seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &extra);
+    let (mpv, seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &extra);
     let duration = num(&mpv, "duration").unwrap();
     until("playback starts", HANG, || num(&mpv, "time-pos").is_some_and(|t| t > 0.5));
 

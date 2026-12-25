@@ -218,7 +218,11 @@ async fn handle_stream(
 /// reconnect at ...") and parks the demuxer thread again. The player
 /// releases only after it queued a seek that reopens the stream (a target
 /// its demuxer cache holds is not released), so its demuxer discards what
-/// this connection still delivers.
+/// this connection still delivers. One read's zeros may not be enough: when
+/// they start on a Matroska element, mpv's demuxer resyncs, scanning on for
+/// the next cluster without looking at the queued seek (mpv's "Corrupt file
+/// detected", traced 2026-12-25), so the player asks again until its seek
+/// ran (desktop `hole_skip::Seeks`).
 async fn open_body(
     engine: &Engine,
     handle: &Handle,
