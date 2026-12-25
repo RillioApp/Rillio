@@ -20,7 +20,8 @@
 // - A language next to a subtitle word is a SUBTITLE language, not audio:
 //   "SUB ITA", "Subs ENG FRE" (every language after the word), and the one
 //   before it when none follows ("Eng Subs", "English Subtitles"; "Eng Sub
-//   Ita Sub" is two such pairs). VOSTFR,
+//   Ita Sub" is two such pairs). A region after a language is part of it
+//   ("Subs POR-BR SPA-LA ITA" is one list). VOSTFR,
 //   VOST, SUBFRENCH carry no audio language; ESub, MSubs, MultiSubs say
 //   nothing about the audio at all; "Multi-Subs" is not multi audio.
 // - "Dub" / "Dubbed" next to a language is that language's dub ("English
@@ -100,6 +101,26 @@ const LANGUAGE_CODES = {
     chi: 'zho', tur: 'tur', ukr: 'ukr', pol: 'pol', ara: 'ara', tam: 'tam', tel: 'tel',
 };
 const LOWERCASE_CODES = new Set(['eng', 'ita', 'ger', 'rus', 'ukr', 'jpn']);
+
+// Codes read only inside a subtitle word's list ("[Multiple Subtitle][ENG]
+// [DUT][NOB][ITA]"), all capitals, so the list goes on past them. Not
+// LANGUAGE_CODES: alone in a name they are other things (FIN, MAY, DAN).
+const SUBTITLE_LIST_CODES = {
+    dut: 'nld', nld: 'nld', swe: 'swe', dan: 'dan', nor: 'nor', nob: 'nor', fin: 'fin',
+    gre: 'ell', ell: 'ell', cze: 'ces', ces: 'ces', hun: 'hun', rum: 'ron', ron: 'ron',
+    slo: 'slk', slk: 'slk', slv: 'slv', bul: 'bul', hrv: 'hrv', cro: 'hrv', srp: 'srp',
+    ind: 'ind', may: 'msa', msa: 'msa', fil: 'fil', tha: 'tha', vie: 'vie', zho: 'zho',
+    deu: 'deu', per: 'fas', fas: 'fas', cat: 'cat', baq: 'eus', eus: 'eus', glg: 'glg',
+};
+// What a release writes after a language to say which kind of it: "POR-BR",
+// "SPA-LA", "SPA-419", "Spanish (Latin America)", "Chinese Simplified". Part
+// of the language before it (joinRegions). The two-letter ones only with a
+// capital ("la", "es" and "us" are words).
+const REGIONS = new Set([
+    'br', 'la', 'pt', 'eu', 'us', 'gb', 'uk', 'es', 'mx', 'ar', 'ca', 'cn', 'tw', 'hk', 'sg',
+    '419', 'latam', 'latin', 'america', 'american', 'brazil', 'brasil', 'portugal', 'spain',
+    'european', 'hans', 'hant', 'simplified', 'traditional',
+]);
 
 // Words that make the language next to them a subtitle language.
 const SUBTITLE_WORDS = new Set([
@@ -221,6 +242,8 @@ const classify = (token) => {
     if (Object.prototype.hasOwnProperty.call(DUB_WORDS, word)) return { kind: 'dub', lang: DUB_WORDS[word] };
     if (word === 'dual' || word === 'dualaudio') return { kind: 'dual' };
     if (word === 'multi' || word === 'multiaudio') return { kind: 'multi' };
+    // Read as a language only inside a subtitle list.
+    if (SUBTITLE_LIST_CODES[word] && token === token.toUpperCase()) return { kind: 'other', listLang: SUBTITLE_LIST_CODES[word] };
     return { kind: 'other' };
 };
 
@@ -234,6 +257,18 @@ const joinPairs = (tokens) => {
         } else {
             out.push(tokens[i]);
         }
+    }
+    return out;
+};
+
+// "POR-BR", "SPA-LA": the region goes with the language before it, so it
+// does not end a list of languages.
+const isRegion = (token) => REGIONS.has(token.toLowerCase()) && (token.length > 2 || hasCapital(token));
+const joinRegions = (tokens) => {
+    const out = [];
+    for (const token of tokens) {
+        const afterLang = out.length > 0 && classify(out[out.length - 1]).kind === 'lang';
+        if (!(afterLang && isRegion(token))) out.push(token);
     }
     return out;
 };
@@ -314,7 +349,7 @@ const parseReleaseAudio = (stream, names) => {
     const text = releaseText(stream);
     const provider = providerOf(stream && typeof stream.description === 'string' ? cutPart(stream.description) : '');
     const { flags, langs: flagLangs } = flagsOf(text);
-    const items = joinPairs(withoutTitle(tokenize(text), names)).map(classify);
+    const items = joinRegions(joinPairs(withoutTitle(tokenize(text), names))).map(classify);
     const named = new Set(flagLangs);
     const subs = new Set();
     let dub = false;
@@ -322,6 +357,7 @@ const parseReleaseAudio = (stream, names) => {
     let multi = false;
     let dual = false;
     const isLang = (i) => items[i] !== undefined && items[i].kind === 'lang';
+    const isListed = (i) => isLang(i) || (items[i] !== undefined && items[i].listLang !== undefined);
     const isSubWord = (i) => items[i] !== undefined && items[i].kind === 'subWord';
     // A subtitle word takes every language after it ("Sub ITA ENG"); only
     // when none follows does it take the one before ("Eng Subs"), so
@@ -340,7 +376,7 @@ const parseReleaseAudio = (stream, names) => {
     for (let i = items.length - 1; i >= 0; i--) {
         if (items[i].kind !== 'subWord') continue;
         let j = i + 1;
-        for (; isLang(j) && !ownsBefore(j + 1); j++) subtitle.add(j);
+        for (; isListed(j) && !ownsBefore(j + 1); j++) subtitle.add(j);
         runsAfter.set(i, j - (i + 1));
         if (j === i + 1 && isLang(i - 1)) subtitle.add(i - 1);
     }
@@ -366,11 +402,9 @@ const parseReleaseAudio = (stream, names) => {
                 break;
             case 'dub': {
                 dub = true;
-                const next = isLang(i - 1) && !subtitle.has(i - 1) ? i - 1 : (isLang(i + 1) && !subtitle.has(i + 1) ? i + 1 : null);
-                if (next === null) {
-                    if (item.lang !== null) named.add(item.lang);
-                    else bareDub = true;
-                }
+                // "Dublado" names Portuguese, whatever stands next to it.
+                if (item.lang !== null) named.add(item.lang);
+                else if (![i - 1, i + 1].some((k) => isLang(k) && !subtitle.has(k))) bareDub = true;
                 break;
             }
             case 'dual':
@@ -386,6 +420,7 @@ const parseReleaseAudio = (stream, names) => {
                 }
                 break;
             default:
+                if (subtitle.has(i)) subs.add(item.listLang);
                 break;
         }
     });

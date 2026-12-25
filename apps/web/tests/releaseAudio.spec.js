@@ -314,6 +314,42 @@ describe('review 2 G: a dotted group name is a fansub group, a real domain a sit
     });
 });
 
+// The fourth review (findings R4-1, R4-3).
+describe('review 4 R4-1: a region after a language is part of it, so a subtitle list goes on', () => {
+    test('the Erai-raws list', () => {
+        expect(read('[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]', { provider: 'NyaaSi' }, 'Frieren'))
+            .toMatchObject({ named: [], subs: ['ara', 'deu', 'eng', 'fra', 'ita', 'por', 'rus', 'spa'], dub: false });
+    });
+    test.each([
+        ['Movie 2023 1080p Subs SPA-LATAM ENG', ['eng', 'spa']],
+        ['Movie 2023 1080p Subs SPA-419 ENG', ['eng', 'spa']],
+        ['Movie 2023 1080p Subs POR-PT ENG', ['eng', 'por']],
+        ['Movie 2023 1080p Subs ENG PT-BR SPA', ['eng', 'por', 'spa']],
+        ['Movie 2023 1080p Subs Spanish (Latin America), Portuguese (Brazil), English', ['eng', 'por', 'spa']],
+        ['Movie 2023 1080p ENG-US Subs', ['eng']],
+    ])('%s: subtitles only', (release, subs) => {
+        expect(read(release, {}, 'Movie')).toMatchObject({ named: [], subs });
+    });
+    test('codes read as subtitles only inside a list keep it going, and are no audio elsewhere', () => {
+        expect(read('[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][DUT][NOB][FIN][TUR][SWE][ITA]', { provider: 'NyaaSi' }, 'Frieren'))
+            .toMatchObject({ named: [], subs: ['eng', 'fin', 'ita', 'nld', 'nor', 'swe', 'tur'] });
+        expect(read('Movie.2023.FIN.1080p.WEB', {}, 'Movie')).toMatchObject({ named: [], subs: [] });
+    });
+    test('a region after an audio language changes nothing', () => {
+        expect(read('Movie.2023.1080p.SPA-LA.ENG', {}, 'Movie')).toMatchObject({ named: ['eng', 'spa'], subs: [] });
+    });
+});
+
+describe('review 4 R4-3: a dub word in its own language always names it', () => {
+    test.each([
+        ['Movie 2023 1080p ENG Dublado', ['eng', 'por']],
+        ['Movie 2023 1080p Dublado ENG', ['eng', 'por']],
+        ['Movie 2023 1080p ENG Doblado', ['eng', 'spa']],
+    ])('%s', (release, named) => {
+        expect(read(release, {}, 'Movie')).toMatchObject({ named, dub: true });
+    });
+});
+
 // The third review (findings N1, N4, N5).
 describe('review 3 N1: a dub word in a language of its own does not take the language before it', () => {
     test.each([
