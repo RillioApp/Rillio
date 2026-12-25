@@ -148,6 +148,7 @@
 	"PLAYER_HOLE_SKIP_AHEAD_LABEL": "Skip ahead past the part no peer has",
 	"PLAYER_HOLE_SKIP_FAILED": "Couldn't skip this part",
 	"PLAYER_HOLE_SKIPPED": "Skipped {{duration}}",
+	"PLAYER_HOLE_SKIPPING": "Skipping ahead...",
 	"PLAYER_ORIENTATION": "Player orientation",
 	"PLAYER_ORIENTATION_LANDSCAPE_SHORT": "Locked",
 	"PLAYER_ORIENTATION_SENSOR_SHORT": "Sensor",

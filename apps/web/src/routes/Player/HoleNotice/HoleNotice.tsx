@@ -3,8 +3,9 @@
 /**
  * "No peer has this part" with "Skip ahead": shown while playback is stuck at
  * a part of the torrent no peer has, for as long as the shell's offer stands,
- * then the outcome of the skip in one short line (see ../holeSkip.js). Nothing
- * is skipped without the click.
+ * then, from the click on, that it is skipping ahead, then the outcome of the
+ * skip in one short line (see ../holeSkip.js). Nothing is skipped without the
+ * click.
  *
  * Lives in the player's prompt region (PromptStack), which places it, keeps it
  * clear of the centered Indicator pill, and keeps it while the chrome is
@@ -22,14 +23,21 @@ const { HOLE_NOTICE_EVENT, createHoleNotice, skippedLabel } = require('../holeSk
 
 type HoleNoticeState =
     | { kind: 'offer', id: number }
+    | { kind: 'skipping' }
     | { kind: 'skipped', skippedSeconds: number }
     | { kind: 'failed' };
 
-const HoleNotice = () => {
+type Props = {
+    // What the player has loaded (video.state.stream): a new one, or none,
+    // ends whatever the notice says about the last.
+    stream: object | null;
+};
+
+const HoleNotice = ({ stream }: Props) => {
     const { t } = useTranslation();
     const { shell } = usePlatform();
     const [state, setState] = useState<HoleNoticeState | null>(null);
-    const notice = useRef<{ onClick: () => void } | null>(null);
+    const notice = useRef<{ onClick: () => void, onNewStream: () => void } | null>(null);
 
     // The shell's on/off/send never change identity (Platform useShell).
     useEffect(() => {
@@ -47,6 +55,17 @@ const HoleNotice = () => {
         };
     }, []);
 
+    useEffect(() => notice.current?.onNewStream(), [stream]);
+
+    const line = () => {
+        switch (state?.kind) {
+            case 'skipping': return t('PLAYER_HOLE_SKIPPING');
+            case 'skipped': return t('PLAYER_HOLE_SKIPPED', { duration: skippedLabel(state.skippedSeconds) });
+            case 'failed': return t('PLAYER_HOLE_SKIP_FAILED');
+            default: return t('PLAYER_HOLE_NO_PEER');
+        }
+    };
+
     return (
         <PromptSlot id={'hole'} when={state !== null}>
             <div
@@ -54,15 +73,7 @@ const HoleNotice = () => {
                 className={'flex h-11 select-none items-center gap-3 rounded-full border border-line bg-glass-panel px-1.5 text-sm font-semibold text-fg backdrop-blur-(--glass-blur)'}
             >
                 <span className={state?.kind === 'offer' ? 'pl-3' : 'px-3'}>
-                    {
-                        state?.kind === 'skipped' ?
-                            t('PLAYER_HOLE_SKIPPED', { duration: skippedLabel(state.skippedSeconds) })
-                            :
-                            state?.kind === 'failed' ?
-                                t('PLAYER_HOLE_SKIP_FAILED')
-                                :
-                                t('PLAYER_HOLE_NO_PEER')
-                    }
+                    {line()}
                 </span>
                 {
                     state?.kind === 'offer' ?

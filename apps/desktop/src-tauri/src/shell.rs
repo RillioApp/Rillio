@@ -1089,12 +1089,14 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
 
 /// What the web's hole notice hears of a look (`rillio-hole-notice`, read by
 /// apps/web routes/Player/holeSkip.js): `offer` with the id a click sends
-/// back, `withdrawn`, `skipped` with the seconds, `failed`. `None`: nothing
-/// changed for the viewer.
+/// back, `skipping` once the click's landing is made, `withdrawn` when an
+/// offer or a skip under way ends with no outcome, `skipped` with the seconds,
+/// `failed`. `None`: nothing changed for the viewer.
 fn hole_notice(looked: &crate::hole_skip::Looked) -> Option<Value> {
     use crate::hole_skip::Looked;
     match looked {
-        Looked::Nothing | Looked::Landed { .. } => None,
+        Looked::Nothing | Looked::Landed { first: false, .. } => None,
+        Looked::Landed { first: true, .. } => Some(serde_json::json!({ "kind": "skipping" })),
         Looked::Offered { id } => Some(serde_json::json!({ "kind": "offer", "id": id })),
         Looked::Withdrawn => Some(serde_json::json!({ "kind": "withdrawn" })),
         Looked::Skipped { skipped } => Some(serde_json::json!({ "kind": "skipped", "skippedSeconds": skipped })),
@@ -2380,7 +2382,8 @@ mod tests {
         assert_eq!(hole_notice(&Looked::Nothing), None);
         assert_eq!(hole_notice(&Looked::Offered { id: 7 }), Some(json!({ "kind": "offer", "id": 7 })));
         assert_eq!(hole_notice(&Looked::Withdrawn), Some(json!({ "kind": "withdrawn" })));
-        assert_eq!(hole_notice(&Looked::Landed { target: 40.0, released: 1 }), None, "the outcome is told, not each landing");
+        assert_eq!(hole_notice(&Looked::Landed { target: 40.0, released: 1, first: true }), Some(json!({ "kind": "skipping" })));
+        assert_eq!(hole_notice(&Looked::Landed { target: 42.0, released: 1, first: false }), None, "told once a skip, not each landing");
         assert_eq!(hole_notice(&Looked::Skipped { skipped: 4.5 }), Some(json!({ "kind": "skipped", "skippedSeconds": 4.5 })));
         assert_eq!(hole_notice(&Looked::GaveUp { back_to: 30.0 }), Some(json!({ "kind": "failed" })));
     }

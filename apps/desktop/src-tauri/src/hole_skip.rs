@@ -13,6 +13,9 @@
 //!    seek is ever released, and it is asked for again until the seek ran
 //!    ([`Seeks::ask_again`]). A seek mpv answers from its own cache (the HTTP
 //!    route only, see 2) releases nothing.
+//!    Known limit: a seek past the gap whose keyframe mpv still holds in its
+//!    stream buffer, just before the gap, makes mpv end the file
+//!    (`e2e::known_limit_a_seek_past_the_gap_from_a_keyframe_in_mpvs_buffer_ends_the_file`).
 //! 2. OFFER TO SKIP THE HOLE, NEVER SKIP IT UNASKED (Michael 2026-12-26:
 //!    "lets make it a gap skip button, never automatic"). The engine reports
 //!    a hole under the player's read ([`HoleEvent`]); the read may be parked
@@ -39,16 +42,24 @@
 //!    A landing errs short rather than long, stepping on from a landing that
 //!    fell inside the gap by what the landings measured ([`plan`], [`aim`],
 //!    [`Skipper`]), and only while each landing moves the read further into
-//!    the gap. One that lands long all the same (a gap denser than anything
+//!    the gap. A landing that fell into a next gap, one starting within the
+//!    landing's margin past the first ([`LANDING_MARGIN_SECS`] of video at its
+//!    rate), steps past that one too on the same click. That is deliberate:
+//!    the click asked to get past the missing part to video that plays, and
+//!    at most about those 2 s of playable video between the gaps are lost (a
+//!    second gap playback reaches by itself gets an offer of its own).
+//!    A landing that is long all the same (a gap denser than anything
 //!    measured before it) is stepped back, by the byte the engine saw its
 //!    read start at ([`Skipper::step_back`]).
-//!    The player shows "Skipped 0:04" only once playback runs past the
-//!    landing, or its read is past the gap and parked on a next one (whose own
+//!    From the click on the player says that it is skipping ahead, until the
+//!    outcome or the landing's end ([`Looked`]). It shows "Skipped 0:04" only
+//!    once playback runs past the landing, or its read is past the gap and
+//!    parked on a next one (whose own
 //!    report then gets an offer of its own); a skip given up on goes back to
 //!    where playback stalled and says it failed. Keyframes further apart than
 //!    a landing's step are such a case: the read cannot be shown to move on. A
 //!    gap given up on is not offered again in that load. A seek of the
-//!    viewer's ends a landing in flight, with no notice. A torrent whose peer
+//!    viewer's ends a landing in flight, with no outcome shown. A torrent whose peer
 //!    search is refused (every private one) never gets the engine's verdict,
 //!    so nothing is ever offered there (`rillio_streaming_server::holes`).
 //!
@@ -62,7 +73,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use rillio_streaming_server::holes::{HoleEvent, ParkedHole, RELEASE_WINDOW};
+use rillio_streaming_server::holes::{HoleEvent, ParkedHole, JUMP_GRACE, RELEASE_WINDOW};
 use rillio_streaming_server::Engine;
 use serde_json::Value;
 
@@ -135,6 +146,12 @@ pub(crate) const SKIP_POLL: Duration = Duration::from_millis(250);
 /// looks at the queued seek: at this pace the rest of a 4 MiB piece takes
 /// about 1.3 s. An ask that released nothing waits [`SKIP_POLL`].
 const ASK_ON: Duration = Duration::from_millis(20);
+
+/// How long a seek may go on with nothing released for it before it counts as
+/// held for good. A read that holds a seek is released at the latest
+/// [`JUMP_GRACE`] after its jump, so twice that is well past any release still
+/// to come.
+const SEEK_HELD: Duration = Duration::from_secs(2 * JUMP_GRACE.as_secs());
 
 /// The info hash of a player url the engine serves: `rillio://<ih>/<idx>`
 /// or the local server's `http://127.0.0.1:<port>/<ih>/<idx>...`. Lower
@@ -218,6 +235,20 @@ struct Queued {
     /// Where the torrent's reads stood before it was queued: only a read
     /// begun before that holds it (`Engine::release_player_reads`).
     mark: u64,
+    /// Since when nothing was released for it: when it was queued, or the
+    /// last release.
+    quiet_since: Instant,
+    /// Whether to say so, once, when it is held ([`SEEK_HELD`]): the viewer's
+    /// seeks only. A landing's read may well wait that long for its verdict,
+    /// and the skipper follows it.
+    tell_held: bool,
+}
+
+impl Queued {
+    /// Whether to log now that it is held: once a seek.
+    fn held(&mut self, now: Instant) -> bool {
+        now.saturating_duration_since(self.quiet_since) >= SEEK_HELD && std::mem::take(&mut self.tell_held)
+    }
 }
 
 /// The player's seeks: the one way the viewer's seek and the skipper's
@@ -249,10 +280,14 @@ impl Seeks {
         self.seek_with(target, &mut PlayerOps::new(mpv, engine))
     }
 
-    /// The skipper's seek (a landing, or the way back from one): not the
-    /// viewer's.
-    fn land(&mut self, mpv: &Mpv, engine: &Engine, target: f64) -> Result<usize, String> {
-        self.seek_with(target, &mut PlayerOps::new(mpv, Some(engine)))
+    /// The skipper's landing, not the viewer's: how many parked reads were
+    /// released, and the mark its own read begins after.
+    fn land(&mut self, target: f64, ops: &mut impl SeekOps) -> Result<(usize, u64), String> {
+        let released = self.seek_with(target, ops)?;
+        // Cannot happen on the byte plane, with no seekable cache.
+        let queued = self.queued.as_mut().ok_or("it was no seek of the playing torrent's stream")?;
+        queued.tell_held = false;
+        Ok((released, queued.mark))
     }
 
     /// The player loads another file: no seek of the last one is left to run.
@@ -284,7 +319,7 @@ impl Seeks {
             return Ok(0);
         }
         let Some(mark) = mark else { return Ok(0) };
-        self.queued = Some(Queued { seek: self.count, target, mark });
+        self.queued = Some(Queued { seek: self.count, target, mark, quiet_since: Instant::now(), tell_held: true });
         // AFTER the seek is queued: released before it, the stand-in is read
         // and the read parks again before the seek is there to run
         // (measured, stream_cb::PlayerSource).
@@ -300,16 +335,23 @@ impl Seeks {
     /// as long as mpv is still in that seek. How long to wait before the next
     /// ask; `None` once the seek ran (or is answered from the cache, or
     /// another took its place), and nothing is ever released for it again.
-    fn ask_again(&mut self, seek: u64, ops: &mut impl SeekOps) -> Option<Duration> {
-        let queued = self.queued.clone().filter(|q| q.seek == seek)?;
+    fn ask_again(&mut self, seek: u64, now: Instant, ops: &mut impl SeekOps) -> Option<Duration> {
+        let queued = self.queued.as_mut().filter(|q| q.seek == seek)?;
         if ops.seeking() != Some(true) || cached(ops.cache_state().as_deref(), queued.target) {
             self.queued = None;
             return None;
         }
         let released = ops.release(queued.mark);
         if released == 0 {
+            if queued.held(now) {
+                tracing::error!(
+                    "holes: the seek to {:.3}s is still not done, {SEEK_HELD:?} with no read of an earlier one to release: it waits for its own data, or behind an earlier seek's read that reached the engine after it (rillio_streaming_server::holes, known limit)",
+                    queued.target
+                );
+            }
             return Some(SKIP_POLL);
         }
+        queued.quiet_since = now;
         tracing::debug!("holes: the seek to {:.3}s had not run yet: released {released} more parked player reads", queued.target);
         Some(ASK_ON)
     }
@@ -347,7 +389,7 @@ impl PlayerSeeks {
             loop {
                 std::thread::sleep(wait);
                 let (Some(seeks), Some(mpv)) = (seeks.upgrade(), mpv.upgrade()) else { return };
-                let next = seeks.lock().unwrap_or_else(|e| e.into_inner()).ask_again(seek, &mut PlayerOps::new(&mpv, Some(&engine)));
+                let next = seeks.lock().unwrap_or_else(|e| e.into_inner()).ask_again(seek, Instant::now(), &mut PlayerOps::new(&mpv, Some(&engine)));
                 let Some(next) = next else { return };
                 wait = next;
             }
@@ -500,8 +542,11 @@ pub(crate) trait Swarm {
     /// `Engine::player_hole`: where the player's read of the file is
     /// parked, and on which gap, while that park's own verdict is a hole.
     fn player_hole(&self, info_hash: &str, file_idx: usize) -> Option<ParkedHole>;
+    /// `Engine::mark_player_seeks`: a landing's seek is about to be made.
+    fn mark_seeks(&self, info_hash: &str, file_idx: usize);
     /// `Engine::lowest_player_seek`: the byte the player's read started at
-    /// for its latest landing ([`look`] marks each one), once it plays there.
+    /// for its latest landing ([`Self::mark_seeks`] before each), once it
+    /// plays there.
     fn reads_from(&self, info_hash: &str, file_idx: usize) -> Option<u64>;
 }
 
@@ -512,6 +557,10 @@ impl Swarm for Engine {
 
     fn player_hole(&self, info_hash: &str, file_idx: usize) -> Option<ParkedHole> {
         Engine::player_hole(self, info_hash, file_idx)
+    }
+
+    fn mark_seeks(&self, info_hash: &str, file_idx: usize) {
+        self.mark_player_seeks(info_hash, file_idx)
     }
 
     fn reads_from(&self, info_hash: &str, file_idx: usize) -> Option<u64> {
@@ -549,6 +598,16 @@ pub(crate) struct Landing {
     step_backs: u32,
     /// When its seek was made ([`Skipper::landed`]).
     seeked_at: Instant,
+    /// Where the torrent's reads stood before its seek ([`Queued::mark`]): a
+    /// read of the landing's own began after it.
+    mark: u64,
+}
+
+impl Landing {
+    /// The one the viewer's click made; the others of its skip follow it.
+    fn is_first(&self) -> bool {
+        self.landings == 1 && self.step_backs == 0
+    }
 }
 
 /// Where a landing aims: from a measured point (a time, and the byte a read
@@ -724,15 +783,24 @@ impl Skipper {
         self.pending.as_ref()
     }
 
-    /// Drop what waits (there is no player to move). Whether an offer stood.
+    /// Whether the viewer is shown something that has not ended yet: an offer,
+    /// or a skip under way.
+    fn stands(&self) -> bool {
+        self.offer.is_some() || self.landing.is_some()
+    }
+
+    /// Drop what waits (there is no player to move). Whether anything stood
+    /// with the viewer ([`Self::stands`]).
     pub(crate) fn forget(&mut self, why: &str) -> bool {
+        let stood = self.stands();
         if let Some(event) = self.pending.take() {
             tracing::info!("holes: {}#{}: no skip to offer: {why}", event.info_hash, event.file_idx);
         }
         if let Some(landing) = self.landing.take() {
             tracing::info!("holes: {}#{}: landing at {:.1}s dropped: {why}", landing.info_hash, landing.file_idx, landing.target);
         }
-        self.offer.take().is_some()
+        self.offer = None;
+        stood
     }
 
     /// The viewer clicked offer `id`: the next look takes it, if it still
@@ -850,7 +918,9 @@ impl Skipper {
                     target,
                     landings: 1,
                     step_backs: 0,
+                    // Both set once its seek is made ([`Self::landed`]).
                     seeked_at: now.at,
+                    mark: 0,
                 },
             )),
             Err(reason) => {
@@ -877,7 +947,7 @@ impl Skipper {
         let landing = self.landing.clone().expect("a landing in flight");
         if moved_on || now.torrent.as_deref() != Some(landing.info_hash.as_str()) {
             self.landing = None;
-            return Step::Drop("the viewer seeked, or the player moved on to another load: the landing is over, nothing is shown".into());
+            return Step::Drop("the viewer seeked, or the player moved on to another load: the landing is over, no outcome is shown".into());
         }
         let Some(position) = now.stall.position else {
             return Step::Wait("position unknown".into());
@@ -898,7 +968,11 @@ impl Skipper {
                 let waiting = now.stall.user_paused == Some(false) && now.stall.paused_for_cache == Some(true);
                 // At the landing, not past it yet: stuck there only on a
                 // park's own verdict.
-                let hole = if !past_it && waiting { swarm.player_hole(&landing.info_hash, landing.file_idx) } else { None };
+                let hole = match (!past_it && waiting).then(|| self.landings_hole(&landing, swarm, now)) {
+                    Some(Err(step)) => return step,
+                    Some(Ok(hole)) => hole,
+                    None => None,
+                };
                 if let Some(hole) = hole.as_ref().filter(|h| overlaps(&h.gap, &landing.gap)) {
                     return self.step_on(&landing, hole.clone(), now);
                 }
@@ -931,12 +1005,33 @@ impl Skipper {
                 }
                 // Stuck only on the engine's own verdict on the landing's
                 // park (review round 4, B3): a peer may still bring it.
-                match swarm.player_hole(&landing.info_hash, landing.file_idx) {
-                    None => Step::Wait("the landing's seek waits on data a peer may bring".into()),
-                    Some(hole) => self.step_on(&landing, hole, now),
+                match self.landings_hole(&landing, swarm, now) {
+                    Err(step) => step,
+                    Ok(None) => Step::Wait("the landing's seek waits on data a peer may bring".into()),
+                    Ok(Some(hole)) => self.step_on(&landing, hole, now),
                 }
             }
         }
+    }
+
+    /// Where the landing's own read is parked, and on which gap, by the
+    /// engine's verdict. `Err`: the parked read is one from before the
+    /// landing's seek, which says nothing about the landing: on a busy machine
+    /// mpv may not run the seek within the release's window, and the old read
+    /// parks again where playback stalled, its verdict already made. That
+    /// waits: the seek asks for its release until it runs
+    /// ([`Seeks::ask_again`]). Not for good: a seek mpv answers from its
+    /// stream buffer moves no read at all, and its park stays the old one's.
+    /// Past [`SEEK_HELD`] the landing is given up on.
+    fn landings_hole(&mut self, landing: &Landing, swarm: &impl Swarm, now: &Moment) -> Result<Option<ParkedHole>, Step> {
+        let Some(hole) = swarm.player_hole(&landing.info_hash, landing.file_idx) else { return Ok(None) };
+        if hole.jump > landing.mark {
+            return Ok(Some(hole));
+        }
+        if now.at.saturating_duration_since(landing.seeked_at) < SEEK_HELD {
+            return Err(Step::Wait("the read from before the landing is parked: the landing's seek has not run".into()));
+        }
+        Err(self.give_up(landing, now.load, format!("the landing at {:.1}s moved no read in {SEEK_HELD:?}: still parked at byte {}", landing.target, hole.at)))
     }
 
     /// The landing is stuck: its read is parked at `hole.at` on `hole.gap`,
@@ -1026,6 +1121,10 @@ impl Skipper {
         if target > landing.target - LANDED_SLACK_SECS {
             return None;
         }
+        if now.stall.user_paused != Some(false) {
+            // The picture the viewer paused on stays where it is.
+            return Some(Step::Wait("too far past the gap, but paused by the viewer: stepped back once it plays".into()));
+        }
         if landing.step_backs >= MAX_STEP_BACKS {
             return Some(self.give_up(landing, now.load, format!("still {secs:.1}s past the gap after {} steps back", landing.step_backs)));
         }
@@ -1054,9 +1153,10 @@ impl Skipper {
         Step::GiveUp { back_to: landing.stalled_at, reason }
     }
 
-    /// The seek of a [`Step::Land`] was made at `at`.
-    pub(crate) fn landed(&mut self, landing: Landing, at: Instant) {
-        self.landing = Some(Landing { seeked_at: at, ..landing });
+    /// The seek of a [`Step::Land`] was made at `at`, its own read to begin
+    /// after `mark`.
+    fn landed(&mut self, landing: Landing, at: Instant, mark: u64) {
+        self.landing = Some(Landing { seeked_at: at, mark, ..landing });
     }
 }
 
@@ -1066,10 +1166,13 @@ pub(crate) enum Looked {
     Nothing,
     /// The viewer is offered a skip. The player was not moved.
     Offered { id: u64 },
-    /// The offer no longer stands. The player was not moved.
+    /// What stood with the viewer no longer does, and has no outcome: an
+    /// offer, or a skip under way that a seek of the viewer's or another load
+    /// ended. The player was not moved.
     Withdrawn,
-    /// The player was moved to `target`, for the viewer's click.
-    Landed { target: f64, released: usize },
+    /// The player was moved to `target`, for the viewer's click; `first`: the
+    /// skip starts with it.
+    Landed { target: f64, released: usize, first: bool },
     /// Playback runs past the landing: the viewer is told `skipped` seconds
     /// were skipped.
     Skipped { skipped: f64 },
@@ -1087,8 +1190,13 @@ pub(crate) fn look(mpv: &Mpv, engine: &Engine, seeks: &mut Seeks, load: u64, ski
         return Looked::Nothing;
     }
     let now = Moment::from_player(mpv, load, seeks.viewer_seeks());
-    let offered = skipper.offer.is_some();
-    let step = match skipper.step(&now, engine) {
+    act(&now, engine, &mut PlayerOps::new(mpv, Some(engine)), seeks, skipper)
+}
+
+/// [`look`] at the moment `now`, on any player and engine.
+fn act(now: &Moment, swarm: &impl Swarm, ops: &mut impl SeekOps, seeks: &mut Seeks, skipper: &mut Skipper) -> Looked {
+    let stood = skipper.stands();
+    let step = match skipper.step(now, swarm) {
         Step::Land { target, landing } => {
             let position = now.stall.position().unwrap_or(f64::NAN);
             tracing::warn!(
@@ -1100,17 +1208,19 @@ pub(crate) fn look(mpv: &Mpv, engine: &Engine, seeks: &mut Seeks, load: u64, ski
                 landing.landings,
                 landing.step_backs
             );
-            engine.mark_player_seeks(&landing.info_hash, landing.file_idx);
-            match seeks.land(mpv, engine, target) {
-                Ok(released) => {
-                    skipper.landed(landing, Instant::now());
-                    return Looked::Landed { target, released };
+            swarm.mark_seeks(&landing.info_hash, landing.file_idx);
+            match seeks.land(target, ops) {
+                Ok((released, mark)) => {
+                    let first = landing.is_first();
+                    skipper.landed(landing, Instant::now(), mark);
+                    return Looked::Landed { target, released, first };
                 }
-                Err(e) => skipper.give_up(&landing, load, format!("mpv refused the landing at {target:.1}s: {e}")),
+                Err(e) => skipper.give_up(&landing, now.load, format!("mpv refused the landing at {target:.1}s: {e}")),
             }
         }
-        step if offered && skipper.offer.is_none() => {
-            tracing::info!("holes: the offer is withdrawn: {step:?}");
+        // Not an offer in another's place, nor an outcome: those are told.
+        step @ (Step::Idle | Step::Wait(_) | Step::Drop(_)) if stood && !skipper.stands() => {
+            tracing::info!("holes: the offer, or the skip under way, is withdrawn: {step:?}");
             return Looked::Withdrawn;
         }
         step => step,
@@ -1132,7 +1242,7 @@ pub(crate) fn look(mpv: &Mpv, engine: &Engine, seeks: &mut Seeks, load: u64, ski
         }
         Step::GiveUp { back_to, reason } => {
             tracing::warn!("holes: giving up on the skip ({reason}); back to {back_to:.1}s, where playback stalled");
-            if let Err(e) = seeks.land(mpv, engine, back_to) {
+            if let Err(e) = seeks.seek_with(back_to, ops) {
                 tracing::error!("holes: the seek back to {back_to:.1}s failed: {e}");
             }
             Looked::GaveUp { back_to }
@@ -1157,6 +1267,9 @@ pub(crate) fn look(mpv: &Mpv, engine: &Engine, seeks: &mut Seeks, load: u64, ski
 ///
 /// # hole-g12.mkv, hole-g12.mp4: the same with a keyframe every half second
 /// (the same with -g 12: hole-g12.mkv, and with -movflags +faststart: hole-g12.mp4)
+///
+/// # hole-g240.mkv: the same with a keyframe every 10 s (-g 240), and its
+/// # packet list hole-g240.mkv.packets.csv
 ///
 /// # vbr.mkv: 25 s at about 0.5 Mb/s, 20 s of noise at about 8 Mb/s, 15 s at
 /// # about 0.5 Mb/s; a keyframe every 2 s exactly
@@ -1260,6 +1373,10 @@ mod tests {
         moment_at(load, stall, Instant::now())
     }
 
+    /// Where the reads stood before a test's landing: its own read's jump is
+    /// the next one ([`parked`]), the read it left behind this one.
+    const MARK: u64 = 7;
+
     /// The engine's answers, as a test sets them.
     #[derive(Default)]
     struct Answers {
@@ -1278,6 +1395,8 @@ mod tests {
             self.hole.clone()
         }
 
+        fn mark_seeks(&self, _: &str, _: usize) {}
+
         fn reads_from(&self, _: &str, _: usize) -> Option<u64> {
             Some(self.reads_from)
         }
@@ -1287,9 +1406,9 @@ mod tests {
         Answers { open: gap, ..Answers::default() }
     }
 
-    /// The landing's read parked at `at` on `gap`, by the engine's verdict.
+    /// The landing's own read parked at `at` on `gap`, by the engine's verdict.
     fn parked(at: u64, gap: Range<u64>) -> Answers {
-        Answers { hole: Some(ParkedHole { at, gap }), ..Answers::default() }
+        Answers { hole: Some(ParkedHole { at, gap, jump: MARK + 1 }), ..Answers::default() }
     }
 
     /// A step with the engine answering "still a hole: `gap`" and no stuck
@@ -1386,6 +1505,11 @@ mod tests {
         let (mut skipper, _) = with_an_offer();
         assert!(skipper.forget("no player"), "an offer stood");
         assert!(!skipper.waiting());
+        assert!(!skipper.forget("no player"), "nothing stands any more");
+        // Nor in the middle of a skip.
+        let mut skipper = Skipper::default();
+        landed(&mut skipper, t0());
+        assert!(skipper.forget("no player"), "a skip was under way");
     }
 
     #[test]
@@ -1413,7 +1537,7 @@ mod tests {
         let start = t0();
         skipper.click(id);
         let Step::Land { target, landing } = step(&mut skipper, &moment_at(1, stuck_at(39.0), start), Some(400..500)) else { panic!() };
-        skipper.landed(landing, start);
+        skipper.landed(landing, start, MARK);
         skipper.click(id);
         let again = step(&mut skipper, &moment_at(1, seeking_to(target), start + Duration::from_secs(1)), None);
         assert!(matches!(again, Step::Wait(_)), "{again:?}");
@@ -1478,6 +1602,8 @@ mod tests {
         read: u64,
         seeking: bool,
         cache: &'static str,
+        /// mpv refuses this many seeks.
+        refuses: usize,
         /// mpv runs the seek inside `set_time`: the seek's own read parks
         /// before the call returns.
         runs_at_once: bool,
@@ -1486,6 +1612,10 @@ mod tests {
     impl SeekOps for FakeOps {
         fn set_time(&mut self, target: f64) -> Result<(), String> {
             self.ops.push(Op::Set(target));
+            if self.refuses > 0 {
+                self.refuses -= 1;
+                return Err("refused".into());
+            }
             if self.runs_at_once {
                 self.jumps += 1;
                 self.read = self.jumps;
@@ -1526,7 +1656,7 @@ mod tests {
         ops.cache = r#"{"seekable-ranges":[{"start":0.0,"end":7.958}],"cache-end":39.8}"#;
         assert_eq!(seeks.seek_with(2.0, &mut ops), Ok(0));
         ops.seeking = true;
-        assert_eq!(seeks.ask_again(2, &mut ops), None);
+        assert_eq!(seeks.ask_again(2, t0(), &mut ops), None);
         assert_eq!(ops.ops, vec![Op::Set(2.0)]);
     }
 
@@ -1538,7 +1668,7 @@ mod tests {
         let mut ops = FakeOps { runs_at_once: true, seeking: true, ..FakeOps::default() };
         assert_eq!(seeks.seek_with(25.4, &mut ops), Ok(0));
         for _ in 0..3 {
-            assert_eq!(seeks.ask_again(1, &mut ops), Some(SKIP_POLL), "still in the seek: a slow piece, say");
+            assert_eq!(seeks.ask_again(1, t0(), &mut ops), Some(SKIP_POLL), "still in the seek: a slow piece, say");
         }
         assert_eq!(ops.ops, vec![Op::Set(25.4)], "nothing is released for a seek that ran");
     }
@@ -1549,22 +1679,171 @@ mod tests {
         let mut ops = FakeOps { seeking: true, ..FakeOps::default() };
         assert_eq!(seeks.seek_with(37.3, &mut ops), Ok(1));
         // mpv's demuxer resyncs: it reads on, and the seek still waits.
-        assert_eq!(seeks.ask_again(1, &mut ops), Some(ASK_ON));
-        assert_eq!(seeks.ask_again(1, &mut ops), Some(ASK_ON));
+        assert_eq!(seeks.ask_again(1, t0(), &mut ops), Some(ASK_ON));
+        assert_eq!(seeks.ask_again(1, t0(), &mut ops), Some(ASK_ON));
         ops.ops.clear();
         // The seek ran; the same old read parks again later.
         ops.seeking = false;
-        assert_eq!(seeks.ask_again(1, &mut ops), None);
+        assert_eq!(seeks.ask_again(1, t0(), &mut ops), None);
         ops.seeking = true;
-        assert_eq!(seeks.ask_again(1, &mut ops), None, "over for good");
+        assert_eq!(seeks.ask_again(1, t0(), &mut ops), None, "over for good");
         assert_eq!(ops.ops, vec![], "nothing released once the seek ran");
         // A newer seek takes the place of one still held.
         seeks.seek_with(40.0, &mut ops).unwrap();
         seeks.seek_with(50.0, &mut ops).unwrap();
-        assert_eq!(seeks.ask_again(2, &mut ops), None, "the older seek asks for nothing any more");
-        assert_eq!(seeks.ask_again(3, &mut ops), Some(ASK_ON));
+        assert_eq!(seeks.ask_again(2, t0(), &mut ops), None, "the older seek asks for nothing any more");
+        assert_eq!(seeks.ask_again(3, t0(), &mut ops), Some(ASK_ON));
         seeks.new_load();
-        assert_eq!(seeks.ask_again(3, &mut ops), None, "another file");
+        assert_eq!(seeks.ask_again(3, t0(), &mut ops), None, "another file");
+    }
+
+    #[test]
+    fn a_seek_held_with_nothing_to_release_is_told_once() {
+        // Over HTTP an earlier seek's request reached the engine after this
+        // one's mark: its read holds the seek and is never released for it.
+        let mut seeks = Seeks::default();
+        let mut ops = FakeOps { runs_at_once: true, seeking: true, ..FakeOps::default() };
+        seeks.seek_with(60.0, &mut ops).unwrap();
+        let queued = t0();
+        let told = |seeks: &Seeks| !seeks.queued.as_ref().expect("still held").tell_held;
+        assert_eq!(seeks.ask_again(1, queued + JUMP_GRACE, &mut ops), Some(SKIP_POLL));
+        assert!(!told(&seeks), "a release may still come");
+        assert_eq!(seeks.ask_again(1, queued + SEEK_HELD, &mut ops), Some(SKIP_POLL), "still asked for");
+        assert!(told(&seeks));
+        assert!(!seeks.queued.as_mut().unwrap().held(queued + SEEK_HELD * 2), "once a seek");
+        // A release starts the wait again; the next seek is told of anew.
+        let mut ops = FakeOps { seeking: true, ..FakeOps::default() };
+        seeks.seek_with(61.0, &mut ops).unwrap();
+        let queued = t0();
+        assert_eq!(seeks.ask_again(2, queued + SEEK_HELD, &mut ops), Some(ASK_ON), "released");
+        ops.read = 1; // begun after the mark
+        assert_eq!(seeks.ask_again(2, queued + SEEK_HELD + SKIP_POLL, &mut ops), Some(SKIP_POLL));
+        assert!(!told(&seeks), "just released: not held");
+        assert_eq!(seeks.ask_again(2, queued + SEEK_HELD * 2, &mut ops), Some(SKIP_POLL));
+        assert!(told(&seeks));
+    }
+
+    /// What the skipper does at `now` ([`act`]).
+    fn acted(now: &Moment, swarm: &Answers, ops: &mut FakeOps, skipper: &mut Skipper) -> Looked {
+        act(now, swarm, ops, &mut Seeks::default(), skipper)
+    }
+
+    #[test]
+    fn the_viewer_hears_of_a_skip_from_its_click_to_its_end() {
+        let start = t0();
+        // The first look after the seek was made (its clock is the real one).
+        let later = start + Duration::from_secs(1);
+        let ops = &mut FakeOps { jumps: MARK, runs_at_once: true, ..FakeOps::default() };
+        let gap = || open(Some(400..500));
+        let skipping = |ops: &mut FakeOps| {
+            let (mut skipper, id) = with_an_offer();
+            skipper.click(id);
+            let looked = acted(&moment_at(1, stuck_at(39.0), start), &gap(), ops, &mut skipper);
+            let Looked::Landed { target, first: true, .. } = looked else { panic!("the click's landing: {looked:?}") };
+            (skipper, target)
+        };
+        // A later landing of the same skip is not a skip of its own.
+        let (mut skipper, target) = skipping(ops);
+        let stuck = Answers { hole: Some(ParkedHole { at: 450, gap: 400..500, jump: ops.jumps }), ..Answers::default() };
+        let looked = acted(&moment_at(1, seeking_to(target), later), &stuck, ops, &mut skipper);
+        let Looked::Landed { target, first: false, .. } = looked else { panic!("{looked:?}") };
+        // Its outcome.
+        let looked = acted(&moment_at(1, resumed_at(target + 1.0), later + Duration::from_secs(1)), &Answers::default(), ops, &mut skipper);
+        assert!(matches!(looked, Looked::Skipped { .. }), "{looked:?}");
+        // Or its end without one: the viewer seeks, or another file loads.
+        for left in [
+            Moment { viewer_seeks: 1, ..moment_at(1, seeking_to(10.0), later) },
+            moment_at(2, resumed_at(39.0), later),
+            Moment { torrent: None, ..moment_at(1, resumed_at(39.0), later) },
+        ] {
+            let (mut skipper, _) = skipping(ops);
+            assert_eq!(acted(&left, &Answers::default(), ops, &mut skipper), Looked::Withdrawn, "{left:?}");
+            assert_eq!(acted(&left, &Answers::default(), ops, &mut skipper), Looked::Nothing, "told once");
+        }
+    }
+
+    #[test]
+    fn a_click_whose_offer_no_longer_holds_is_answered_and_the_next_look_offers_again() {
+        // The web shows the skip under way from the click on, so the look
+        // that finds the offer gone must end that line.
+        let ops = &mut FakeOps::default();
+        let (mut skipper, id) = with_an_offer();
+        skipper.click(id);
+        assert_eq!(acted(&moment(1, resumed_at(39.0)), &open(Some(400..500)), ops, &mut skipper), Looked::Withdrawn);
+        assert_eq!(ops.ops, vec![], "the player is not moved");
+        let again = acted(&moment(1, stuck_at(39.0)), &open(Some(400..500)), ops, &mut skipper);
+        assert!(matches!(again, Looked::Offered { id: new } if new != id), "still stuck: {again:?}");
+        // The read moved to another gap: the new offer takes the line's place.
+        skipper.report(event_at(600, 700));
+        skipper.click(id + 1);
+        let other = acted(&moment(1, stuck_at(59.0)), &open(Some(600..700)), ops, &mut skipper);
+        assert!(matches!(other, Looked::Offered { .. }), "{other:?}");
+    }
+
+    #[test]
+    fn a_landing_mpv_refuses_is_a_failed_skip_back_where_playback_stalled() {
+        let (mut skipper, id) = with_an_offer();
+        skipper.click(id);
+        let ops = &mut FakeOps { refuses: 1, ..FakeOps::default() };
+        let looked = acted(&moment(1, stuck_at(39.0)), &open(Some(400..500)), ops, &mut skipper);
+        assert_eq!(looked, Looked::GaveUp { back_to: 39.0 });
+        assert!(matches!(ops.ops[..], [Op::Set(landing), Op::Set(back), Op::Release] if landing > 39.0 && back == 39.0), "{:?}", ops.ops);
+        assert!(!skipper.waiting());
+        // Not offered again in this load.
+        skipper.report(event(500));
+        assert_eq!(acted(&moment(1, stuck_at(39.0)), &open(Some(400..500)), ops, &mut skipper), Looked::Nothing);
+    }
+
+    #[test]
+    fn the_read_from_before_a_landing_says_nothing_about_it() {
+        // On a busy machine mpv has not run the landing's seek when the
+        // release's window ends: the old read parks again at byte 400, its
+        // verdict already a hole.
+        let old = |at: u64| Answers { hole: Some(ParkedHole { at, gap: 400..500, jump: MARK }), ..Answers::default() };
+        let start = t0();
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        for ms in [500, 750, 2000] {
+            let step = skipper.step(&moment_at(1, seeking_to(target), start + Duration::from_millis(ms)), &old(400));
+            assert!(matches!(step, Step::Wait(_)), "+{ms} ms: {step:?}");
+        }
+        // The seek ran: its own read is judged as ever, a step on ...
+        let mut ran = skipper;
+        let step = ran.step(&moment_at(1, seeking_to(target), start + Duration::from_secs(3)), &parked(450, 400..500));
+        assert!(matches!(step, Step::Land { .. }), "{step:?}");
+        // ... or, parked no further, given up on.
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        let step = skipper.step(&moment_at(1, seeking_to(target), start + Duration::from_secs(3)), &parked(400, 400..500));
+        assert!(matches!(step, Step::GiveUp { back_to, .. } if back_to == 39.0), "{step:?}");
+        // A seek that moves no read is not waited on for good.
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        let step = skipper.step(&moment_at(1, seeking_to(target), start + SEEK_HELD), &old(400));
+        assert!(matches!(step, Step::GiveUp { back_to, .. } if back_to == 39.0), "{step:?}");
+    }
+
+    #[test]
+    fn a_landing_is_not_stepped_back_while_the_viewer_has_paused() {
+        // The landing is long (its read starts at byte 600, 10 s past the
+        // gap's end at this bitrate); the viewer paused just past it.
+        let start = t0();
+        let long = || Answers { reads_from: 600, ..Answers::default() };
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        let at = target + LANDED_SLACK_SECS;
+        let paused = |pause: Option<&str>| Stall::read(pause, Some("no"), Some("no"), Some(at), Some(r#"{"cache-end":99.0}"#));
+        for pause in [Some("yes"), None] {
+            let step = skipper.step(&moment_at(1, paused(pause), start + Duration::from_secs(1)), &long());
+            assert!(matches!(step, Step::Wait(_)), "pause {pause:?}: the picture stays: {step:?}");
+        }
+        let step = skipper.step(&moment_at(1, paused(Some("no")), start + Duration::from_secs(9)), &long());
+        assert!(matches!(step, Step::Land { target: back, .. } if back < target), "playing again: {step:?}");
+        // A landing that needs no step back is done, paused or not.
+        let mut skipper = Skipper::default();
+        landed(&mut skipper, start);
+        let step = skipper.step(&moment_at(1, paused(Some("yes")), start + Duration::from_secs(1)), &Answers::default());
+        assert!(matches!(step, Step::Skipped { .. }), "{step:?}");
     }
 
     #[test]
@@ -1652,7 +1931,7 @@ mod tests {
     fn landed(skipper: &mut Skipper, at: Instant) -> f64 {
         skipper.report(event(500));
         let Step::Land { target, landing } = offered_and_clicked(skipper, &moment_at(1, stuck_at(39.0), at), &open(Some(400..500))) else { panic!() };
-        skipper.landed(landing, at);
+        skipper.landed(landing, at, MARK);
         target
     }
 
@@ -1740,7 +2019,7 @@ mod tests {
         let target = landed(&mut skipper, start);
         skipper.report(event_at(600, 700));
         let waiting = playing(Some("yes"), Some(target), Some(&format!(r#"{{"cache-end":{}}}"#, target + 0.5)));
-        let second = Answers { open: Some(600..700), hole: Some(ParkedHole { at: 600, gap: 600..700 }), ..Answers::default() };
+        let second = Answers { open: Some(600..700), hole: Some(ParkedHole { at: 600, gap: 600..700, jump: MARK + 1 }), ..Answers::default() };
         let done = skipper.step(&moment_at(1, waiting.clone(), start + Duration::from_secs(1)), &second);
         assert!(matches!(done, Step::Skipped { skipped } if skipped == target - 39.0), "the first skip is done: {done:?}");
         // An offer of its own: the click was for the first gap.
@@ -1779,7 +2058,7 @@ mod tests {
                     assert!((target - aimed).abs() < 1e-9, "landing {n}: {target} from the last landing, by the rate measured ({aimed})");
                     assert!(target >= previous + LANDING_MARGIN_SECS, "moves on");
                     previous = target;
-                    skipper.landed(landing, at);
+                    skipper.landed(landing, at, MARK);
                 }
                 other => panic!("{other:?}"),
             }
@@ -1835,7 +2114,7 @@ mod tests {
         skipper.report(event(500));
         let seeked_before = |stall: Stall, at: Instant| Moment { viewer_seeks: 3, ..moment_at(1, stall, at) };
         let Step::Land { target, landing } = offered_and_clicked(&mut skipper, &seeked_before(stuck_at(39.0), start), &open(Some(400..500))) else { panic!() };
-        skipper.landed(landing, start);
+        skipper.landed(landing, start, MARK);
         let past = skipper.step(&seeked_before(resumed_at(target + LANDED_SLACK_SECS), start + Duration::from_secs(1)), &Answers::default());
         assert!(matches!(past, Step::Skipped { .. }), "{past:?}");
     }
@@ -1904,7 +2183,7 @@ mod tests {
             at += Duration::from_secs(60);
             let target = skipper.landing.as_ref().expect("a landing in flight").target;
             match skipper.step(&long(seeking_to(target), at), &parked(450, 400..500)) {
-                Step::Land { landing, .. } => skipper.landed(landing, at),
+                Step::Land { landing, .. } => skipper.landed(landing, at, MARK),
                 other => break other,
             }
         };
@@ -1999,7 +2278,7 @@ mod tests {
             match skipper.step(&moment(playing_at, stall_state.clone(), now), &answers) {
                 Step::Land { target, landing } => {
                     landings.push(target);
-                    skipper.landed(landing, now);
+                    skipper.landed(landing, now, MARK);
                     let key = file.keyframe_at_or_before(target);
                     playing_at = target;
                     if file.byte(key) >= gap.end {
@@ -2060,7 +2339,7 @@ mod tests {
         let mut skipper = Skipper::default();
         let target = landed(&mut skipper, start);
         let Step::Land { target, landing } = skipper.step(&moment_at(1, seeking_to(target), start + Duration::from_secs(60)), &parked(450, 400..500)) else { panic!() };
-        skipper.landed(landing, start + Duration::from_secs(60));
+        skipper.landed(landing, start + Duration::from_secs(60), MARK);
         let step = skipper.step(&moment_at(1, seeking_to(target), start + Duration::from_secs(120)), &parked(450, 400..500));
         assert!(matches!(step, Step::GiveUp { back_to, .. } if back_to == 39.0), "no further than the last landing's: {step:?}");
     }

@@ -4,6 +4,7 @@
 //! shell's skipper thread drives them.
 
 use super::*;
+use crate::mpv::MpvEvent;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -138,7 +139,7 @@ fn look(mpv: &Arc<Mpv>, rig: &Rig, seeks: &PlayerSeeks, load: u64, skipper: &mut
         Looked::Nothing => Vec::new(),
         Looked::Offered { id } => vec![Did::Offer { id }],
         Looked::Withdrawn => vec![Did::Withdrawn],
-        Looked::Landed { target, released } => vec![Did::Seek { target, released }],
+        Looked::Landed { target, released, .. } => vec![Did::Seek { target, released }],
         Looked::Skipped { skipped } => vec![Did::Notice { skipped }],
         Looked::GaveUp { back_to } => vec![Did::GaveUp { back_to }],
     }
@@ -443,15 +444,22 @@ fn over_http_a_hole_is_never_offered_and_the_viewers_seek_still_works() {
     let stall = Moment::from_player(&mpv, load, seeks.lock().viewer_seeks()).stall;
     assert_eq!(stall.stalled_at_gap(), Ok(()), "playback is stuck at the gap (the case under test): {stall:?}");
     let mut skipper = Skipper::default();
-    skipper.report(event);
     let watched = Instant::now();
     let mut did = Vec::new();
+    let mut judged = 0;
     while watched.elapsed() < HTTP_WATCH && did.is_empty() {
+        // The report again before each look: the skipper drops it on this
+        // route, and a look with none to judge proves nothing.
+        assert_eq!(rig.a.open_hole(event.reader, event.at), Some(gap.clone()), "the report is still true");
+        skipper.report(event.clone());
         did = look(&mpv, &rig, &seeks, load, &mut skipper);
+        assert!(!skipper.waiting(), "judged and dropped: the HTTP route");
+        judged += 1;
         std::thread::sleep(SKIP_POLL);
     }
     let at = num(&mpv, "time-pos");
-    eprintln!("[http] stalled at {stuck:.2}s; the skipper did {did:?} in {:?}; playback at {at:?}", watched.elapsed());
+    eprintln!("[http] stalled at {stuck:.2}s; the skipper did {did:?} in {:?}, {judged} reports judged; playback at {at:?}", watched.elapsed());
+    assert!(judged > 1, "a watch, not one look");
     assert!(did.is_empty(), "over HTTP the skipper offers nothing and never moves the player: {did:?}");
     assert!(at.is_some_and(|t| (t - stuck).abs() < PLAYING_PROOF), "playback is still where it stalled ({at:?})");
     let target = gap_time(gap.end) + 5.0;
@@ -516,7 +524,7 @@ const OFFER_STANDS: Duration = Duration::from_secs(60);
 /// watches the skipper after the report: the report comes with the verdict,
 /// so a skipper that would offer or move does so within a poll or two
 /// (before review round 5 it landed 251 ms after the report); ten seconds is
-/// forty polls.
+/// up to forty polls, each judging the report anew.
 const HTTP_WATCH: Duration = Duration::from_secs(10);
 
 /// Review round 5: the skipper moves the player only on the byte plane,
@@ -684,6 +692,78 @@ fn run_main(name: &str) {
     drop(mpv);
     rig.finish();
 }
+
+/// KNOWN LIMIT, asserted as it is today (found 2026-12-25): a seek past a gap
+/// whose keyframe lies just before that gap, within what mpv's stream buffer
+/// still holds, ends the file: the viewer's own seek and a click's landing
+/// alike. It takes a keyframe less than that buffer (128 KiB) before the gap,
+/// and the next one past the seek's target. The end is measured here; why is
+/// inferred: mpv reaches the keyframe with no seek of the stream, so nothing
+/// ends the release the seek was given. Reading on from the keyframe, the
+/// demuxer meets the released offset again within RELEASE_WINDOW, gets the
+/// read error with no seek queued behind it this time, and takes it for the
+/// end of the file. When this fails, the limit is gone: assert instead that
+/// the seek waits at the gap, and that the landing is given up on.
+#[test]
+#[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole-g240.mkv and hole-g240.mkv.packets.csv (commands: hole_skip::test_media)"]
+fn known_limit_a_seek_past_the_gap_from_a_keyframe_in_mpvs_buffer_ends_the_file() {
+    init_tracing();
+    const PIECE: usize = 32 * 1024;
+    let data = std::fs::read(test_media::path("hole-g240.mkv")).unwrap();
+    let (_, keys) = packets("hole-g240.mkv.packets.csv");
+    let key = keyframe_from(&keys, 29.9);
+    // The second piece after the keyframe's: the keyframe itself is had.
+    let missing = key.1 as usize / PIECE + 2;
+    for click in [false, true] {
+        let mut rig = Rig::new(&format!("in-buffer-{click}"), "hole-g240.mkv", &data, PIECE, missing..missing + 1);
+        let (mpv, seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &[]);
+        let load = 1;
+        seek_when_taken(&mpv, &rig, &seeks, key.0 - 4.0);
+        let stuck = stalled(&mpv);
+        assert!(stuck < key.0, "stuck before the keyframe is shown: {stuck:.2}s");
+        // What came before the seek under test.
+        while !matches!(mpv.wait_event(0.0), MpvEvent::Empty) {}
+        let target = if click {
+            let mut skipper = Skipper::default();
+            skipper.report(rig.wait_hole(missing));
+            let id = offered(&mpv, &rig, &seeks, load, &mut skipper);
+            skipper.click(id);
+            match look(&mpv, &rig, &seeks, load, &mut skipper).as_slice() {
+                [Did::Seek { target, .. }] => *target,
+                other => panic!("the click's landing: {other:?}"),
+            }
+        } else {
+            let target = stuck + LANDING_MARGIN_SECS;
+            seeks.seek(&mpv, Some(&rig.a), target).unwrap();
+            target
+        };
+        let sought = Instant::now();
+        let ended = loop {
+            if let MpvEvent::EndFile { reason, .. } = mpv.wait_event(0.1) {
+                break Some(reason);
+            }
+            if sought.elapsed() > PARK_WATCH {
+                break None;
+            }
+        };
+        eprintln!(
+            "[buffer] click {click}: keyframe {:.2}s, {} bytes before the gap; stalled at {stuck:.2}s, seek to {target:.2}s; the file ended (mpv's reason) {ended:?} after {:?}",
+            key.0,
+            missing * PIECE - key.1 as usize,
+            sought.elapsed()
+        );
+        assert_eq!(ended, Some(MPV_END_FILE_EOF), "click {click}: the known limit");
+        drop(mpv);
+        rig.finish();
+    }
+}
+
+/// mpv_end_file_reason: the end of the file was reached.
+const MPV_END_FILE_EOF: std::ffi::c_int = 0;
+
+/// How long the seek of the known limit is watched for the file's end: twice
+/// over anything the asks for it do (RELEASE_WINDOW, then every ASK_ON).
+const PARK_WATCH: Duration = Duration::from_secs(10);
 
 /// The video packets of a test file and its keyframes (seconds, byte), from
 /// its ffprobe packet list `csv` (see `hole_skip::test_media`).

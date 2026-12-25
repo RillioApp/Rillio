@@ -122,6 +122,27 @@ test('sends that wait on a late bridge still go out in the order they were made'
     expect(errors).toHaveLength(1);
 });
 
+test('a send answers whether the shell took it, and never rejects', async () => {
+    const errors = [];
+    const make = (invoke, options = {}) => createShellSend({
+        inShell: () => true,
+        getApi: () => invoke && { core: { invoke } },
+        postMessage: () => { throw new Error('no host'); },
+        onError: (...args) => errors.push(args),
+        waitMs: 1000,
+        ...options,
+    });
+    await expect(make(() => Promise.resolve(null))('taken')).resolves.toBe(true);
+    expect(errors).toHaveLength(0);
+    await expect(make(() => Promise.reject(new Error('refused')))('refused')).resolves.toBe(false);
+    await expect(make(() => { throw new Error('broken'); })('threw')).resolves.toBe(false);
+    const never = make(null)('never');
+    jest.advanceTimersByTime(1000);
+    await expect(never).resolves.toBe(false);
+    await expect(make(null, { inShell: () => false })('unposted')).resolves.toBe(false);
+    expect(errors).toHaveLength(4);
+});
+
 test('outside the shell (the legacy WebView host) sends still post', async () => {
     const { send, posted, invoked } = setup({ inShell: false });
     send('app-ready');

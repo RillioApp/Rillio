@@ -20,13 +20,19 @@
 //
 // Outside the shell (the legacy WebView host) sends still post the old
 // INVOKE_METHOD message.
+//
+// A SEND ANSWERS WHETHER IT ARRIVED: a promise of true once the shell took the
+// method, of false when it refused it or the send never got there. It never
+// rejects, and every failure is logged through `onError` here, so a caller that
+// has nothing to undo may ignore it.
 
 const INVOKE_METHOD = 6;
 
 // `inShell()`: running inside the Tauri shell (its internals are injected
 // before any page script). `getApi()`: the Tauri JS API once attached.
 const createShellSend = ({ inShell, getApi, postMessage, onError, waitMs = 10000, pollMs = 10 }) => {
-    // Sends waiting for the bridge, oldest first: { method, args, deadline }.
+    // Sends waiting for the bridge, oldest first: { method, args, deadline,
+    // answer }.
     // FIFO keeps them in the order they were made, and since every send gets
     // the same window, the deadlines grow along the queue too.
     const waiting = [];
@@ -35,12 +41,16 @@ const createShellSend = ({ inShell, getApi, postMessage, onError, waitMs = 10000
         const api = getApi();
         return api && api.core && typeof api.core.invoke === 'function' ? api : null;
     };
-    const invoke = (api, { method, args }) => {
+    const invoke = (api, { method, args, answer }) => {
+        const failed = (error) => {
+            onError('Shell', 'shell_send failed', method, error);
+            answer(false);
+        };
         try {
             Promise.resolve(api.core.invoke('shell_send', { method, args }))
-                .catch((error) => onError('Shell', 'shell_send failed', method, error));
+                .then(() => answer(true), failed);
         } catch (error) {
-            onError('Shell', 'shell_send failed', method, error);
+            failed(error);
         }
     };
     const pump = () => {
@@ -50,8 +60,9 @@ const createShellSend = ({ inShell, getApi, postMessage, onError, waitMs = 10000
             if (api !== null) {
                 invoke(api, waiting.shift());
             } else if (Date.now() >= waiting[0].deadline) {
-                const { method } = waiting.shift();
+                const { method, answer } = waiting.shift();
                 onError('Shell', 'shell_send failed', method, new Error(`the Tauri API did not attach within ${waitMs} ms of this send`));
+                answer(false);
             } else {
                 break;
             }
@@ -62,16 +73,19 @@ const createShellSend = ({ inShell, getApi, postMessage, onError, waitMs = 10000
     };
     return (method, ...args) => {
         if (inShell()) {
-            waiting.push({ method, args, deadline: Date.now() + waitMs });
-            if (poll === null) {
-                pump();
-            }
-            return;
+            return new Promise((answer) => {
+                waiting.push({ method, args, deadline: Date.now() + waitMs, answer });
+                if (poll === null) {
+                    pump();
+                }
+            });
         }
         try {
             postMessage(JSON.stringify({ id: 0, type: INVOKE_METHOD, args: [method, ...args] }));
+            return Promise.resolve(true);
         } catch (error) {
             onError('Shell', 'Failed to send event', error);
+            return Promise.resolve(false);
         }
     };
 };

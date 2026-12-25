@@ -12,12 +12,16 @@ const en = require('../../../packages/translations/en-US.json');
 beforeEach(() => jest.useFakeTimers());
 afterEach(() => jest.useRealTimers());
 
-const setup = () => {
+// `answer`: the shell bridge's, whether the shell took the click.
+const setup = ({ answer = () => Promise.resolve(true) } = {}) => {
     const sent = [];
     const errors = [];
     const states = [];
     const notice = createHoleNotice({
-        send: (...args) => sent.push(args),
+        send: (...args) => {
+            sent.push(args);
+            return answer();
+        },
         onChange: (state) => states.push(state),
         onError: (...args) => errors.push(args),
     });
@@ -25,7 +29,12 @@ const setup = () => {
     return { notice, sent, errors, states, shown };
 };
 
+const flush = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+};
+
 const OFFER = { kind: 'offer', id: 7 };
+const SKIPPING = { kind: 'skipping' };
 
 describe('the offer', () => {
     it('is shown for as long as it stands, and nothing is sent without a click', () => {
@@ -46,13 +55,12 @@ describe('the offer', () => {
         expect(sent).toEqual([]);
     });
 
-    it('sends one command with its id for a click, a double click too, and goes', () => {
-        const { notice, sent, shown } = setup();
+    it('sends one command with its id for a click, a double click too', () => {
+        const { notice, sent } = setup();
         notice.onSignal(OFFER);
         notice.onClick();
         notice.onClick();
         expect(sent).toEqual([['rillio-hole-skip', 7]]);
-        expect(shown()).toBe(null);
     });
 
     it('is the newest one when a click comes after another offer', () => {
@@ -62,6 +70,87 @@ describe('the offer', () => {
         notice.onSignal({ kind: 'offer', id: 8 });
         notice.onClick();
         expect(sent).toEqual([['rillio-hole-skip', 8]]);
+    });
+});
+
+describe('the skip under way', () => {
+    it('is shown from the click to the outcome, with no empty moment, however long it takes', async () => {
+        const { notice, states, shown } = setup();
+        notice.onSignal(OFFER);
+        notice.onClick();
+        expect(shown()).toEqual(SKIPPING);
+        await flush();
+        notice.onSignal({ kind: 'skipping' });
+        jest.advanceTimersByTime(10 * 60 * 1000);
+        expect(shown()).toEqual(SKIPPING);
+        notice.onSignal({ kind: 'skipped', skippedSeconds: 4 });
+        expect(states).toEqual([OFFER, SKIPPING, { kind: 'skipped', skippedSeconds: 4 }]);
+    });
+
+    it('ends when the shell withdraws it, and a new offer takes its place', () => {
+        const { notice, sent, shown } = setup();
+        notice.onSignal(OFFER);
+        notice.onClick();
+        notice.onSignal({ kind: 'withdrawn' });
+        expect(shown()).toBe(null);
+        notice.onSignal({ kind: 'offer', id: 8 });
+        expect(shown()).toEqual({ kind: 'offer', id: 8 });
+        notice.onClick();
+        expect(sent).toEqual([['rillio-hole-skip', 7], ['rillio-hole-skip', 8]]);
+    });
+
+    const lostClicks = [
+        ['was refused', () => Promise.resolve(false)],
+        ['failed', () => Promise.reject(new Error('gone'))],
+        ['threw', () => { throw new Error('broken'); }],
+    ];
+
+    it.each(lostClicks)('gives the button back when the send %s, and logs it', async (_, answer) => {
+        const { notice, sent, errors, shown } = setup({ answer });
+        notice.onSignal(OFFER);
+        notice.onClick();
+        expect(shown()).toEqual(SKIPPING);
+        await flush();
+        expect(shown()).toEqual(OFFER);
+        expect(errors).toHaveLength(1);
+        expect(errors[0][0]).toContain('rillio-hole-skip');
+        notice.onClick();
+        expect(sent).toHaveLength(2);
+    });
+
+    it.each(lostClicks)('gives no button back when the shell spoke before the send %s', async (_, answer) => {
+        for (const [signal, after] of [[{ kind: 'withdrawn' }, null], [{ kind: 'offer', id: 8 }, { kind: 'offer', id: 8 }]]) {
+            const { notice, shown } = setup({ answer });
+            notice.onSignal(OFFER);
+            notice.onClick();
+            notice.onSignal(signal);
+            await flush();
+            expect(shown()).toEqual(after);
+        }
+        const { notice, states } = setup({ answer });
+        notice.onSignal(OFFER);
+        notice.onClick();
+        notice.dispose();
+        await flush();
+        expect(states).toEqual([OFFER, SKIPPING]);
+    });
+});
+
+describe('a new stream', () => {
+    it.each([
+        ['an offer', OFFER],
+        ['a skip under way', SKIPPING],
+        ['an outcome', { kind: 'skipped', skippedSeconds: 4 }],
+        ['a failure', { kind: 'failed' }],
+    ])('ends %s of the last one', (_, signal) => {
+        const { notice, states, shown } = setup();
+        notice.onNewStream();
+        expect(states).toEqual([]);
+        notice.onSignal(signal);
+        notice.onNewStream();
+        expect(shown()).toBe(null);
+        jest.advanceTimersByTime(HOLE_OUTCOME_MS * 2);
+        expect(states).toEqual([signal, null]);
     });
 });
 
@@ -141,6 +230,7 @@ describe('the words and the place', () => {
         // What a screen reader says starts with what the button shows.
         expect(en.PLAYER_HOLE_SKIP_AHEAD_LABEL.startsWith(en.PLAYER_HOLE_SKIP_AHEAD)).toBe(true);
         expect(en.PLAYER_HOLE_SKIPPED.replace('{{duration}}', skippedLabel(4))).toBe('Skipped 0:04');
+        expect(en.PLAYER_HOLE_SKIPPING).toBe('Skipping ahead...');
         expect(en.PLAYER_HOLE_SKIP_FAILED).toBe('Couldn\'t skip this part');
     });
 

@@ -1315,7 +1315,7 @@ const Player = () => {
                 </PromptSlot>
                 {/* Not gated on the chrome either: playback is stuck, and this is
                   * the way on. */}
-                <HoleNotice />
+                <HoleNotice stream={video.state.stream} />
                 {/* Only with the chrome: an offer with minutes left on it should
                   * not sit over the film the whole time. */}
                 <PromptSlot id={'preload'} when={nextEpisodePreload.promptVisible && !overlayHidden && error === null}>
