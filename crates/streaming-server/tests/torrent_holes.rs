@@ -714,6 +714,18 @@ async fn a_park_is_stuck_only_on_its_own_hole_verdict() {
     assert_eq!(before, None, "not stuck before its own verdict: a search may still bring a peer");
     assert_eq!(on_verdict, Some((gap.start, gap.clone())), "stuck once its own verdict is a hole, on its gap");
     assert_eq!(peerless, None, "not stuck while no peer is connected: no verdict of a hole");
+
+    // Review round 6, F2: where a seek of the player's starts reading, the
+    // lowest of its stream seeks since the mark, the player's readers only.
+    let mut other = a.player_reader(&handle, 0, Role::Other).unwrap();
+    a.mark_player_seeks(&ih, 0);
+    other.seek(1).await.unwrap();
+    assert_eq!(a.lowest_player_seek(&ih, 0), None, "not sought since the mark");
+    for to in [(PIECES - 1) * PIECE, 2 * PIECE, 3 * PIECE] {
+        player.seek(to as u64).await.unwrap();
+    }
+    assert_eq!(a.lowest_player_seek(&ih, 0), Some(2 * PIECE as u64), "neither the index at the end nor a later seek on");
+    drop(other);
     drop(player);
     a.session().stop().await;
 }

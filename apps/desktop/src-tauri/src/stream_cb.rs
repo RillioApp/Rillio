@@ -1365,39 +1365,28 @@ mod tests {
     }
 
     /// The player state the hole skipper reads to tell a stall at the gap
-    /// from a read parked ahead of the playhead (hole_skip::Stall).
+    /// from a read parked ahead of the playhead (hole_skip::Stall), read as
+    /// the skipper reads it.
     #[derive(Debug, Clone)]
     struct PlayerSnapshot {
-        pause: Option<String>,
-        seeking: Option<String>,
-        paused_for_cache: Option<String>,
-        time_pos: Option<f64>,
+        stall: crate::hole_skip::Stall,
         cache: Option<String>,
         cache_state: Option<String>,
     }
 
     fn player_snapshot(mpv: &Mpv) -> PlayerSnapshot {
+        let cache_state = mpv.get_property_string("demuxer-cache-state");
         PlayerSnapshot {
-            pause: mpv.get_property_string("pause"),
-            seeking: mpv.get_property_string("seeking"),
-            paused_for_cache: mpv.get_property_string("paused-for-cache"),
-            time_pos: prop_f64(mpv, "time-pos"),
+            stall: crate::hole_skip::Stall::from_player(mpv, cache_state.as_deref()),
             cache: mpv.get_property_string("cache"),
-            cache_state: mpv.get_property_string("demuxer-cache-state"),
+            cache_state,
         }
     }
 
     impl PlayerSnapshot {
         /// What the skipper decides on this state.
         fn verdict(&self) -> Result<(), String> {
-            crate::hole_skip::Stall::read(
-                self.pause.as_deref(),
-                self.seeking.as_deref(),
-                self.paused_for_cache.as_deref(),
-                self.time_pos,
-                self.cache_state.as_deref(),
-            )
-            .stalled_at_gap()
+            self.stall.stalled_at_gap()
         }
 
         fn line(&self) -> String {
@@ -1409,11 +1398,8 @@ mod tests {
                 )
             });
             format!(
-                "pause={:?} seeking={:?} paused-for-cache={:?} time-pos={:?} cache={:?} {} -> skipper: {:?}",
-                self.pause,
-                self.seeking,
-                self.paused_for_cache,
-                self.time_pos,
+                "{:?} cache={:?} {} -> skipper: {:?}",
+                self.stall,
                 self.cache,
                 state.unwrap_or_default(),
                 self.verdict()
@@ -1539,7 +1525,7 @@ mod tests {
         // even one that never runs, so "landed" means PLAYING there: the
         // clock past the target by PLAYING_PROOF.
         const PLAYING_PROOF: f64 = 0.25;
-        let mut at_target = playing_at(out.target, PLAYING_PROOF);
+        let mut at_target = playing_at(out.stalled_at, out.target, PLAYING_PROOF);
         if poll_until(&mpv, &mut out, Duration::from_secs(8), |m| at_target(prop_f64(m, "time-pos"))) {
             out.seek_latency = Some(started.elapsed());
             let landed = prop_f64(&mpv, "time-pos").unwrap();
@@ -1641,16 +1627,33 @@ mod tests {
     /// target" (mpv reports the target as soon as the seek is queued).
     const AT_TARGET_SLACK: f64 = 0.05;
 
-    /// A test of successive `time-pos` readings: true once the clock has
-    /// been at `target` and then played `proof` seconds past it. A target
-    /// behind the playhead (a seek back) is not mistaken for one reached.
-    fn playing_at(target: f64, proof: f64) -> impl FnMut(Option<f64>) -> bool {
-        let mut there = false;
+    /// A test of successive `time-pos` readings: true once the clock, stuck
+    /// at `from` before the seek, has been at `target` and then played
+    /// `proof` seconds past it. Ahead of `from`, any reading past the target
+    /// says so. Behind it (a seek back) a reading at the target must come
+    /// first, or the clock still at `from` would pass for one reached.
+    fn playing_at(from: f64, target: f64, proof: f64) -> impl FnMut(Option<f64>) -> bool {
+        let mut there = target > from;
         move |t| {
             let Some(t) = t else { return false };
             there |= (t - target).abs() <= AT_TARGET_SLACK;
             there && t >= target + proof
         }
+    }
+
+    #[test]
+    fn a_seek_ahead_is_seen_playing_without_a_reading_at_its_target() {
+        // Measured 2026-12-25 on a busy machine: the first frames after the
+        // seek came and went between two polls, and a seek that played at
+        // once was measured as one that never ran.
+        let mut ahead = playing_at(29.2, 40.0, 0.25);
+        assert!(!ahead(Some(29.2)), "still at the stall");
+        assert!(!ahead(Some(40.08)));
+        assert!(ahead(Some(40.3)));
+        let mut back = playing_at(29.2, 28.7, 0.25);
+        assert!(!back(Some(29.2)), "the stall is past the target: not reached yet");
+        assert!(!back(Some(28.7)));
+        assert!(back(Some(29.0)));
     }
 
     /// The skipper's stall test (hole_skip::Stall) on the states mpv reported:
@@ -1849,7 +1852,7 @@ mod tests {
             }
         }
         const PLAYING_PROOF: f64 = 0.25;
-        let mut at_target = playing_at(out.target, PLAYING_PROOF);
+        let mut at_target = playing_at(out.stalled_at, out.target, PLAYING_PROOF);
         if poll_until(&mpv, &mut out, Duration::from_secs(8), |m| at_target(prop_f64(m, "time-pos"))) {
             out.seek_latency = Some(started.elapsed());
             let landed = prop_f64(&mpv, "time-pos").unwrap();

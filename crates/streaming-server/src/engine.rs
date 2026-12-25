@@ -3820,6 +3820,21 @@ impl Engine {
         self.holes.player_hole(&info_hash.to_ascii_lowercase(), file_idx)
     }
 
+    /// From now on [`Self::lowest_player_seek`] answers for the seeks of the
+    /// player's readers of `info_hash`'s file `file_idx` made after this.
+    /// Call it right before a seek of the player's.
+    pub fn mark_player_seeks(&self, info_hash: &str, file_idx: usize) {
+        self.holes.mark_player_seeks(&info_hash.to_ascii_lowercase(), file_idx)
+    }
+
+    /// The lowest offset the player's reader of `info_hash`'s file
+    /// `file_idx` was sought to since [`Self::mark_player_seeks`]: once the
+    /// player plays from the spot it seeked to, the byte its read of that
+    /// spot started at. `None` when it was not sought.
+    pub fn lowest_player_seek(&self, info_hash: &str, file_idx: usize) -> Option<u64> {
+        self.holes.lowest_player_seek(&info_hash.to_ascii_lowercase(), file_idx)
+    }
+
     /// What the swarm delivered to this torrent so far, in bytes (the cost
     /// of a probe). `None` while it is absent or not live.
     pub fn fetched_bytes(&self, info_hash: &str) -> Option<u64> {

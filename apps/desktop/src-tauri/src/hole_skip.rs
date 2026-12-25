@@ -29,13 +29,21 @@
 //!    false skip is far worse than a stall.
 //!    A landing errs short rather than long, stepping on from a landing that
 //!    fell inside the gap by what the landings measured ([`plan`], [`aim`],
-//!    [`Skipper`]). The player shows "Skipped 0:04, no peer has this part"
+//!    [`Skipper`]), and only while each landing moves the read further into
+//!    the gap. One that lands long all the same (a gap denser than anything
+//!    measured before it) is stepped back, by the byte the engine saw its
+//!    read start at ([`Skipper::step_back`]).
+//!    The player shows "Skipped 0:04, no peer has this part"
 //!    (`rillio-hole-skipped`) only once playback runs past the landing, or
 //!    its read is past the gap and parked on a next one (whose own report
 //!    then takes over); a skip given up on goes back to where playback
-//!    stalled and shows nothing. A seek of the viewer's ends a landing in flight, with no
-//!    notice. When unsure, it does not skip: a false skip is worse than a
-//!    stall, and the viewer's own seek always works.
+//!    stalled and shows nothing. Keyframes further apart than a landing's
+//!    step are such a case: the read cannot be shown to move on. A seek of
+//!    the viewer's ends a landing in flight, with no notice. When unsure, it
+//!    does not skip: a false skip is worse than a stall, and the viewer's own
+//!    seek always works. A torrent whose peer search is refused (every
+//!    private one) never gets the engine's verdict, so nothing is ever
+//!    skipped there (`rillio_streaming_server::holes`).
 //!
 //! What a released read hands mpv (a read error over `rillio://`, for any
 //! reread of the released offset within the release window; one read's worth
@@ -70,6 +78,22 @@ pub(crate) const LANDING_MARGIN_SECS: f64 = 2.0;
 /// a 16 s gap that starts in an 8 Mb/s part and ends in a 0.5 Mb/s one);
 /// ten leaves room and still ends a hopeless case in minutes.
 pub(crate) const MAX_LANDINGS: u32 = 10;
+
+/// Landings past one gap stepped back for landing long
+/// ([`Skipper::step_back`]) before the skipper gives up. Each one is made
+/// from a better measurement than the last: the dense gaps tried need one
+/// (dense video after it too) or three (sparse video right after it,
+/// `tests::a_landing_past_a_gap_denser_than_the_rate_is_stepped_back`). Five
+/// leaves room; past it the measurements do not converge, and a stall is
+/// better than a long skip.
+pub(crate) const MAX_STEP_BACKS: u32 = 5;
+
+/// How long past a landing the skipper waits for mpv to know the playing
+/// bitrate before it calls the skip done without it
+/// ([`Skipper::step_back`]): mpv measures it over half a second of packets
+/// and more, which the decode from the keyframe up to the landing usually
+/// covers.
+pub(crate) const BITRATE_WAIT_SECS: f64 = 1.0;
 
 /// How far before its target playback may report itself and still be at the
 /// landing, and how far past it counts as running past it: mpv's precise
@@ -271,7 +295,7 @@ fn flag(v: Option<&str>) -> Option<bool> {
 impl Stall {
     /// From mpv's `pause`, `seeking`, `paused-for-cache`, `time-pos` and
     /// `demuxer-cache-state`, as strings.
-    pub(crate) fn read(
+    fn read(
         pause: Option<&str>,
         seeking: Option<&str>,
         paused_for_cache: Option<&str>,
@@ -287,13 +311,14 @@ impl Stall {
         }
     }
 
-    pub(crate) fn from_player(mpv: &Mpv) -> Self {
+    /// The player's own, with its `demuxer-cache-state` already read.
+    pub(crate) fn from_player(mpv: &Mpv, cache_state: Option<&str>) -> Self {
         Self::read(
             mpv.get_property_string("pause").as_deref(),
             mpv.get_property_string("seeking").as_deref(),
             mpv.get_property_string("paused-for-cache").as_deref(),
             mpv.get_property_string("time-pos").and_then(|v| v.parse().ok()),
-            mpv.get_property_string("demuxer-cache-state").as_deref(),
+            cache_state,
         )
     }
 
@@ -348,6 +373,9 @@ pub(crate) trait Swarm {
     /// `Engine::player_hole`: where the player's read of the file is
     /// parked, and on which gap, while that park's own verdict is a hole.
     fn player_hole(&self, info_hash: &str, file_idx: usize) -> Option<ParkedHole>;
+    /// `Engine::lowest_player_seek`: the byte the player's read started at
+    /// for its latest landing ([`look`] marks each one), once it plays there.
+    fn reads_from(&self, info_hash: &str, file_idx: usize) -> Option<u64>;
 }
 
 impl Swarm for Engine {
@@ -357,6 +385,10 @@ impl Swarm for Engine {
 
     fn player_hole(&self, info_hash: &str, file_idx: usize) -> Option<ParkedHole> {
         Engine::player_hole(self, info_hash, file_idx)
+    }
+
+    fn reads_from(&self, info_hash: &str, file_idx: usize) -> Option<u64> {
+        self.lowest_player_seek(info_hash, file_idx)
     }
 }
 
@@ -378,14 +410,18 @@ pub(crate) struct Landing {
     first_gap_start: u64,
     /// The playback position when the read first stalled on it.
     stalled_at: f64,
-    /// The stall, as a measured point: the time the data held ended at and
-    /// the byte the read was parked at.
-    stall_point: (f64, u64),
+    /// The last point measured before the gap's end, a time and a byte: at
+    /// first the stall (the time the data held ended at, the byte the read
+    /// was parked at), then each stuck landing (its target, the byte its
+    /// read parked at). Its byte only ever grows ([`Skipper::step_on`]).
+    last_point: (f64, u64),
     /// The bytes a second the landings convert the gap's bytes at: the
     /// highest any measurement showed ([`plan`], [`Skipper`]).
     rate: f64,
     target: f64,
     landings: u32,
+    /// How many of its landings were stepped back ([`MAX_STEP_BACKS`]).
+    step_backs: u32,
     /// When its seek was made ([`Skipper::landed`]).
     seeked_at: Instant,
     /// The viewer's seeks ([`Seeks::viewer_seeks`]) when it was decided: one
@@ -397,19 +433,21 @@ pub(crate) struct Landing {
 /// from there starts at), the rest of the gap at `rate` bytes a second, plus
 /// [`LANDING_MARGIN_SECS`].
 ///
-/// The bound, and when it holds: if the gap's bitrate from the point on is
-/// at most `rate`, the first keyframe past the gap, K, is at or after the
-/// point's keyframe plus the rest of the gap at `rate`, so the landing is at
-/// most the margin plus the distance from the point's keyframe to the point
-/// past K. From the stall that distance is nil (the data held ends there);
-/// from a landing it is at most the keyframe interval it fell in. So
-/// playback resumes at most [`LANDING_MARGIN_SECS`] plus one keyframe
-/// interval past K (60-gap sweep:
+/// The bound, and when it holds. It rests on `from` being a measurement: the
+/// stall (the data held ends at that time, the read is parked at that byte),
+/// or a stuck landing whose read the player's seek really moved to its
+/// keyframe, which it did only if it parked further on than the point before
+/// ([`Skipper::step_on`] gives up otherwise: a player that seeks by reading
+/// on parks at the gap's start for every target, and the pair measures
+/// nothing). Then, if the gap's bitrate from the point on is at most `rate`,
+/// the first keyframe past the gap, K, is at or after the point's keyframe
+/// plus the rest of the gap at `rate`, and playback resumes at most
+/// [`LANDING_MARGIN_SECS`] plus one keyframe interval past K (60-gap sweep:
 /// `tests::steps_stay_within_the_bound_across_gaps_and_keyframe_intervals`;
 /// end to end on vbr.mkv: `e2e::a_short_landing_is_stepped_on_until_playback_runs_past_the_gap`).
-/// A gap DENSER than `rate` (more bytes a second than both the file's
-/// average and the bitrate playing at the stall) breaks the condition and
-/// lands long by the difference: nothing here bounds that case.
+/// A gap DENSER than `rate` breaks the condition and lands long by the
+/// difference: [`Skipper::step_back`] corrects that once the landing's read
+/// shows where it started.
 fn aim(from: (f64, u64), gap_end: u64, rate: f64) -> f64 {
     from.0 + gap_end.saturating_sub(from.1) as f64 / rate + LANDING_MARGIN_SECS
 }
@@ -426,7 +464,8 @@ fn aim(from: (f64, u64), gap_end: u64, rate: f64) -> f64 {
 /// [`LANDING_MARGIN_SECS`]. It errs short whenever the gap is no denser than
 /// that rate (review round 3, F3: converted at the average, a gap in a dense
 /// part landed 3.1 s past the first keyframe after it); a gap denser than
-/// both lands long by the difference (review round 4, B2). Only the gap's
+/// both lands long by the difference and is stepped back
+/// ([`Skipper::step_back`]). Only the gap's
 /// own bytes are converted, so a bitrate that varies elsewhere in the file
 /// cannot turn a short gap into a long skip (review round 2). The anchor is
 /// `held_until`, not the playhead: the playhead stops short of it by what the
@@ -479,13 +518,7 @@ impl Moment {
             byte_plane: path.as_deref().is_some_and(|p| p.starts_with("rillio://")),
             seekable_ranges: cache_ranges(cache_state.as_deref()).0.len(),
             duration: num("duration"),
-            stall: Stall::read(
-                mpv.get_property_string("pause").as_deref(),
-                mpv.get_property_string("seeking").as_deref(),
-                mpv.get_property_string("paused-for-cache").as_deref(),
-                num("time-pos"),
-                cache_state.as_deref(),
-            ),
+            stall: Stall::from_player(mpv, cache_state.as_deref()),
             bitrate: num("video-bitrate").map(|v| v + num("audio-bitrate").unwrap_or(0.0)),
             viewer_seeks,
             at: Instant::now(),
@@ -529,6 +562,8 @@ pub(crate) struct Skipper {
     pending: Option<HoleEvent>,
     landing: Option<Landing>,
     given_up: Vec<GivenUp>,
+    /// The viewer's seeks ([`Seeks::viewer_seeks`]) at the last look.
+    seen_viewer_seeks: u64,
 }
 
 impl Skipper {
@@ -541,7 +576,8 @@ impl Skipper {
         self.pending.is_some() || self.landing.is_some()
     }
 
-    pub(crate) fn pending(&self) -> Option<&HoleEvent> {
+    #[cfg(test)]
+    fn pending(&self) -> Option<&HoleEvent> {
         self.pending.as_ref()
     }
 
@@ -560,6 +596,7 @@ impl Skipper {
     /// `swarm.open_hole` drops it then if it went stale.
     pub(crate) fn step(&mut self, now: &Moment, swarm: &impl Swarm) -> Step {
         self.given_up.retain(|g| g.load == now.load);
+        let seeks_before = std::mem::replace(&mut self.seen_viewer_seeks, now.viewer_seeks);
         if self.landing.is_some() {
             return self.follow(now, swarm);
         }
@@ -608,6 +645,12 @@ impl Skipper {
         if let Err(reason) = now.stall.stalled_at_gap() {
             return Step::Wait(reason);
         }
+        // What mpv reports right after a seek of the viewer's may still be
+        // the stall from before it (review round 6, F3): the look after this
+        // one tells.
+        if seeks_before != now.viewer_seeks {
+            return Step::Wait("the viewer just seeked".into());
+        }
         let (Some(duration), Some(position), Some(held_until)) = (now.duration, now.stall.position(), now.stall.held_until()) else {
             return Step::Wait("the player reports no duration, position or cache end".into());
         };
@@ -622,10 +665,11 @@ impl Skipper {
                     gap: event.gap_start..event.gap_end,
                     first_gap_start: event.gap_start,
                     stalled_at: position,
-                    stall_point: (held_until.max(position), event.at),
+                    last_point: (held_until.max(position), event.at),
                     rate,
                     target,
                     landings: 1,
+                    step_backs: 0,
                     seeked_at: now.at,
                     viewer_seeks: now.viewer_seeks,
                 },
@@ -672,28 +716,34 @@ impl Skipper {
                     self.landing = None;
                     return Step::Drop(format!("playback is at {position:.1}s, before the landing at {:.1}s: the viewer moved", landing.target));
                 }
-                // Past the landing: done, whatever is parked further on
-                // (review round 4, B4: read-ahead in a second gap).
-                if position >= landing.target + LANDED_SLACK_SECS {
-                    self.landing = None;
-                    return Step::Skipped { skipped: landing.target - landing.stalled_at };
-                }
+                let past_it = position >= landing.target + LANDED_SLACK_SECS;
+                let waiting = now.stall.user_paused == Some(false) && now.stall.paused_for_cache == Some(true);
                 // At the landing, not past it yet: stuck there only on a
                 // park's own verdict.
-                if now.stall.user_paused == Some(false) && now.stall.paused_for_cache == Some(true) {
-                    match swarm.player_hole(&landing.info_hash, landing.file_idx) {
-                        Some(hole) if overlaps(&hole.gap, &landing.gap) => return self.step_on(&landing, hole, now),
-                        // Review round 5, N4: the read got past the
-                        // landing's gap and parked on a second one right
-                        // after it. The landing is done (the skip is real:
-                        // the viewer is told), and the second gap is its own
-                        // report's to wait on, which the landing held.
-                        Some(hole) if hole.gap.start >= landing.gap.end => {
-                            self.landing = None;
-                            return Step::Skipped { skipped: landing.target - landing.stalled_at };
-                        }
-                        _ => {}
+                let hole = if !past_it && waiting { swarm.player_hole(&landing.info_hash, landing.file_idx) } else { None };
+                if let Some(hole) = hole.as_ref().filter(|h| overlaps(&h.gap, &landing.gap)) {
+                    return self.step_on(&landing, hole.clone(), now);
+                }
+                // Playing past the landing, whatever is parked further on
+                // (review round 4, B4: read-ahead in a second gap), or
+                // waiting at it on a second gap right after it, which is its
+                // own report's to wait on (review round 5, N4): the read got
+                // past the landing's gap.
+                if past_it || hole.is_some_and(|h| h.gap.start >= landing.gap.end) {
+                    let Some(reads_from) = swarm.reads_from(&landing.info_hash, landing.file_idx) else {
+                        // Cannot happen on the byte plane: playback past a gap
+                        // is a stream seek past it.
+                        tracing::error!("holes: {}#{}: playing at {position:.1}s with no stream seek since the landing", landing.info_hash, landing.file_idx);
+                        return self.give_up(&landing, "the engine saw no seek of the landing's".into());
+                    };
+                    if let Some(step) = self.step_back(&landing, reads_from, now) {
+                        return step;
                     }
+                    if past_it && now.bitrate.is_none() && position < landing.target + BITRATE_WAIT_SECS {
+                        return Step::Wait("the playing bitrate is not known yet".into());
+                    }
+                    self.landing = None;
+                    return Step::Skipped { skipped: landing.target - landing.stalled_at };
                 }
                 Step::Wait("playing from the landing".into())
             }
@@ -711,38 +761,51 @@ impl Skipper {
                 // park (review round 4, B3): a peer may still bring it.
                 match swarm.player_hole(&landing.info_hash, landing.file_idx) {
                     None => Step::Wait("the landing's seek waits on data a peer may bring".into()),
-                    Some(hole) if overlaps(&hole.gap, &landing.gap) => self.step_on(&landing, hole, now),
-                    // mpv's one reader is the landing's: parked on a hole
-                    // past this gap, the landing fell into the next one.
-                    Some(hole) if hole.gap.start >= landing.gap.end => self.step_on(&landing, hole, now),
-                    Some(_) => Step::Wait("a hole before the landing's gap: not the landing's read".into()),
+                    Some(hole) => self.step_on(&landing, hole, now),
                 }
             }
         }
     }
 
     /// The landing is stuck: its read is parked at `hole.at` on `hole.gap`,
-    /// by the engine's verdict. Land again, [`aim`]ing from this landing's
-    /// point at the highest rate measured so far: every step errs short of
-    /// the gap's end at the rates seen, and moves on by at least
-    /// [`LANDING_MARGIN_SECS`].
+    /// by the engine's verdict (mpv's one reader is the landing's). Land
+    /// again, [`aim`]ing from this landing's point at the highest rate
+    /// measured so far: every step errs short of the gap's end at the rates
+    /// seen, and moves on by at least [`LANDING_MARGIN_SECS`].
+    ///
+    /// Only from a park that measures the landing (review round 6, F1), or
+    /// the skipper gives up, back to the stall:
+    /// - further on than the last point. A read parked no further did not
+    ///   follow the target (a player that seeks by reading on, or the same
+    ///   keyframe again), and stepping on would only move the target: a peer
+    ///   that brings the gap meanwhile would have playback resume there,
+    ///   video it could have played skipped.
+    /// - in the landing's gap, or on a next one the landing reached: at most
+    ///   its margin past the gap. Any other park is not on the way to the
+    ///   landing (MKV's index at the end of the file, say).
     fn step_on(&mut self, landing: &Landing, hole: ParkedHole, now: &Moment) -> Step {
+        let reach = landing.gap.end + (LANDING_MARGIN_SECS * landing.rate) as u64;
         let gap = if overlaps(&hole.gap, &landing.gap) {
             landing.gap.start.min(hole.gap.start)..landing.gap.end.max(hole.gap.end)
-        } else {
+        } else if hole.gap.start >= landing.gap.end && hole.at <= reach {
+            // The landing fell into the next gap.
             hole.gap.clone()
+        } else {
+            return self.give_up(landing, format!("the landing's read is parked at byte {}, not in the gap nor within its reach past it (byte {reach})", hole.at));
         };
+        let (h0, a0) = landing.last_point;
+        if hole.at <= a0 {
+            return self.give_up(landing, format!("the landing at {:.1}s did not move the read: parked at byte {}, no further than byte {a0} before it", landing.target, hole.at));
+        }
         let landing = Landing { gap, ..landing.clone() };
         if landing.landings >= MAX_LANDINGS {
             return self.give_up(&landing, format!("{} landings past this gap fell inside it", landing.landings));
         }
         let point = (landing.target, hole.at);
-        let (h0, a0) = landing.stall_point;
-        // The bytes a second between the stall and this landing: at least
-        // that much the gap holds (the landing's keyframe is at or before its
-        // target, so this under-counts it).
-        let secant = if point.1 > a0 && point.0 > h0 { (point.1 - a0) as f64 / (point.0 - h0) } else { 0.0 };
-        let rate = landing.rate.max(secant);
+        // The bytes a second between the last point and this landing: at
+        // least that much the gap holds (the landing's keyframe is at or
+        // before its target, so this under-counts it).
+        let rate = landing.rate.max((point.1 - a0) as f64 / (point.0 - h0));
         let target = aim(point, landing.gap.end, rate);
         if let Some(duration) = now.duration.filter(|d| target > d - END_GUARD_SECS) {
             return self.give_up(&landing, format!("the gap runs to {target:.1}s of {duration:.1}s, nothing left to land on"));
@@ -757,7 +820,53 @@ impl Skipper {
             landing.gap.end,
         );
         self.landing = None;
-        Step::Land { target, landing: Landing { target, rate, landings: landing.landings + 1, seeked_at: now.at, ..landing } }
+        Step::Land { target, landing: Landing { target, rate, last_point: point, landings: landing.landings + 1, seeked_at: now.at, ..landing } }
+    }
+
+    /// The landing plays, its read having started at byte `reads_from`: land
+    /// again, earlier, if that is too far past the gap (review round 6, F2:
+    /// the gap was denser than the rate it was converted at). `None` when it
+    /// is not, or when no earlier spot is left to try.
+    ///
+    /// The bytes between the gap's end and `reads_from` are watchable video
+    /// skipped. They are turned into seconds twice, and the longer one
+    /// counts:
+    /// - at the rate from the last point to here, across the gap: more than
+    ///   [`LANDING_MARGIN_SECS`] is too far. A gap no denser than the
+    ///   landing's rate never reads as that.
+    /// - at the bitrate playing here: that rate is too high when sparse video
+    ///   follows a dense gap (few bytes, many seconds). mpv measures it over
+    ///   as little as half a second, and the frames between keyframes run at
+    ///   about half the average, so only twice the margin is too far.
+    ///
+    /// The step back never goes to or before the last point plus the margin:
+    /// that one is known to lie in the gap (or to be the stall). So every
+    /// step back lands past the gap at an earlier spot, or in it at a later
+    /// one, and what is left between the two shrinks.
+    fn step_back(&mut self, landing: &Landing, reads_from: u64, now: &Moment) -> Option<Step> {
+        let past = reads_from.checked_sub(landing.gap.end).filter(|b| *b > 0)? as f64;
+        let (h0, a0) = landing.last_point;
+        let across = (reads_from - a0) as f64 / (landing.target - h0);
+        let by_rate = Some(past / across).filter(|secs| *secs > LANDING_MARGIN_SECS);
+        let by_bitrate = now.bitrate.filter(|b| b.is_finite() && *b > 0.0).map(|b| past / (b / 8.0)).filter(|secs| *secs > 2.0 * LANDING_MARGIN_SECS);
+        let secs = by_rate.into_iter().chain(by_bitrate).reduce(f64::max)?;
+        let target = (landing.target - secs + LANDING_MARGIN_SECS).max(h0 + LANDING_MARGIN_SECS);
+        if target > landing.target - LANDED_SLACK_SECS {
+            return None;
+        }
+        if landing.step_backs >= MAX_STEP_BACKS {
+            return Some(self.give_up(landing, format!("still {secs:.1}s past the gap after {} steps back", landing.step_backs)));
+        }
+        tracing::info!(
+            "holes: {}#{}: the landing at {:.1}s reads from byte {reads_from}, about {secs:.1}s past the gap's end (byte {}); landing back at {target:.1}s",
+            landing.info_hash,
+            landing.file_idx,
+            landing.target,
+            landing.gap.end,
+        );
+        self.landing = None;
+        let landing = Landing { target, rate: landing.rate.max(across), step_backs: landing.step_backs + 1, seeked_at: now.at, ..landing.clone() };
+        Some(Step::Land { target, landing })
     }
 
     /// Give up on `landing`'s gap for the rest of the load: back to where
@@ -810,13 +919,15 @@ pub(crate) fn look(mpv: &Mpv, engine: &Engine, seeks: &mut Seeks, load: u64, ski
         Step::Land { target, landing } => {
             let position = now.stall.position().unwrap_or(f64::NAN);
             tracing::warn!(
-                "holes: {}#{}: playback stuck at {position:.1}s, no peer has bytes {}..{}; landing at {target:.1}s (short of the gap's end at the rates measured, landing {})",
+                "holes: {}#{}: at {position:.1}s, no peer has bytes {}..{}; landing at {target:.1}s (landing {}, stepped back {} times)",
                 landing.info_hash,
                 landing.file_idx,
                 landing.gap.start,
                 landing.gap.end,
-                landing.landings
+                landing.landings,
+                landing.step_backs
             );
+            engine.mark_player_seeks(&landing.info_hash, landing.file_idx);
             match seeks.land(mpv, engine, target) {
                 Ok(released) => {
                     skipper.landed(landing, Instant::now());
@@ -952,9 +1063,10 @@ mod tests {
         Instant::now()
     }
 
-    /// On the byte plane, no cached ranges, no seek of the viewer's yet.
+    /// On the byte plane, no cached ranges, no seek of the viewer's yet,
+    /// playing at the test file's average (1000 bytes in 100 s).
     fn moment_at(load: u64, stall: Stall, at: Instant) -> Moment {
-        Moment { load, torrent: Some(IH.into()), byte_plane: true, seekable_ranges: 0, duration: Some(100.0), stall, bitrate: None, viewer_seeks: 0, at }
+        Moment { load, torrent: Some(IH.into()), byte_plane: true, seekable_ranges: 0, duration: Some(100.0), stall, bitrate: Some(80.0), viewer_seeks: 0, at }
     }
 
     fn moment(load: u64, stall: Stall) -> Moment {
@@ -966,6 +1078,8 @@ mod tests {
     struct Answers {
         open: Option<Range<u64>>,
         hole: Option<ParkedHole>,
+        /// Where the landing's read started; unset: byte 0, never too far.
+        reads_from: u64,
     }
 
     impl Swarm for Answers {
@@ -975,6 +1089,10 @@ mod tests {
 
         fn player_hole(&self, _: &str, _: usize) -> Option<ParkedHole> {
             self.hole.clone()
+        }
+
+        fn reads_from(&self, _: &str, _: usize) -> Option<u64> {
+            Some(self.reads_from)
         }
     }
 
@@ -1204,20 +1322,19 @@ mod tests {
     fn a_landing_is_stuck_only_on_its_own_gaps_verdict() {
         // Review round 4, B3: the engine names where the player's read is
         // parked only on that park's own hole verdict; the skipper steps on
-        // only from one in the landing's gap (or past it, while mpv is in
-        // the landing's seek: the landing fell into the next gap).
+        // only from one in the landing's gap (or just past it, while mpv is
+        // in the landing's seek: the landing fell into the next gap).
         let start = t0();
         let later = start + Duration::from_secs(60);
         let mut skipper = Skipper::default();
         let target = landed(&mut skipper, start);
         assert!(matches!(skipper.step(&moment_at(1, seeking_to(target), later), &Answers::default()), Step::Wait(_)), "no verdict: wait");
-        let before = parked(100, 100..150);
-        assert!(matches!(skipper.step(&moment_at(1, seeking_to(target), later), &before), Step::Wait(_)), "a hole before the landing's gap is not the landing's");
+
         assert!(matches!(skipper.step(&moment_at(1, seeking_to(target), later), &parked(450, 400..500)), Step::Land { .. }), "its own gap");
         let mut skipper = Skipper::default();
         let target = landed(&mut skipper, start);
-        match skipper.step(&moment_at(1, seeking_to(target), later), &parked(620, 600..700)) {
-            Step::Land { landing, .. } => assert_eq!(landing.gap, 600..700, "the next gap is the one landed past now"),
+        match skipper.step(&moment_at(1, seeking_to(target), later), &parked(510, 505..700)) {
+            Step::Land { landing, .. } => assert_eq!(landing.gap, 505..700, "the next gap is the one landed past now"),
             other => panic!("{other:?}"),
         }
         // Resumed at the landing and waiting for data on its own gap: stuck.
@@ -1258,14 +1375,16 @@ mod tests {
         let mut at = start;
         let mut previous = first;
         let mut rate = 10.0;
+        // The stall point (39.75 s, byte 400), then each stuck landing.
+        let mut last = (39.0 + HELD, 400);
         for n in 1..MAX_LANDINGS {
             at += Duration::from_secs(60);
             // Parked 10 bytes further into the gap each time.
             let parked_at = 400 + 10 * n as u64;
             match skipper.step(&long(seeking_to(previous), at), &parked(parked_at, 400..500)) {
                 Step::Land { target, landing } => {
-                    // From the stall point (39.75 s, byte 400) to here.
-                    let secant = (parked_at - 400) as f64 / (previous - (39.0 + HELD));
+                    let secant = (parked_at - last.1) as f64 / (previous - last.0);
+                    last = (previous, parked_at);
                     rate = f64::max(rate, secant);
                     let aimed = previous + (500 - parked_at) as f64 / rate + LANDING_MARGIN_SECS;
                     assert!((target - aimed).abs() < 1e-9, "landing {n}: {target} from the last landing, by the rate measured ({aimed})");
@@ -1326,6 +1445,7 @@ mod tests {
         let mut skipper = Skipper::default();
         skipper.report(event(500));
         let seeked_before = |stall: Stall, at: Instant| Moment { viewer_seeks: 3, ..moment_at(1, stall, at) };
+        let _seen = skipper.step(&seeked_before(stuck_at(39.0), start), &open(Some(400..500)));
         let Step::Land { target, landing } = skipper.step(&seeked_before(stuck_at(39.0), start), &open(Some(400..500))) else { panic!() };
         skipper.landed(landing, start);
         let past = skipper.step(&seeked_before(resumed_at(target + LANDED_SLACK_SECS), start + Duration::from_secs(1)), &Answers::default());
@@ -1383,9 +1503,9 @@ mod tests {
 
     #[test]
     fn a_gap_given_up_on_is_not_tried_again() {
-        // Review round 4, B5: past MAX_LANDINGS the skipper gives up; the
-        // gap's next report (its read parks there again) must not start
-        // the landings over, in this load.
+        // Review round 4, B5: once the skipper gives up, the gap's next
+        // report (its read parks there again) must not start the landings
+        // over, in this load.
         let start = t0();
         let mut skipper = Skipper::default();
         landed(&mut skipper, start);
@@ -1410,23 +1530,41 @@ mod tests {
     }
 
     /// A simulated file for the landing tests: a keyframe every `key`
-    /// seconds, `dense` bytes a second before `switch` s and `sparse` after.
+    /// seconds, and its parts in order, each (seconds, bytes a second).
     struct SimFile {
         key: f64,
-        dense: f64,
-        sparse: f64,
-        switch: f64,
-        duration: f64,
+        parts: Vec<(f64, f64)>,
     }
 
     impl SimFile {
+        fn duration(&self) -> f64 {
+            self.parts.iter().map(|(secs, _)| secs).sum()
+        }
+
         fn byte(&self, t: f64) -> u64 {
-            let b = if t < self.switch { t * self.dense } else { self.switch * self.dense + (t - self.switch) * self.sparse };
-            b.round() as u64
+            let mut start = 0.0;
+            let mut bytes = 0.0;
+            for &(secs, rate) in &self.parts {
+                bytes += (t - start).clamp(0.0, secs) * rate;
+                start += secs;
+            }
+            bytes.round() as u64
+        }
+
+        /// Bytes a second at `t`.
+        fn rate_at(&self, t: f64) -> f64 {
+            let mut end = 0.0;
+            for &(secs, rate) in &self.parts {
+                end += secs;
+                if t < end {
+                    return rate;
+                }
+            }
+            panic!("{t} s is past the file's end");
         }
 
         fn len(&self) -> u64 {
-            self.byte(self.duration)
+            self.byte(self.duration())
         }
 
         /// The keyframe a seek to `t` starts from.
@@ -1444,15 +1582,21 @@ mod tests {
         }
     }
 
+    /// 8 Mb/s and 0.5 Mb/s, bytes a second: the two parts of the simulated
+    /// files (vbr.mkv's own).
+    const DENSE: f64 = 1_000_000.0;
+    const SPARSE: f64 = 62_500.0;
+
     /// Drive the skipper over `gap` of `file` from a stall at `stall`, as mpv
     /// and the engine answer: a landing whose keyframe's bytes start in the
-    /// gap stays in its seek with its read parked there, judged a hole. The
-    /// landings, and the landing playback resumed at (or the step that ended
-    /// it otherwise).
+    /// gap stays in its seek with its read parked there, judged a hole; any
+    /// other plays, its read having started at its keyframe. The landings,
+    /// and the landing playback resumed at (or the step that ended it
+    /// otherwise).
     fn stepped_over(file: &SimFile, gap: Range<u64>, stall: f64) -> (Vec<f64>, Result<f64, Step>) {
         let event = HoleEvent { reader: 1, info_hash: IH.into(), file_idx: 0, at: gap.start, gap_start: gap.start, gap_end: gap.end, file_len: file.len(), live_peers: 1 };
-        let playing = file.dense * 8.0;
-        let moment = |stall: Stall, at: Instant| Moment { duration: Some(file.duration), bitrate: Some(playing), ..moment_at(1, stall, at) };
+        let moment = |playing_at: f64, stall: Stall, at: Instant| Moment { duration: Some(file.duration()), bitrate: Some(file.rate_at(playing_at) * 8.0), ..moment_at(1, stall, at) };
+        let mut playing_at = stall;
         let mut skipper = Skipper::default();
         skipper.report(event);
         let mut now = t0();
@@ -1461,16 +1605,23 @@ mod tests {
         let state = format!(r#"{{"cache-end":{}}}"#, stall + HELD);
         let mut stall_state = Stall::read(Some("no"), Some("no"), Some("yes"), Some(stall), Some(&state));
         for _ in 0..40 {
-            match skipper.step(&moment(stall_state.clone(), now), &answers) {
+            match skipper.step(&moment(playing_at, stall_state.clone(), now), &answers) {
                 Step::Land { target, landing } => {
                     landings.push(target);
                     skipper.landed(landing, now);
                     let key = file.keyframe_at_or_before(target);
+                    playing_at = target;
                     if file.byte(key) >= gap.end {
-                        return (landings, Ok(target));
+                        answers = Answers { reads_from: file.byte(key), ..Answers::default() };
+                        stall_state = resumed_at(target + LANDED_SLACK_SECS);
+                    } else {
+                        answers = parked(file.byte(key).max(gap.start), gap.clone());
+                        stall_state = seeking_to(target);
                     }
-                    answers = parked(file.byte(key).max(gap.start), gap.clone());
-                    stall_state = seeking_to(target);
+                }
+                Step::Skipped { .. } => {
+                    let landed = *landings.last().expect("a skip has a landing");
+                    return (landings, Ok(landed));
                 }
                 Step::Wait(_) => {}
                 other => return (landings, Err(other)),
@@ -1481,13 +1632,87 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_past_a_gap_denser_than_the_rate_is_stepped_back() {
+        // Review round 6, F2: playback stalls in a sparse part, the gap is
+        // the first 4 s of a dense one. Converted at the file's average its
+        // bytes stand for far more time than they hold, and the landing
+        // skips watchable video. What follows the gap is dense as well, or
+        // sparse again (its bytes past the gap are few, its seconds many).
+        for (name, after, bound) in [
+            ("dense after", DENSE, LANDING_MARGIN_SECS + 2.0),
+            ("sparse after", SPARSE, 2.0 * LANDING_MARGIN_SECS + 2.0),
+        ] {
+            let file = SimFile { key: 2.0, parts: vec![(25.0, SPARSE), (4.5, DENSE), (15.5, after), (15.0, SPARSE), (20.0, DENSE)] };
+            let gap = file.byte(25.0)..file.byte(29.0);
+            let first_after = file.first_keyframe_from(gap.end);
+            assert_eq!(first_after, 30.0);
+            let (landings, resumed) = stepped_over(&file, gap, 25.0 - HELD);
+            eprintln!("[r6 f2] {name}: landings {landings:?}, resumed at {resumed:?}");
+            let past = resumed.expect("playback resumes past the gap") - first_after;
+            assert!((0.0..=bound).contains(&past), "{name}: {past:.2}s of watchable video skipped past the gap (bound {bound}s), landings {landings:?}");
+        }
+    }
+
+    #[test]
+    fn a_landing_that_does_not_move_the_read_is_given_up_on() {
+        // Review round 6, F1: a player that seeks by reading on (an MKV
+        // without its index) parks at the gap's start whatever the target.
+        // Stepping on would only move the target: with a peer bringing the
+        // gap later, playback resumes there, seconds of video skipped.
+        let start = t0();
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        let step = skipper.step(&moment_at(1, seeking_to(target), start + Duration::from_secs(60)), &parked(400, 400..500));
+        assert!(matches!(step, Step::GiveUp { back_to, .. } if back_to == 39.0), "the read is where it stalled: {step:?}");
+        // The same once a step moved it: the next park must be further on.
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        let Step::Land { target, landing } = skipper.step(&moment_at(1, seeking_to(target), start + Duration::from_secs(60)), &parked(450, 400..500)) else { panic!() };
+        skipper.landed(landing, start + Duration::from_secs(60));
+        let step = skipper.step(&moment_at(1, seeking_to(target), start + Duration::from_secs(120)), &parked(450, 400..500));
+        assert!(matches!(step, Step::GiveUp { back_to, .. } if back_to == 39.0), "no further than the last landing's: {step:?}");
+    }
+
+    #[test]
+    fn a_park_out_of_the_landings_reach_is_given_up_on() {
+        // Review round 6, F1: the landing's first read is of the index (MKV
+        // Cues, at the end of the file), and it is missing too: no next gap
+        // to step past. The landing (10 bytes/s, 2 s of margin) reaches byte
+        // 520 at most.
+        let start = t0();
+        let later = start + Duration::from_secs(60);
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        let step = skipper.step(&moment_at(1, seeking_to(target), later), &parked(950, 950..990));
+        assert!(matches!(step, Step::GiveUp { back_to, .. } if back_to == 39.0), "the index's gap is not the next one: {step:?}");
+        // A park before the landing's gap: not a wait for good either.
+        let mut skipper = Skipper::default();
+        let target = landed(&mut skipper, start);
+        let step = skipper.step(&moment_at(1, seeking_to(target), later), &parked(100, 100..150));
+        assert!(matches!(step, Step::GiveUp { back_to, .. } if back_to == 39.0), "a wait nothing ends: {step:?}");
+    }
+
+    #[test]
+    fn no_landing_is_decided_on_the_look_that_first_sees_a_seek_of_the_viewers() {
+        // Review round 6, F3: what mpv reports right after the viewer's seek
+        // may still be the stall from before it.
+        let mut skipper = Skipper::default();
+        skipper.report(event(500));
+        let seeked = Moment { viewer_seeks: 1, ..moment(1, stuck_at(39.0)) };
+        let first = step(&mut skipper, &seeked, Some(400..500));
+        assert!(matches!(first, Step::Wait(_)), "{first:?}");
+        let second = step(&mut skipper, &seeked, Some(400..500));
+        assert!(matches!(second, Step::Land { .. }), "still stuck a look later: {second:?}");
+    }
+
+    #[test]
     fn steps_past_a_gap_converge_from_the_short_side() {
         // Review round 4, B2. 8 Mb/s, then 0.5 Mb/s from 100 s; a keyframe
         // every 2 s. The gap runs from 99 s to 115.5 s, so the first keyframe
         // after it is 116 s. The first landing, at the dense bitrate, falls
         // short; the steps after it must not land long: playback resumes no
         // further past 116 s than the margin plus one keyframe interval.
-        let file = SimFile { key: 2.0, dense: 1_000_000.0, sparse: 62_500.0, switch: 100.0, duration: 600.0 };
+        let file = SimFile { key: 2.0, parts: vec![(100.0, DENSE), (500.0, SPARSE)] };
         let gap = file.byte(99.0)..file.byte(115.5);
         let first_after = file.first_keyframe_from(gap.end);
         assert_eq!(first_after, 116.0);
@@ -1510,15 +1735,17 @@ mod tests {
         // the gap's bitrate is at most the playing one (the bound's
         // condition), playback resumes at most the margin plus one keyframe
         // interval past the first keyframe after the gap, or the skipper
-        // gives up and puts playback back where it stalled. The steps
-        // through a sparse part are about the margin each, so a long sparse
-        // gap is given up on: a stall, never a long skip.
+        // gives up and puts playback back where it stalled: a long sparse
+        // gap (its steps are about the margin each), and a landing that did
+        // not move the read past the last one's park (keyframes further
+        // apart than a step: review round 6, F1). A stall, never a long
+        // skip.
         let mut worst = (0.0f64, String::new());
         let mut gave_up = Vec::new();
         for key in [1.0, 2.0, 4.0, 10.0] {
             for start in [60.0, 99.0, 103.0] {
                 for len in [2.0, 5.0, 10.0, 16.5, 30.0] {
-                    let file = SimFile { key, dense: 1_000_000.0, sparse: 62_500.0, switch: 100.0, duration: 600.0 };
+                    let file = SimFile { key, parts: vec![(100.0, DENSE), (500.0, SPARSE)] };
                     let gap = file.byte(start)..file.byte(start + len);
                     let first_after = file.first_keyframe_from(gap.end);
                     let case = format!("keyframes every {key}s, gap {start}..{}s", start + len);
@@ -1533,8 +1760,7 @@ mod tests {
                         }
                         (landings, Err(Step::GiveUp { back_to, .. })) => {
                             assert_eq!(back_to, start - HELD, "{case}: back where playback stalled");
-                            assert_eq!(landings.len() as u32, MAX_LANDINGS, "{case}: given up only after every landing");
-                            gave_up.push(case);
+                            gave_up.push(format!("{case} ({} landings)", landings.len()));
                         }
                         (landings, Err(other)) => panic!("{case}: {other:?} after landings {landings:?}"),
                     }

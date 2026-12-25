@@ -300,7 +300,7 @@ impl Rig {
 }
 
 /// The player, as the shell builds it (no cache option: mpv's own default,
-/// as in `shell::Controller::new`), CPU only, muted, no window, with its
+/// as in `shell::Controller::create`), CPU only, muted, no window, with its
 /// seeks (load 1).
 fn player(rig: &Rig, url: &str, extra: &[(&str, &str)]) -> (Mpv, Seeks) {
     let mpv = Mpv::load(&test_media::libmpv()).expect("load libmpv");
@@ -378,7 +378,7 @@ fn over_http_a_hole_is_never_skipped_and_the_viewers_seek_still_works() {
     let stuck = stalled(&mpv);
     let event = rig.wait_hole(missing);
     assert_eq!(rig.a.open_hole(event.reader, event.at), Some(gap.clone()), "still a hole, the read still parked there");
-    let stall = Stall::from_player(&mpv);
+    let stall = Moment::from_player(&mpv, load, seeks.viewer_seeks()).stall;
     assert_eq!(stall.stalled_at_gap(), Ok(()), "playback is stuck at the gap (the case under test): {stall:?}");
     let mut skipper = Skipper::default();
     skipper.report(event);
@@ -492,7 +492,7 @@ fn run_main(name: &str) {
     // reports the hole.
     seek_when_taken(&mpv, &rig, &mut seeks, gap_time(gap.start) - 5.0);
     let stuck = stalled(&mpv);
-    eprintln!("[e2e] stalled at {stuck:.2}s: {:?}", Stall::from_player(&mpv));
+    eprintln!("[e2e] stalled at {stuck:.2}s: {:?}", Moment::from_player(&mpv, load, seeks.viewer_seeks()).stall);
     let event = rig.wait_hole(missing);
     assert_eq!((event.gap_start, event.gap_end), (gap.start, gap.end), "the hole is exactly the missing piece");
     assert_eq!(rig.a.open_hole(event.reader, event.at), Some(gap.clone()), "still a hole, and the read still parked there");
@@ -632,7 +632,7 @@ fn run_vbr(tag: &str, pick: impl Fn(&[(f64, u64)]) -> std::ops::Range<usize>, wa
     let stalled_at = stalled(&mpv);
     eprintln!(
         "[vbr {tag}] stalled at {stalled_at:.2}s: {:?}; video-bitrate {:?} audio-bitrate {:?}",
-        Stall::from_player(&mpv),
+        Moment::from_player(&mpv, load, seeks.viewer_seeks()).stall,
         num(&mpv, "video-bitrate"),
         num(&mpv, "audio-bitrate")
     );
@@ -646,7 +646,13 @@ fn run_vbr(tag: &str, pick: impl Fn(&[(f64, u64)]) -> std::ops::Range<usize>, wa
     loop {
         rig.stand_in_for_the_dht(&mut stood_in);
         for did in look(&mpv, &rig, &mut seeks, load, &mut skipper) {
-            eprintln!("[vbr {tag}] +{:.1}s {did:?} (time-pos {:?})", started.elapsed().as_secs_f64(), num(&mpv, "time-pos"));
+            eprintln!(
+                "[vbr {tag}] +{:.1}s {did:?} (time-pos {:?}, video-bitrate {:?}, lowest seek {:?})",
+                started.elapsed().as_secs_f64(),
+                num(&mpv, "time-pos"),
+                num(&mpv, "video-bitrate"),
+                rig.a.lowest_player_seek(&rig.ih, 0)
+            );
             match did {
                 Did::Seek { target, .. } => {
                     out.landings.push(target);
@@ -710,6 +716,36 @@ fn dense_gap(keys: &[(f64, u64)]) -> std::ops::Range<usize> {
 fn sparse_gap(keys: &[(f64, u64)]) -> std::ops::Range<usize> {
     let holding = keyframe_from(keys, 45.0).1 as usize / VBR_PIECE;
     holding..holding + 1
+}
+
+/// The gap at the start of the dense part (25 s on), with the stall still in
+/// the sparse part: from the piece after the one holding the 24 s keyframe to
+/// the one holding the 30 s keyframe, about 4 s of video.
+fn dense_gap_after_a_sparse_stall(keys: &[(f64, u64)]) -> std::ops::Range<usize> {
+    let holding = |secs: f64| keyframe_from(keys, secs).1 as usize / VBR_PIECE;
+    holding(23.9) + 1..holding(29.9)
+}
+
+/// Review round 6, F2: the gap is denser than both the file's average and
+/// the bitrate playing at the stall, so the first landing is long. The
+/// engine sees where its read starts, and it is stepped back: playback
+/// resumes past the first keyframe after the gap by at most the margin and
+/// one keyframe interval.
+#[test]
+#[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with vbr.mkv and vbr.packets.csv (commands: hole_skip::test_media)"]
+fn a_landing_past_a_gap_denser_than_the_stall_is_stepped_back() {
+    let out = run_vbr("sparse-dense", dense_gap_after_a_sparse_stall, Duration::from_secs(120));
+    let first = *out.landings.first().expect("a landing");
+    let last = *out.landings.last().unwrap();
+    let past = last - out.first_keyframe_after;
+    let bound = LANDING_MARGIN_SECS + VBR_KEYFRAME_SECS;
+    eprintln!(
+        "[vbr sparse-dense] stalled at {:.2}s, landings {:?}, the first keyframe after the gap {:.2}s: the last {past:.2}s past it (bound {bound}s)",
+        out.stalled_at, out.landings, out.first_keyframe_after
+    );
+    assert!(first - out.first_keyframe_after > bound, "the first landing is long (the case under test): {first:.2}s");
+    assert!(out.notice.is_some(), "playback resumes past the gap: {out:?}");
+    assert!((0.0..=bound).contains(&past), "watchable video skipped past the gap: {past:.2}s");
 }
 
 /// vbr.mkv's keyframe interval (`-g 48 -keyint_min 48 -sc_threshold 0` at

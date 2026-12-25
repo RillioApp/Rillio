@@ -56,6 +56,14 @@
 //!    pieces is connected ("no peers"), nor a gap that runs to the end of
 //!    the file (there is nothing to land on).
 //!
+//! No verdict at all: a search the torrent refuses never runs, and with no
+//! round of its own a park is never judged. That is every private torrent
+//! (BEP 27: its peers come from its own tracker only, on that tracker's
+//! schedule, so "nobody has it" can never be told from "not asked yet") and
+//! any torrent with nothing to search with. Playback then stalls at the
+//! missing piece until a peer brings it, no hole is reported and nothing is
+//! skipped; a seek of the viewer's still works (1).
+//!
 //! Known limit: a super-seeding peer reveals its pieces one by one; once it
 //! has revealed some, it looks like a peer that has only those. A live peer
 //! that has revealed nothing yet counts as not known.
@@ -357,6 +365,9 @@ struct Slot {
     file_idx: usize,
     role: Role,
     park: Mutex<ParkFlags>,
+    /// The lowest offset the reader was sought to since it was opened or
+    /// since [`HoleHub::mark_player_seeks`].
+    lowest_seek: Mutex<Option<u64>>,
     /// Wakes the reader's park (a release).
     wake: Notify,
 }
@@ -364,6 +375,10 @@ struct Slot {
 impl Slot {
     fn park(&self) -> std::sync::MutexGuard<'_, ParkFlags> {
         self.park.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lowest_seek(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        self.lowest_seek.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -475,9 +490,34 @@ impl HoleHub {
             .map(|(_, hole)| hole)
     }
 
-    /// Ask for a search of `handle`'s swarm unless one was asked for less
-    /// than [`MIN_SEARCH_INTERVAL`] ago.
-    fn search(&self, handle: &Handle, info_hash: &str) {
+    /// Forget where the player's readers of `info_hash`'s file `file_idx`
+    /// were sought to: [`Self::lowest_player_seek`] answers for the seeks
+    /// from now on.
+    pub(crate) fn mark_player_seeks(&self, info_hash: &str, file_idx: usize) {
+        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in readers.values().filter(|s| s.role == Role::Player && s.info_hash == info_hash && s.file_idx == file_idx) {
+            *slot.lowest_seek() = None;
+        }
+    }
+
+    /// The lowest offset a player reader of `info_hash`'s file `file_idx` was
+    /// sought to since the last [`Self::mark_player_seeks`]. After one seek
+    /// of the player this is the byte its read of the new spot starts at: a
+    /// demuxer may first read its index (MKV Cues, at the end of the file)
+    /// and later seek on through the file, both higher.
+    pub(crate) fn lowest_player_seek(&self, info_hash: &str, file_idx: usize) -> Option<u64> {
+        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers
+            .values()
+            .filter(|s| s.role == Role::Player && s.info_hash == info_hash && s.file_idx == file_idx)
+            .filter_map(|s| *s.lowest_seek())
+            .min()
+    }
+
+    /// Ask for a search of `handle`'s swarm for `park` unless one was asked
+    /// for less than [`MIN_SEARCH_INTERVAL`] ago. A refused one is logged
+    /// once per park: it is refused again every interval.
+    fn search(&self, handle: &Handle, info_hash: &str, park: &mut Park) {
         let now = Instant::now();
         let mut searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
         if searches.get(info_hash).is_some_and(|s| now.duration_since(s.asked) < MIN_SEARCH_INTERVAL) {
@@ -489,7 +529,9 @@ impl HoleHub {
                 Some(generation)
             }
             Err(e) => {
-                tracing::warn!("holes {info_hash}: the playing read is stuck and no peer search can run: {e:#}");
+                if park.first_refusal() {
+                    tracing::warn!("holes {info_hash}: the playing read is stuck and no peer search can run, so it is never judged a hole: {e:#}");
+                }
                 None
             }
         };
@@ -518,6 +560,7 @@ impl HoleHub {
             file_idx,
             role,
             park: Mutex::new(ParkFlags::default()),
+            lowest_seek: Mutex::new(None),
             wake: Notify::new(),
         });
         self.readers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::clone(&slot));
@@ -556,6 +599,8 @@ struct Park {
     /// report) and becomes one again is reported again.
     reported: bool,
     no_landing_logged: bool,
+    /// A refused search was logged ([`HoleHub::search`]).
+    refusal_logged: bool,
 }
 
 /// What one look at the swarm made of a park.
@@ -568,7 +613,12 @@ struct Look {
 
 impl Park {
     fn new(piece: u32, now: Instant) -> Self {
-        Self { piece, nobodys_since: now, round: None, reported: false, no_landing_logged: false }
+        Self { piece, nobodys_since: now, round: None, reported: false, no_landing_logged: false, refusal_logged: false }
+    }
+
+    /// Whether this is the park's first refused search.
+    fn first_refusal(&mut self) -> bool {
+        !std::mem::replace(&mut self.refusal_logged, true)
     }
 
     /// Fold one swarm picture taken at `now` into the park and judge it.
@@ -664,6 +714,10 @@ impl PlayerReader {
         }
         self.pos = at;
         self.park = None;
+        {
+            let mut lowest = self.slot.lowest_seek();
+            *lowest = Some(lowest.map_or(at, |low| low.min(at)));
+        }
         // The seek a release was for ran: it ends here (also one still held
         // back by JUMP_GRACE).
         let mut flags = self.slot.park();
@@ -780,10 +834,10 @@ impl PlayerReader {
         let park = self.park.as_mut().expect("a parked read has a park");
         match judgement {
             Judgement::Wait => {}
-            Judgement::Search => self.hub.search(&self.handle, &info_hash),
+            Judgement::Search => self.hub.search(&self.handle, &info_hash, park),
             Judgement::NoLanding => {
                 // Still look for peers; nothing to skip to yet.
-                self.hub.search(&self.handle, &info_hash);
+                self.hub.search(&self.handle, &info_hash, park);
                 if !park.no_landing_logged {
                     park.no_landing_logged = true;
                     tracing::warn!(
@@ -914,6 +968,16 @@ mod tests {
     /// `round_since` answers for a park whose clock started at `since`.
     fn one_round(asked: Instant) -> impl Fn(Instant) -> Option<Instant> {
         move |since| (asked >= since).then_some(asked)
+    }
+
+    #[test]
+    fn a_refused_search_is_logged_once_per_park() {
+        // Review round 6, F4: a private torrent refuses every search, one
+        // every MIN_SEARCH_INTERVAL for as long as playback is stuck.
+        let mut park = Park::new(10, Instant::now());
+        assert!(park.first_refusal());
+        assert!(!park.first_refusal(), "the same park");
+        assert!(Park::new(10, Instant::now()).first_refusal(), "the next park");
     }
 
     #[test]
