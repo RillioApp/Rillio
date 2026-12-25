@@ -490,6 +490,11 @@ function ShellVideo(options) {
             case 'playbackSpeed': {
                 if (stream !== null && propValue !== null && isFinite(propValue)) {
                     drive('mpv-set-prop', ['speed', propValue]);
+                } else {
+                    // Set too early (every load starts at 1x) or not a speed:
+                    // said out loud, a remembered speed was once lost here.
+                    // eslint-disable-next-line no-console
+                    console.warn('ShellVideo: playback speed ' + String(propValue) + ' dropped, ' + (stream === null ? 'no file is open' : 'not a number'));
                 }
                 break;
             }

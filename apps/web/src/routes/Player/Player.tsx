@@ -44,6 +44,7 @@ import useRoomBesideDrawer from './PromptStack/useRoomBesideDrawer';
 import { pickAudioTrack } from './smartTracks';
 import { playerAudioLanguages, readTitleOriginal } from 'rillio/common/wantedStreamAudio';
 import useVideo from './useVideo';
+import usePlaybackSpeed from './usePlaybackSpeed';
 import useSubtitles from './useSubtitles';
 import useTimelineChapters from './timelineChapters';
 import useVideoSnapshotBackdrop from './useVideoSnapshotBackdrop';
@@ -324,7 +325,6 @@ const Player = () => {
     const VIDEO_SCALES = ['contain', 'cover', 'fill'];
     const VIDEO_SCALE_LABELS: Record<string, string> = { contain: t('PLAYER_SCALE_FIT'), cover: t('PLAYER_SCALE_CROP'), fill: t('PLAYER_SCALE_STRETCH') };
 
-    const playbackSpeed = React.useRef(video.state.playbackSpeed || 1);
     const pressTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
     const longPress = React.useRef(false);
     // Intended paused state, so two fast clicks (a double-click) toggle
@@ -436,33 +436,7 @@ const Player = () => {
         seek(time, video.state.duration, video.state.manifest?.name);
     }, [video.state.duration, video.state.manifest]);
 
-    // `skipUpdate` is the hold-to-2x boost: played, never remembered. A real
-    // choice is saved in the stream state, which the core carries to every
-    // later episode of the series (StreamsItem::adjusted_state).
-    const onPlaybackSpeedChanged = React.useCallback((rate: number, skipUpdate?: boolean) => {
-        video.setPlaybackSpeed(rate);
-
-        if (skipUpdate) return;
-
-        if (rate !== playbackSpeed.current) {
-            streamStateChanged({ playbackSpeed: rate });
-        }
-        playbackSpeed.current = rate;
-    }, [streamStateChanged]);
-
-    // The remembered speed, applied once the stream is loaded (a load starts
-    // at 1x, see ShellVideo unload).
-    const storedSpeed = player.streamState?.playbackSpeed;
-    React.useEffect(() => {
-        if (video.state.stream === null) {
-            return;
-        }
-        const rate = typeof storedSpeed === 'number' ? storedSpeed : 1;
-        playbackSpeed.current = rate;
-        if (rate !== 1) {
-            video.setPlaybackSpeed(rate);
-        }
-    }, [storedSpeed, video.state.stream]);
+    const { playbackSpeed, onPlaybackSpeedChanged } = usePlaybackSpeed(video, player.streamState?.playbackSpeed, streamStateChanged);
 
     const onVideoScaleChanged = React.useCallback(() => {
         const currentScale = video.state.videoScale || 'contain';

@@ -54,8 +54,9 @@ pub fn update_streams<E: Env + 'static>(
                 _ => streams.items.get(&key),
             };
             let last_stream_state = last_stream_item.and_then(|item| item.adjusted_state(stream));
-            // The subtitle and audio choices follow the series' NEWEST choice,
-            // not the nearest episode's (see StreamsBucket::series_choices).
+            // The subtitle, audio and speed choices follow the series' NEWEST
+            // choice, not the nearest episode's (see
+            // StreamsBucket::series_choices).
             let last_stream_state = streams.series_choices(meta_id).apply(last_stream_state);
 
             let streams_item = StreamsItem {
@@ -139,4 +140,110 @@ fn push_streams_to_storage<E: Env + 'static>(streams: &StreamsBucket) -> Effect 
             .boxed_env(),
     )
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::addon::{ResourcePath, ResourceRequest};
+    use crate::types::resource::{
+        MetaItem, MetaItemPreview, Stream, StreamBehaviorHints, StreamSource, Video,
+    };
+    use crate::types::streams::StreamItemState;
+    use crate::unit_tests::TestEnv;
+    use chrono::Duration;
+
+    const EPISODES: [&str; 2] = ["tt1:1:1", "tt1:1:2"];
+
+    fn stream_of(video_id: &str) -> Stream {
+        Stream {
+            source: StreamSource::Url {
+                url: format!("https://example.com/{video_id}.mkv")
+                    .parse()
+                    .unwrap(),
+            },
+            name: None,
+            description: None,
+            thumbnail: None,
+            subtitles: vec![],
+            behavior_hints: StreamBehaviorHints::default(),
+        }
+    }
+
+    fn request(resource: &str, id: &str) -> ResourceRequest {
+        ResourceRequest::new(
+            "https://addon.example/manifest.json".parse().unwrap(),
+            ResourcePath::without_extra(resource, "series", id),
+        )
+    }
+
+    fn stream_loaded(video_id: &str) -> Msg {
+        Msg::Internal(Internal::StreamLoaded {
+            stream: stream_of(video_id),
+            stream_request: Some(request("stream", video_id)),
+            meta_item: ResourceLoadable {
+                request: request("meta", "tt1"),
+                content: Some(Loadable::Ready(MetaItem {
+                    preview: MetaItemPreview {
+                        id: "tt1".to_owned(),
+                        ..Default::default()
+                    },
+                    videos: EPISODES
+                        .iter()
+                        .map(|id| Video {
+                            id: id.to_string(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                })),
+            },
+        })
+    }
+
+    #[test]
+    fn stream_loaded_gives_an_episode_opened_before_the_series_newest_speed() {
+        let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+        let item = |video_id: &str, minutes_ago: i64, state: Option<StreamItemState>| {
+            (
+                StreamsItemKey {
+                    meta_id: "tt1".to_owned(),
+                    video_id: video_id.to_owned(),
+                },
+                StreamsItem {
+                    stream: stream_of(video_id),
+                    r#type: "series".to_owned(),
+                    meta_id: "tt1".to_owned(),
+                    video_id: video_id.to_owned(),
+                    meta_transport_url: request("meta", "tt1").base,
+                    stream_transport_url: request("stream", video_id).base,
+                    state,
+                    mtime: TestEnv::now() - Duration::minutes(minutes_ago),
+                },
+            )
+        };
+        let mut streams = StreamsBucket {
+            uid: None,
+            items: [
+                item(EPISODES[1], 9, None),
+                item(
+                    EPISODES[0],
+                    1,
+                    Some(StreamItemState {
+                        playback_speed: Some(1.5),
+                        ..Default::default()
+                    }),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let _ =
+            update_streams::<TestEnv>(&mut streams, &CtxStatus::Ready, &stream_loaded(EPISODES[1]));
+        let (key, _) = item(EPISODES[1], 0, None);
+        let speed = streams.items[&key]
+            .state
+            .as_ref()
+            .and_then(|state| state.playback_speed);
+        assert_eq!(speed, Some(1.5));
+    }
 }

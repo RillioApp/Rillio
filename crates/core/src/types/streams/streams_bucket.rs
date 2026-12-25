@@ -97,8 +97,9 @@ impl StreamsBucket {
             .max_by_key(|item| item.mtime)
     }
 
-    /// The viewer's newest explicit subtitle and audio choices anywhere in a
-    /// series, each from the most recently modified item that carries one.
+    /// The viewer's newest explicit subtitle, audio and playback speed choices
+    /// anywhere in a series, each from the most recently modified item that
+    /// carries one (going back to 1x is saved as a speed of 1, a choice too).
     ///
     /// The choices are series-level, so they cannot come from
     /// [`Self::last_stream_item`] alone: that prefers the episode's OWN older
@@ -121,6 +122,8 @@ impl StreamsBucket {
                 .and_then(|state| state.subtitle_choice.clone()),
             audio_language: newest(|state| state.audio_language.is_some())
                 .and_then(|state| state.audio_language.clone()),
+            playback_speed: newest(|state| state.playback_speed.is_some())
+                .and_then(|state| state.playback_speed),
         }
     }
 
@@ -167,6 +170,7 @@ impl StreamsBucket {
 pub struct SeriesChoices {
     pub subtitle: Option<SubtitleChoice>,
     pub audio_language: Option<String>,
+    pub playback_speed: Option<f32>,
 }
 
 impl SeriesChoices {
@@ -176,7 +180,7 @@ impl SeriesChoices {
     /// under the older choice and would otherwise outrank the new one (the
     /// web player applies a saved track id before the series choice).
     pub fn apply(self, state: Option<StreamItemState>) -> Option<StreamItemState> {
-        if self.subtitle.is_none() && self.audio_language.is_none() {
+        if self == Self::default() {
             return state;
         }
         let mut state = state.unwrap_or_default();
@@ -188,6 +192,7 @@ impl SeriesChoices {
             state.audio_language = self.audio_language;
             state.audio_track = None;
         }
+        state.playback_speed = self.playback_speed.or(state.playback_speed);
         Some(state)
     }
 }
@@ -311,6 +316,65 @@ mod tests {
         // Untouched: the audio choice is still the newest one, and the rest.
         assert_eq!(state.audio_language, Some("jpn".to_owned()));
         assert_eq!(state.playback_speed, Some(1.25));
+    }
+
+    fn at_speed(playback_speed: f32) -> Option<StreamItemState> {
+        Some(StreamItemState {
+            playback_speed: Some(playback_speed),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn series_choices_give_the_newest_speed_over_an_episodes_own_empty_item() {
+        // Episode 2 was opened first (no choice), then 1.5x was picked on
+        // episode 1: episode 2 plays at 1.5x.
+        let bucket = StreamsBucket {
+            uid: None,
+            items: [item("tt1:1:2", 0, None), item("tt1:1:1", 5, at_speed(1.5))]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(bucket.series_choices("tt1").apply(None), at_speed(1.5));
+    }
+
+    #[test]
+    fn series_choices_give_a_newer_normal_speed_over_an_older_one() {
+        // Back to 1x is a choice, not the absence of one.
+        let bucket = StreamsBucket {
+            uid: None,
+            items: [
+                item("tt1:1:1", 0, at_speed(1.5)),
+                item("tt1:1:2", 5, at_speed(1.0)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(
+            bucket.series_choices("tt1").apply(at_speed(1.5)),
+            at_speed(1.0)
+        );
+    }
+
+    #[test]
+    fn series_choices_without_a_speed_leave_the_speed_alone() {
+        let bucket = StreamsBucket {
+            uid: None,
+            items: [item(
+                "tt1:1:1",
+                0,
+                Some(StreamItemState {
+                    subtitle_choice: Some(SubtitleChoice::Off),
+                    ..Default::default()
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let choices = bucket.series_choices("tt1");
+        let state = choices.clone().apply(at_speed(1.25)).unwrap();
+        assert_eq!(state.playback_speed, Some(1.25));
+        assert_eq!(choices.apply(None).unwrap().playback_speed, None);
     }
 
     #[test]
