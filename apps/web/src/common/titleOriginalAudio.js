@@ -11,7 +11,9 @@
 // So a decision counts only over a video's full set (sampleSize: every
 // addon in, no addon filter). It is made for the video whose streams page
 // was open, the one played next, so the latest video's full set decides:
-// another episode's replaces it. Within one video a decision over fewer
+// another episode's replaces it, unless an addon failed there and the
+// stored one was made with every addon answering (`complete`): a few
+// leftover streams are not the full set. Within one video a decision over fewer
 // streams (an addon that failed this time) never replaces, nor forgets, one
 // over more; a decision under other rules (streamAudio.TITLE_ORIGINAL_RULES)
 // gives way to any. "No original" is a decision too, kept the same way.
@@ -38,7 +40,7 @@ const fail = (why, newer = false) => {
     throw error;
 };
 
-/** The stored titles, { metaId: { lang, n, video, rules, at } }; {} when nothing is stored. Throws on anything else. */
+/** The stored titles, { metaId: { lang, n, video, rules, complete, at } }; {} when nothing is stored. Throws on anything else. */
 const readTitleOriginals = (raw) => {
     if (raw === null || raw === undefined) return {};
     let parsed;
@@ -58,6 +60,7 @@ const readTitleOriginals = (raw) => {
             Number.isInteger(entry.n) && entry.n > 0 &&
             typeof entry.video === 'string' &&
             Number.isInteger(entry.rules) &&
+            typeof entry.complete === 'boolean' &&
             typeof entry.at === 'number' && Number.isFinite(entry.at);
         if (!valid) fail(`malformed entry for ${metaId}: ${JSON.stringify(entry)}`);
     }
@@ -65,18 +68,20 @@ const readTitleOriginals = (raw) => {
 };
 
 // Whether `decision` replaces the stored one (see the header).
-const replaces = (stored, decision) => stored === undefined || stored.video !== decision.video ||
-    stored.rules !== decision.rules || decision.n >= stored.n;
+// An addon that always fails makes every decision incomplete, so those
+// replace each other as complete ones do.
+const replaces = (stored, decision) => stored === undefined || stored.rules !== decision.rules ||
+    decision.n >= stored.n || (stored.video !== decision.video && (decision.complete || !stored.complete));
 
 /**
  * The titles with `metaId`'s `decision` ({ lang (null: no original), n
- * streams, video, rules }) at `now`, unless the stored one stands (its
+ * streams, video, rules, complete (no addon failed) }) at `now`, unless the stored one stands (its
  * recency refreshed then); at most MAX_TITLES.
  */
 const withTitleOriginal = (titles, metaId, decision, now) => {
     const stored = titles[metaId];
-    const { lang, n, video, rules } = replaces(stored, decision) ? decision : stored;
-    const next = { ...titles, [metaId]: { lang, n, video, rules, at: now } };
+    const { lang, n, video, rules, complete } = replaces(stored, decision) ? decision : stored;
+    const next = { ...titles, [metaId]: { lang, n, video, rules, complete, at: now } };
     const ids = Object.keys(next);
     if (ids.length > MAX_TITLES) {
         ids.sort((a, b) => next[a].at - next[b].at)
@@ -94,6 +99,14 @@ const writeTitleOriginals = (titles) => JSON.stringify({ version: VERSION, title
  */
 const sampleSize = ({ streams, addonsLoading, allAddons }) =>
     (addonsLoading === 0 && allAddons && streams.length > 0 ? streams.length : null);
+
+/**
+ * How many of the meta details' stream addons failed. The core says Err for
+ * an addon that answered with no streams too (ResourceError::EmptyContent):
+ * that one answered.
+ */
+const failedAddons = (streams) => streams.filter(({ content }) =>
+    content.type === 'Err' && content.content?.type !== 'EmptyContent').length;
 
 /**
  * The store over its storage: `load()` the raw text or null, `save(raw)`
@@ -133,4 +146,4 @@ const createTitleOriginals = ({ load, save, report, now }) => {
     };
 };
 
-module.exports = { TITLE_ORIGINAL_KEY, readTitleOriginals, withTitleOriginal, writeTitleOriginals, sampleSize, createTitleOriginals, MAX_TITLES, VERSION };
+module.exports = { TITLE_ORIGINAL_KEY, readTitleOriginals, withTitleOriginal, writeTitleOriginals, sampleSize, failedAddons, createTitleOriginals, MAX_TITLES, VERSION };

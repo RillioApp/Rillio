@@ -27,6 +27,7 @@ import HeroMedia from './HeroMedia';
 import SimilarRow from './SimilarRow';
 import EpisodeArrows from './EpisodeArrows';
 import useMetaDetails from './useMetaDetails';
+import { useSettledSeriesAudioPick } from 'rillio/common/wantedStreamAudio';
 import useSeason from './useSeason';
 import useMetaExtensionTabs from './useMetaExtensionTabs';
 
@@ -57,6 +58,7 @@ const MetaDetails = () => {
         videoId
     }), [type, id, videoId]);
     const metaDetails = useMetaDetails(urlParams);
+    useSettledSeriesAudioPick();
     const [season, setSeason] = useSeason(urlParams);
     const [tabs, metaExtension, clearMetaExtension] = useMetaExtensionTabs(metaDetails.metaExtensions);
     const [metaPath, streamPath] = React.useMemo(() => {

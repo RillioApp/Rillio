@@ -13,8 +13,10 @@
 // title, for the player (common/titleOriginalAudio).
 
 import React from 'react';
+import { useCore } from 'rillio/core';
 import * as languages from './languages';
 import { getItem, setItem } from './profileStorage';
+import { useRouteOnTop } from './useRouteFocused';
 
 export type AudioWant = { lang: string | null, original: boolean };
 export type AudioContext = AudioWant & { titleNames: string[], anime: boolean, torrentAudio: Record<string, (string | null)[][]> };
@@ -34,18 +36,21 @@ const streamAudio = require('./streamAudio') as {
 };
 const titleOriginalAudio = require('./titleOriginalAudio') as {
     TITLE_ORIGINAL_KEY: string,
+    failedAddons: (streams: any[]) => number,
     sampleSize: (input: { streams: any[], addonsLoading: number, allAddons: boolean }) => number | null,
     createTitleOriginals: (storage: {
         load: () => string | null, save: (raw: string) => void,
         report: (message: string, error: unknown) => void, now: () => number,
     }) => {
         read: (metaId: string) => string | null,
-        remember: (metaId: string, decision: { lang: string | null, n: number, video: string, rules: number }) => void,
+        remember: (metaId: string, decision: { lang: string | null, n: number, video: string, rules: number, complete: boolean }) => void,
     },
 };
 const { seriesAudioPicks } = require('./seriesAudioPick') as {
     seriesAudioPicks: {
         pick: (metaId: string, from: string | null, lang: string) => void,
+        clear: () => void,
+        settle: (read: () => Promise<unknown>) => Promise<void>,
         effective: (metaId: string | null, modelValue: string | null) => string | null,
         subscribe: (listener: () => void) => () => void,
         snapshot: () => unknown,
@@ -74,8 +79,24 @@ export const useSeriesAudioLanguage = (metaId: string | null, modelValue: string
 
 export const pickSeriesAudioLanguage = (metaId: string, from: string | null, lang: string) => seriesAudioPicks.pick(metaId, from, lang);
 
+// For the meta details page, after its useMetaDetails: ends the pick when
+// the page comes back on top (it stays mounted under the player, where the
+// language may have been switched) and when it goes away. useModelState
+// re-reads the model on coming back; this read is asked after that one and
+// answered after it, so the page never shows the old value in between.
+export const useSettledSeriesAudioPick = (): void => {
+    const core = useCore();
+    const onTop = useRouteOnTop();
+    React.useEffect(() => {
+        if (!onTop) return;
+        seriesAudioPicks.settle(() => core.transport.getState('meta_details'))
+            .catch((error) => console.error('seriesAudioPick: the meta details could not be read again', error));
+    }, [onTop]);
+    React.useEffect(() => () => seriesAudioPicks.clear(), []);
+};
+
 const { TITLE_ORIGINAL_KEY } = titleOriginalAudio;
-export const { sampleSize: titleOriginalSample } = titleOriginalAudio;
+export const { sampleSize: titleOriginalSample, failedAddons } = titleOriginalAudio;
 
 // The active profile's store; an unreadable one is said in the console once.
 const titleOriginals = titleOriginalAudio.createTitleOriginals({
@@ -92,6 +113,7 @@ export const readTitleOriginal = (metaId: string | null): string | null =>
     (metaId === null ? null : titleOriginals.read(metaId));
 
 // Remember what the ranking decided (null: no original) over the `n`
-// streams of `video` (titleOriginalSample), under the current rules.
-export const rememberTitleOriginal = (metaId: string, lang: string | null, n: number, video: string): void =>
-    titleOriginals.remember(metaId, { lang, n, video, rules: streamAudio.TITLE_ORIGINAL_RULES });
+// streams of `video` (titleOriginalSample), under the current rules;
+// `complete`: no addon failed (failedAddons).
+export const rememberTitleOriginal = (metaId: string, lang: string | null, n: number, video: string, complete: boolean): void =>
+    titleOriginals.remember(metaId, { lang, n, video, rules: streamAudio.TITLE_ORIGINAL_RULES, complete });

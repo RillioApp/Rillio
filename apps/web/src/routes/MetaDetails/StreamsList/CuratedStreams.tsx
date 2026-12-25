@@ -447,11 +447,13 @@ const useAutoPick = (autoPick: AutoPick | null, stream: any | null) => {
     }, [autoPick, bestKey, recheck]);
 };
 
-const CuratedStreams = ({ streams, addonsLoading, allAddons, metaId = null, videoId = null, titleName = null, episodeName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
+const CuratedStreams = ({ streams, addonsLoading, addonsFailed, allAddons, metaId = null, videoId = null, titleName = null, episodeName = null, seriesAudioLanguage = null, leading, watching = null, autoPick = null, autoPickPreset, cached = [] }: {
     streams: any[];
     // How many addons are still loading, and whether `streams` is every
     // addon's (no addon filter): whether these are the title's full set.
     addonsLoading: number;
+    // How many addons failed (an answer without streams is no failure).
+    addonsFailed: number;
     allAddons: boolean;
     // The title: its id (an anime catalog's says the audio is Japanese), its
     // name and the episode's (their words in a release name are not language
@@ -503,7 +505,7 @@ const CuratedStreams = ({ streams, addonsLoading, allAddons, metaId = null, vide
     // SetSeriesAudioLanguage); the meta details model is not re-read when
     // the core's streams change, so the pick also stands on the page (the
     // one store the episode list's Preload reads too), for this title,
-    // until the model brings a new one.
+    // until the model is read again (useSettledSeriesAudioPick).
     const seriesLanguage = useSeriesAudioLanguage(metaId, seriesAudioLanguage);
     const want = React.useMemo(
         () => wantedStreamAudio(profile.settings, seriesLanguage),
@@ -620,8 +622,8 @@ const CuratedStreams = ({ streams, addonsLoading, allAddons, metaId = null, vide
     const sample = titleOriginalSample({ streams, addonsLoading, allAddons });
     const decidedFor = videoId ?? metaId;
     React.useEffect(() => {
-        if (metaId !== null && decidedFor !== null && sample !== null) rememberTitleOriginal(metaId, titleOriginal, sample, decidedFor);
-    }, [metaId, decidedFor, titleOriginal, sample]);
+        if (metaId !== null && decidedFor !== null && sample !== null) rememberTitleOriginal(metaId, titleOriginal, sample, decidedFor, addonsFailed === 0);
+    }, [metaId, decidedFor, titleOriginal, sample, addonsFailed]);
 
     const curated = React.useMemo(() => curateStreams(streams, audio, colourOf, watching), [streams, audio, colourOf, watching]);
     const rec = React.useMemo(() => recommendStream(curated, preset, screen, audio, onDevice), [curated, preset, screen, audio, onDevice]);

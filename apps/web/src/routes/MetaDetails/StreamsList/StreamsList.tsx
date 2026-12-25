@@ -25,6 +25,7 @@ import { Button } from 'rillio/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from 'rillio/components/ui/select';
 import { cn } from 'rillio/components/ui/cn';
 import CuratedStreams, { type AutoPick } from './CuratedStreams';
+import { failedAddons } from 'rillio/common/wantedStreamAudio';
 import CachedStreams from './CachedStreams';
 import useCachedStreams from './useCachedStreams';
 import StreamPlaceholder from './StreamPlaceholder';
@@ -119,6 +120,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, series
     const countLoadingAddons = React.useMemo(() => {
         return props.streams.filter((stream) => stream.content.type === 'Loading').length;
     }, [props.streams]);
+    const countFailedAddons = React.useMemo(() => failedAddons(props.streams), [props.streams]);
     const streamsByAddon = React.useMemo(() => {
         return props.streams
             .filter((streams) => streams.content.type === 'Ready')
@@ -339,6 +341,7 @@ const StreamsList = ({ className, video, type, metaId, videoId, metaName, series
                                     <CuratedStreams
                                         streams={filteredStreams}
                                         addonsLoading={countLoadingAddons}
+                                        addonsFailed={countFailedAddons}
                                         allAddons={selectedAddon === ALL_ADDONS_KEY}
                                         metaId={metaId ?? null}
                                         videoId={videoId ?? null}

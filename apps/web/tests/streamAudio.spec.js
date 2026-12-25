@@ -272,7 +272,7 @@ describe('review: the remembered original language per title (finding 4)', () =>
     });
     test('a written title reads back; null (no original) is a decision too', () => {
         const { readTitleOriginals, withTitleOriginal, writeTitleOriginals } = memory();
-        const jpn = { lang: 'jpn', n: 20, video: 'v1', rules: 1 };
+        const jpn = { lang: 'jpn', n: 20, video: 'v1', rules: 1, complete: true };
         const one = withTitleOriginal({}, 'tt123', jpn, 5);
         expect(readTitleOriginals(writeTitleOriginals(one))).toEqual({ tt123: { ...jpn, at: 5 } });
         expect(withTitleOriginal(one, 'tt123', { ...jpn, lang: null }, 6)).toEqual({ tt123: { ...jpn, lang: null, at: 6 } });
@@ -280,16 +280,17 @@ describe('review: the remembered original language per title (finding 4)', () =>
     test('bounded: the oldest title goes first', () => {
         const { withTitleOriginal, MAX_TITLES } = memory();
         let titles = {};
-        for (let i = 0; i < MAX_TITLES + 3; i++) titles = withTitleOriginal(titles, `tt${i}`, { lang: 'jpn', n: 1, video: 'v', rules: 1 }, i);
+        for (let i = 0; i < MAX_TITLES + 3; i++) titles = withTitleOriginal(titles, `tt${i}`, { lang: 'jpn', n: 1, video: 'v', rules: 1, complete: true }, i);
         expect(Object.keys(titles)).toHaveLength(MAX_TITLES);
         expect(titles.tt0).toBeUndefined();
-        expect(titles[`tt${MAX_TITLES + 2}`]).toEqual({ lang: 'jpn', n: 1, video: 'v', rules: 1, at: MAX_TITLES + 2 });
+        expect(titles[`tt${MAX_TITLES + 2}`]).toEqual({ lang: 'jpn', n: 1, video: 'v', rules: 1, complete: true, at: MAX_TITLES + 2 });
     });
     test.each([
         ['not json'], ['[]'], ['{"version":2,"titles":{}}'],
         ['{"version":1,"titles":{"tt1":{"lang":3,"n":1,"video":"v","rules":1,"at":1}}}'],
         ['{"version":1,"titles":{"tt1":{"lang":"jpn","at":1}}}'],
-        ['{"version":1,"titles":{"tt1":{"lang":"jpn","n":1,"rules":1,"at":1}}}'],
+        ['{"version":1,"titles":{"tt1":{"lang":"jpn","n":1,"rules":1,"complete":true,"at":1}}}'],
+        ['{"version":1,"titles":{"tt1":{"lang":"jpn","n":1,"video":"v","rules":1,"at":1}}}'],
     ])('%s fails loud', (raw) => {
         expect(() => memory().readTitleOriginals(raw)).toThrow(/titleOriginalAudio/);
     });
@@ -308,7 +309,7 @@ describe('review 2: the remembered original language per title, as a store', () 
         return { box, titles };
     };
     // A decision over `n` streams of one video, under the deciding rules' version.
-    const decided = (lang, n, video = 'tt1:1:1', rules = 1) => ({ lang, n, video, rules });
+    const decided = (lang, n, video = 'tt1:1:1', rules = 1) => ({ lang, n, video, rules, complete: true });
     test('what the full set decided reads back for the player', () => {
         const { titles } = store();
         titles.remember('tt1', decided('jpn', 40));
@@ -343,7 +344,7 @@ describe('review 2: the remembered original language per title, as a store', () 
         titles.remember('tt1', decided('jpn', 10));
         expect(titles.read('tt1')).toBe('jpn');
         expect(box.reports).toHaveLength(1);
-        expect(JSON.parse(box.raw).titles).toEqual({ tt1: { lang: 'jpn', n: 10, video: 'tt1:1:1', rules: 1, at: expect.any(Number) } });
+        expect(JSON.parse(box.raw).titles).toEqual({ tt1: { lang: 'jpn', n: 10, video: 'tt1:1:1', rules: 1, complete: true, at: expect.any(Number) } });
     });
     test('F: a newer build\'s store is reported once and left for that build', () => {
         const newer = '{"version":99,"titles":{}}';
@@ -363,7 +364,7 @@ describe('review 2: the remembered original language per title, as a store', () 
 
 // The third review (findings N2, N3, N6 and F's recency).
 describe('review 3: the title store never breaks the page, and follows the video played', () => {
-    const decided = (lang, n, video, rules = 1) => ({ lang, n, video, rules });
+    const decided = (lang, n, video, rules = 1, complete = true) => ({ lang, n, video, rules, complete });
     const store = ({ raw = null, save } = {}) => {
         const box = { raw, reports: [], at: 0 };
         const titles = require('../src/common/titleOriginalAudio').createTitleOriginals({
@@ -407,6 +408,53 @@ describe('review 3: the title store never breaks the page, and follows the video
         expect(entry).toMatchObject({ lang: 'jpn', n: 40 });
         expect(entry.at).toBeGreaterThan(first);
     });
+    test('R4-5: with an addon failed, the leftover streams of another video do not replace a complete decision', () => {
+        const { titles } = store();
+        titles.remember('tt1', decided('jpn', 40, 'tt1:1:1'));
+        titles.remember('tt1', decided(null, 4, 'tt1:1:5', 1, false));
+        expect(titles.read('tt1')).toBe('jpn');
+        // Every addon answered: that video's set decides again.
+        titles.remember('tt1', decided(null, 30, 'tt1:1:5'));
+        expect(titles.read('tt1')).toBeNull();
+    });
+    test('R4-5: an addon that always fails does not freeze the first decision', () => {
+        const { titles } = store();
+        titles.remember('tt1', decided(null, 120, 'tt1:1:1', 1, false));
+        titles.remember('tt1', decided('jpn', 40, 'tt1:1:5', 1, false));
+        expect(titles.read('tt1')).toBe('jpn');
+    });
+    test('R4-5: an addon with no streams for the video answered; one that errored did not', () => {
+        const { failedAddons } = require('../src/common/titleOriginalAudio');
+        const err = (content) => ({ content: { type: 'Err', content } });
+        const ready = { content: { type: 'Ready', content: [] } };
+        expect(failedAddons([ready, { content: { type: 'Loading' } }, err({ type: 'EmptyContent' })])).toBe(0);
+        expect(failedAddons([ready, err({ type: 'EmptyContent' }), err({ type: 'Env', content: { code: 1, message: 'Failed to fetch' } }), err({ type: 'UnexpectedResponse', content: 'x' })])).toBe(2);
+    });
+});
+
+describe('review 4 R4-4: an unmarked western release with subtitles in the wanted language is a maybe', () => {
+    const western = (lang) => audioContext({ want: want(lang), metaId: 'tt9', titleName: 'Movie' });
+    const anime = (lang) => audioContext({ want: want(lang), metaId: 'kitsu:1', titleName: 'Frieren' });
+    test('English.Subs: 1 for English, below an unmarked release, above a named other language', () => {
+        expect(level(torrentio('Movie.2023.1080p.BluRay.English.Subs'), western('eng'))).toBe(1);
+        expect(level(torrentio('Movie.2023.1080p.WEB'), western('eng'))).toBe(2);
+        expect(level(torrentio('Movie.2023.iTA.1080p.English.Subs'), western('eng'))).toBe(0);
+    });
+    test('still a no: subtitles in a language the release is not presumed to speak, and English subtitles on anime', () => {
+        expect(level(torrentio('Movie.2023.1080p.SUB.ITA'), western('ita'))).toBe(0);
+        expect(level(torrentio('Movie.2023.VOSTFR.1080p'), western('fra'))).toBe(0);
+        expect(level(torrentio('Frieren S01E05 1080p English Subs'), anime('eng'))).toBe(0);
+    });
+});
+
+describe('review 4 R4-1: an anime release with a long subtitle list is not a dub', () => {
+    test('the Erai-raws list: a match for Original, a no for an Italian viewer', () => {
+        const erai = torrentio('[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]', { provider: 'NyaaSi' });
+        const ctx = (lang) => audioContext({ want: want(lang), metaId: 'kitsu:1', titleName: 'Frieren' });
+        expect(level(erai, ctx(ORIGINAL))).toBe(2);
+        expect(level(erai, ctx('jpn'))).toBe(2);
+        expect(level(erai, ctx('ita'))).toBe(0);
+    });
 });
 
 describe('review 3 N6: a multi-audio release with subtitles in the wanted language is a maybe', () => {
@@ -430,6 +478,42 @@ describe('review: one picked series language for the whole page (finding 9)', ()
         // Another title, or a model that brought a newer value: the pick is not theirs.
         expect(picks.effective('tt2', 'jpn')).toBe('jpn');
         expect(picks.effective('tt1', 'ita')).toBe('ita');
+    });
+    test('R4-2: back from the player, the re-read model decides, also when it says what it said before the pick', async () => {
+        const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+        // jpn remembered, English picked on the page; the player's switch
+        // back to Japanese makes the model say jpn again.
+        picks.pick('tt1', 'jpn', 'eng');
+        let answer;
+        const settled = picks.settle(() => new Promise((resolve) => { answer = resolve; }));
+        // Until the model is read again the page keeps the pick (no flash).
+        expect(picks.effective('tt1', 'jpn')).toBe('eng');
+        const heard = [];
+        picks.subscribe(() => heard.push(picks.effective('tt1', 'jpn')));
+        answer();
+        await settled;
+        expect(heard).toEqual(['jpn']);
+        expect(picks.effective('tt1', 'jpn')).toBe('jpn');
+    });
+    test('R4-2: a pick made while the model is being read is newer, and stays', async () => {
+        const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+        picks.pick('tt1', 'jpn', 'eng');
+        await picks.settle(async () => { picks.pick('tt1', 'jpn', 'ita'); });
+        expect(picks.effective('tt1', 'jpn')).toBe('ita');
+    });
+    test('R4-2: nothing picked reads nothing; leaving the page drops the pick', async () => {
+        const picks = require('../src/common/seriesAudioPick').createSeriesAudioPicks();
+        const read = jest.fn(async () => {});
+        await picks.settle(read);
+        expect(read).not.toHaveBeenCalled();
+        picks.pick('tt1', 'jpn', 'eng');
+        picks.clear();
+        expect(picks.effective('tt1', 'jpn')).toBe('jpn');
+    });
+    test('R4-2: the details page settles the pick', () => {
+        const source = require('fs').readFileSync(require('path').join(__dirname, '../src/routes/MetaDetails/MetaDetails.tsx'), 'utf8');
+        // After useMetaDetails: its own re-read on coming back is asked first.
+        expect(source).toMatch(/useMetaDetails\(urlParams\);[\s\S]*useSettledSeriesAudioPick\(/);
     });
     test('the streams page and the episode list both read it', () => {
         const fs = require('fs');

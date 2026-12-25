@@ -38,10 +38,13 @@
 //                to carry it (the ranking's "in the wanted language");
 //   1 maybe:     no preference, MULTi without the language listed, an
 //                unmarked release presumed to carry another language, a
-//                file whose untagged track might be it, or (Original, the
-//                original language unknown) a MULTi or Dual Audio release;
-//   0 no:        confirmed or named other languages only, a subtitle-only
-//                mention of the language, an explicit dub in Original mode.
+//                file whose untagged track might be it, a western release
+//                that names only its subtitles, in the language it is
+//                presumed to speak, or (Original, the original language
+//                unknown) a MULTi or Dual Audio release;
+//   0 no:        confirmed or named other languages only, any other
+//                subtitle-only mention of the language, an explicit dub in
+//                Original mode.
 
 const langs = require('langs');
 const { parseReleaseAudio, titleNames } = require('./releaseAudio');
@@ -221,7 +224,10 @@ const audioLevel = (audio, ctx) => {
     // Several audio languages, not all listed: a maybe, whatever its
     // subtitles ("Multi Audio Eng Sub" may well carry English audio too).
     if (audio.multi) return 1;
-    if (audio.subs.has(target)) return 0;
+    // Subtitles in the language. A western release that names no audio is
+    // presumed to speak it all the same ("BluRay.English.Subs" is as often
+    // an English film as a foreign one): a maybe. Anywhere else it is a no.
+    if (audio.subs.has(target)) return unmarked(audio) && audio.originalLang === null && audio.presumed === target ? 1 : 0;
     if (unmarked(audio)) return audio.presumed === target ? MATCH : 1;
     return 0;
 };
