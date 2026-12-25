@@ -39,8 +39,9 @@
 //   1 maybe:     no preference, MULTi without the language listed, an
 //                unmarked release presumed to carry another language, a
 //                file whose untagged track might be it, a release that
-//                names no audio but English subtitles (for English), or (Original, the original language
-//                unknown) a MULTi or Dual Audio release;
+//                names no audio but English subtitles (for English), or
+//                (Original, the original language unknown) a MULTi or Dual
+//                Audio release;
 //   0 no:        confirmed or named other languages only, any other
 //                subtitle-only mention of the language, an explicit dub in
 //                Original mode.
@@ -182,7 +183,7 @@ const confirmedAudio = (stream, remembered, torrentAudio) => {
  * unmarked release is presumed to carry (`presumed`).
  */
 const streamAudio = (stream, remembered, ctx) => {
-    const release = parseReleaseAudio(stream, ctx.titleNames);
+    const release = parseReleaseAudio(stream, ctx.titleNames, ctx.anime);
     const originalLang = ctx.anime || release.anime ? 'jpn' : null;
     return {
         ...release,

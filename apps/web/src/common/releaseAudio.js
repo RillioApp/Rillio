@@ -10,10 +10,12 @@
 // Plain CommonJS (jest requires it directly: tests/releaseAudio.spec.js).
 //
 // The rules, each from how release names are written:
-// - A flag emoji is an audio language, except on an addon's language line
-//   that says nothing but subtitles ("Multi Subs / <flags>"): those are
-//   subtitle languages (isSubtitleFlagLine). Torrentio builds the line
-//   from the languages it detects in the name.
+// - A flag emoji is an audio language. On an addon's language line that
+//   says nothing but subtitles ("Multi Subs / <flags>") it is a subtitle
+//   language when the name lists it as one or the release is anime (the
+//   original audio, many subtitles). Otherwise it stays audio: Torrentio
+//   builds the line from the languages it detects in the name, and the
+//   flag may be all that is left of a tag not read here ("HUN", "PL").
 // - Language words (ITALIAN, FRENCH, Hindi) count in any case; three-letter
 //   codes (ITA, iTA, GER, ENG) with a capital in them, and lowercase only
 //   the ones that are no word ("ukr", "rus"), so prose words ("por", "spa")
@@ -116,13 +118,15 @@ const SUBTITLE_LIST_CODES = {
 };
 // What a release writes after a language to say which kind of it: "POR-BR",
 // "SPA-LA", "SPA-419", "Spanish (Latin America)", "Chinese Simplified". Part
-// of the language before it (joinRegions). The two-letter ones only with a
-// capital ("la", "es" and "us" are words).
-const REGIONS = new Set([
-    'br', 'la', 'pt', 'eu', 'us', 'gb', 'uk', 'es', 'mx', 'ar', 'ca', 'cn', 'tw', 'hk', 'sg',
-    '419', 'latam', 'latin', 'america', 'american', 'brazil', 'brasil', 'portugal', 'spain',
-    'european', 'hans', 'hant', 'simplified', 'traditional',
-]);
+// of the language before it (joinRegions), and only of its own: in "ITA ES
+// Sub" the ES is Spanish. The two-letter ones only with a capital ("la",
+// "es" and "us" are words).
+const REGIONS = {
+    por: new Set(['br', 'pt', 'brazil', 'brasil', 'portugal', 'european']),
+    spa: new Set(['la', '419', 'mx', 'es', 'latam', 'latin', 'america', 'american', 'spain', 'european']),
+    eng: new Set(['us', 'gb', 'uk']),
+    zho: new Set(['cn', 'tw', 'hk', 'hans', 'hant', 'simplified', 'traditional']),
+};
 
 // Words that make the language next to them a subtitle language.
 const SUBTITLE_WORDS = new Set([
@@ -265,21 +269,21 @@ const joinPairs = (tokens) => {
 
 // "POR-BR", "SPA-LA": the region goes with the language before it, so it
 // does not end a list of languages.
-const isRegion = (token) => REGIONS.has(token.toLowerCase()) && (token.length > 2 || hasCapital(token));
+const isRegionOf = (lang, token) => REGIONS[lang] !== undefined && REGIONS[lang].has(token.toLowerCase()) &&
+    (token.length > 2 || hasCapital(token));
 const joinRegions = (tokens) => {
     const out = [];
     for (const token of tokens) {
-        const afterLang = out.length > 0 && classify(out[out.length - 1]).kind === 'lang';
-        if (!(afterLang && isRegion(token))) out.push(token);
+        const before = out.length > 0 ? classify(out[out.length - 1]) : null;
+        if (before === null || before.kind !== 'lang' || !isRegionOf(before.lang, token)) out.push(token);
     }
     return out;
 };
 
 // The addon's language line when it speaks of subtitles alone: flags and
-// subtitle words ("Multi Subs / <flags>", "Subs"). Torrentio builds the line
-// from what it parsed out of the title, so its flags are then the title's
-// subtitle list. Any other word ("Dual Audio", "Multi Audio", "Dubbed", a
-// release name) makes the flags audio, as does no word at all.
+// subtitle words ("Multi Subs / <flags>", "Subs"). Any other word ("Dual
+// Audio", "Multi Audio", "Dubbed", a release name) makes the flags audio, as
+// does no word at all.
 const isSubtitleFlagLine = (line) => {
     const items = tokenize(line).map(classify);
     return items.length > 0 && items.every((item, i) => item.kind === 'subWord' || item.kind === 'subTag' ||
@@ -299,17 +303,18 @@ const flagsOf = (text) => {
     }
     return { flags, langs };
 };
-// The languages the flags stand for: { audio, subs }.
+// The languages the flags name: { audio, subtitleLine }, the second on a line
+// that speaks of subtitles alone (what they are is parseReleaseAudio's to say).
 const flagLanguages = (text) => {
     const audio = new Set();
-    const subs = new Set();
+    const subtitleLine = new Set();
     for (const line of text.split('\n')) {
         const { langs } = flagsOf(line);
         if (langs.size === 0) continue;
-        const into = isSubtitleFlagLine(line) ? subs : audio;
+        const into = isSubtitleFlagLine(line) ? subtitleLine : audio;
         langs.forEach((lang) => into.add(lang));
     }
-    return { audio, subs };
+    return { audio, subtitleLine };
 };
 
 const isFansubLine = (line) => {
@@ -363,14 +368,15 @@ const releaseText = (stream) => {
 /**
  * What a stream's name says about its audio. `names` is the title's own
  * name, or a list of names (titleNames: the title's and the episode's),
- * whose words are not tags. Returns { flags, named, subs, dub, original,
+ * whose words are not tags; `animeTitle` that the title is anime, whatever
+ * tracker the release comes from. Returns { flags, named, subs, dub, original,
  * multi, dual, anime }: `named` the audio languages it names (ISO 639-2),
  * `subs` the subtitle languages it names, `dub` it says it is a dub,
  * `original` it says it carries the original audio (VO, VOST*, Subbed, RAW,
  * Dual Audio, MULTi), `multi` it carries more languages than it may list,
  * `anime` it is an anime release; `flags` the flag emojis, for display.
  */
-const parseReleaseAudio = (stream, names) => {
+const parseReleaseAudio = (stream, names, animeTitle = false) => {
     const text = releaseText(stream);
     const provider = providerOf(stream && typeof stream.description === 'string' ? cutPart(stream.description) : '');
     const { flags } = flagsOf(text);
@@ -450,13 +456,19 @@ const parseReleaseAudio = (stream, names) => {
                 break;
         }
     });
-    // What the name gives as audio stays audio ("iTA ... Multi Subs").
-    flagLangs.subs.forEach((lang) => { if (!named.has(lang)) subs.add(lang); });
+    const anime = isAnimeRelease(text, provider);
+    const ofAnime = anime || animeTitle;
+    // The flags of a "Multi Subs" line the name says nothing of: audio, or
+    // on anime subtitles, but for the language of a bare Dub (English when
+    // it is among them, as without flags; never the original).
+    const unsaid = [...flagLangs.subtitleLine].filter((lang) => !named.has(lang) && !subs.has(lang));
+    const dubbed = ofAnime && bareDub && named.size === 0 ? unsaid.filter((lang) => lang !== 'jpn') : [];
+    const audioFlags = !ofAnime ? unsaid : (dubbed.includes('eng') ? ['eng'] : dubbed);
+    unsaid.forEach((lang) => (audioFlags.includes(lang) ? named : subs).add(lang));
     // A bare "Dub" when nothing else names the language (a Rutor release
     // flagged Russian with "| Dub |" is the Russian dub): see bareDubLang.
-    const anime = isAnimeRelease(text, provider);
     if (bareDub && named.size === 0) {
-        const lang = bareDubLang(text, provider, anime);
+        const lang = bareDubLang(text, provider, ofAnime);
         if (lang !== null) named.add(lang);
     }
     // "Dual Audio" that lists no language: English plus the original.

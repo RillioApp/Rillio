@@ -314,14 +314,37 @@ describe('review 2 G: a dotted group name is a fansub group, a real domain a sit
     });
 });
 
-describe('a flag line that only says subtitles flags subtitle languages', () => {
+describe('a flag line that only says subtitles flags subtitle languages, where the name or anime bears it out', () => {
     const erai = '[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]';
     test('the Erai-raws name with "Multi Subs" flags: subtitles only, as the name says', () => {
         expect(read(erai, { provider: 'NyaaSi', flags: 'Multi Subs / 🇬🇧 / 🇮🇹 / 🇪🇸' }, 'Frieren'))
             .toMatchObject({ named: [], subs: ['ara', 'deu', 'eng', 'fra', 'ita', 'por', 'rus', 'spa'], multi: false });
     });
     test.each([['Multi Subs / 🇬🇧 / 🇮🇹'], ['Multi Sub / 🇬🇧 / 🇮🇹'], ['Subs / 🇬🇧 / 🇮🇹'], ['MultiSubs 🇬🇧 🇮🇹']])('%s: subtitles', (flags) => {
-        expect(read('Movie.2023.1080p.WEB', { flags }, 'Movie')).toMatchObject({ named: [], subs: ['eng', 'ita'] });
+        // The name lists them as subtitles, or the release is anime.
+        expect(read('Movie.2023.1080p.WEB.Subs.ENG.ITA', { flags }, 'Movie')).toMatchObject({ named: [], subs: ['eng', 'ita'] });
+        expect(read('[Group] Frieren - 05 [1080p]', { flags }, 'Frieren')).toMatchObject({ named: [], subs: ['eng', 'ita'] });
+        // Nothing bears it out: the flags may be the only sign of a dub.
+        expect(read('Movie.2023.1080p.WEB', { flags }, 'Movie')).toMatchObject({ named: ['eng', 'ita'], subs: [] });
+    });
+    test.each([
+        ['Movie.2023.HUN.1080p.Multi.Subs', '🇭🇺', 'hun', false],
+        ['Movie.2023.1080p.WEB-DL.PL.Dubbing.MultiSubs', '🇵🇱', 'pol', true],
+        ['Movie.2023.Lektor.PL.1080p.WEB-DL.Multi.Subs', '🇵🇱', 'pol', false],
+        ['Movie.2023.1080p.NL.Gesproken.Multi.Subs', '🇳🇱', 'nld', false],
+        ['Movie.2023.CZ.dabing.1080p.WEB-DL.Multi.Subs', '🇨🇿', 'ces', false],
+        ['Movie 2023 1080p [Dub] Multi Subs', '🇷🇺', 'rus', true],
+    ])('%s: the flag is the only sign of the dub, and stays audio', (release, flag, lang, dub) => {
+        expect(read(release, { flags: `Multi Subs / ${flag}` }, 'Movie')).toMatchObject({ named: [lang], subs: [], dub });
+    });
+    test('Дубляж on RuTracker', () => {
+        expect(read('Movie (2023) 1080p Дубляж Multi Subs', { provider: 'Rutracker', flags: 'Multi Subs / 🇷🇺' }, 'Movie').named).toEqual(['rus']);
+    });
+    test('a bare Dub on an anime release takes its language from the flags, English first', () => {
+        const dub = (flags) => read('[Group] Frieren - 05 [1080p][Dub]', { flags }, 'Frieren');
+        expect(dub('Multi Subs / 🇷🇺')).toMatchObject({ named: ['rus'], subs: [], dub: true });
+        expect(dub('Multi Subs / 🇮🇹 / 🇬🇧')).toMatchObject({ named: ['eng'], subs: ['ita'], dub: true });
+        expect(dub('Multi Subs / 🇯🇵')).toMatchObject({ named: ['eng'], subs: ['jpn'], dub: true });
     });
     test.each([
         ['Dual Audio / 🇬🇧 / 🇯🇵', ['eng', 'jpn']],
@@ -352,6 +375,7 @@ describe('review 4 R4-1: a region after a language is part of it, so a subtitle 
         ['Movie 2023 1080p Subs ENG PT-BR SPA', ['eng', 'por', 'spa']],
         ['Movie 2023 1080p Subs Spanish (Latin America), Portuguese (Brazil), English', ['eng', 'por', 'spa']],
         ['Movie 2023 1080p ENG-US Subs', ['eng']],
+        ['Movie 2023 1080p Subs CHI-TW SPA-MX ENG-UK ITA', ['eng', 'ita', 'spa', 'zho']],
     ])('%s: subtitles only', (release, subs) => {
         expect(read(release, {}, 'Movie')).toMatchObject({ named: [], subs });
     });
@@ -359,6 +383,17 @@ describe('review 4 R4-1: a region after a language is part of it, so a subtitle 
         expect(read('[Erai-raws] Frieren - 05 [1080p][Multiple Subtitle][ENG][DUT][NOB][FIN][TUR][SWE][ITA]', { provider: 'NyaaSi' }, 'Frieren'))
             .toMatchObject({ named: [], subs: ['eng', 'fin', 'ita', 'nld', 'nor', 'swe', 'tur'] });
         expect(read('Movie.2023.FIN.1080p.WEB', {}, 'Movie')).toMatchObject({ named: [], subs: [] });
+    });
+    test.each([
+        ['Movie.2023.ITA.ES.Sub.1080p', ['ita']],
+        ['Movie 2023 KOREAN ES SUB 1080p', ['kor']],
+        ['Movie 2023 1080p ITA UK Sub', ['ita']],
+        ['Movie 2023 HINDI CA Subs', ['hin']],
+        ['Movie.2023.1080p.HINDI.SPAIN.SUB', ['hin']],
+        ['Movie 2023 ENG PT Subs 1080p', ['eng']],
+        ['Movie 2023 ENG BR Subs', ['eng']],
+    ])('%s: a country that is no region of the language is another language\'s', (release, named) => {
+        expect(read(release, {}, 'Movie')).toMatchObject({ named, subs: [] });
     });
     test('a region after an audio language changes nothing', () => {
         expect(read('Movie.2023.1080p.SPA-LA.ENG', {}, 'Movie')).toMatchObject({ named: ['eng', 'spa'], subs: [] });
