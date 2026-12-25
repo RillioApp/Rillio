@@ -56,8 +56,9 @@
 //!    verdict is re-made every [`WATCH_TICK`] while the read stays parked; a
 //!    [`HoleEvent`] names the gap at the start of each run of hole verdicts,
 //!    and [`crate::Engine::open_hole`] answers whether
-//!    it is still one now. The embedder moves the player past it only when
-//!    playback is actually stuck there. Where a
+//!    it is still one now. The embedder offers the viewer a skip past it only
+//!    while playback is actually stuck there, and moves the player only when
+//!    the viewer takes the offer. Where a
 //!    landing past a hole is stuck, [`crate::Engine::player_hole`] answers
 //!    from the park's own verdict only. A piece some peer has (however slow
 //!    or choked) is never a hole, nor is anything while no peer with known
@@ -69,8 +70,8 @@
 //! (BEP 27: its peers come from its own tracker only, on that tracker's
 //! schedule, so "nobody has it" can never be told from "not asked yet") and
 //! any torrent with nothing to search with. Playback then stalls at the
-//! missing piece until a peer brings it, no hole is reported and nothing is
-//! skipped; a seek of the viewer's still works (1).
+//! missing piece until a peer brings it, no hole is reported and no skip
+//! is offered; a seek of the viewer's still works (1).
 //!
 //! Known limit: a super-seeding peer reveals its pieces one by one; once it
 //! has revealed some, it looks like a peer that has only those. A live peer

@@ -1024,25 +1024,47 @@ fn spawn_event_loop(ctrl: Arc<Controller>, app: AppHandle) {
         .expect("spawn mpv-events thread");
 }
 
+/// Where the web's `rillio-hole-skip` goes: the skipper's thread, which takes
+/// the offer at its next look, made at once. Managed state once the skipper
+/// runs.
+struct HoleClicks(tokio::sync::mpsc::Sender<u64>);
+
+/// Clicks waiting for the skipper: it takes each at once, and the web sends
+/// one an offer, so more than a few is not the player's.
+const HOLE_CLICKS_CAPACITY: usize = 8;
+
 /// The skipper: for the app's lifetime, take the engine's hole reports, and
-/// move the player past a hole only once playback is stuck at it and the
-/// engine still calls it one ([`crate::hole_skip::Skipper`]), telling the
-/// viewer (`rillio-hole-skipped`). While a report waits it looks every
-/// [`crate::hole_skip::SKIP_POLL`]. A plain thread: it blocks on the
+/// offer the viewer a skip once playback is stuck at a hole and the engine
+/// still calls it one ([`crate::hole_skip::Skipper`]). Only the viewer's
+/// click on the offer moves the player. The web hears of each change as
+/// `rillio-hole-notice` ([`hole_notice`]). While a report waits it looks
+/// every [`crate::hole_skip::SKIP_POLL`]. A plain thread: it blocks on the
 /// engine's runtime, never on a worker.
 pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server::Engine, runtime: tokio::runtime::Handle) {
     use crate::hole_skip::{Skipper, SKIP_POLL};
+    use tauri::Manager;
     use tokio::sync::broadcast::error::RecvError;
     let mut holes = engine.subscribe_holes();
+    let (sender, mut clicks) = tokio::sync::mpsc::channel(HOLE_CLICKS_CAPACITY);
+    if !app.manage(HoleClicks(sender)) {
+        tracing::error!("holes: a skipper already runs");
+        return;
+    }
     let spawned = std::thread::Builder::new().name("hole-skipper".into()).spawn(move || {
         let mut skipper = Skipper::default();
         loop {
-            let received = if skipper.waiting() {
-                runtime.block_on(async { tokio::time::timeout(SKIP_POLL, holes.recv()).await.ok() })
-            } else {
-                Some(runtime.block_on(holes.recv()))
-            };
-            match received {
+            let reported = runtime.block_on(async {
+                tokio::select! {
+                    reported = holes.recv() => Some(reported),
+                    Some(offer) = clicks.recv() => {
+                        tracing::info!("holes: the viewer asks to skip ahead (offer {offer})");
+                        skipper.click(offer);
+                        None
+                    }
+                    _ = tokio::time::sleep(SKIP_POLL), if skipper.waiting() => None,
+                }
+            });
+            match reported {
                 Some(Ok(event)) => {
                     tracing::info!(
                         "holes: {}#{}: hole at bytes {}..{} reported; judged once playback is stuck there",
@@ -1065,9 +1087,23 @@ pub(crate) fn spawn_hole_skipper(app: AppHandle, engine: rillio_streaming_server
     }
 }
 
+/// What the web's hole notice hears of a look (`rillio-hole-notice`, read by
+/// apps/web routes/Player/holeSkip.js): `offer` with the id a click sends
+/// back, `withdrawn`, `skipped` with the seconds, `failed`. `None`: nothing
+/// changed for the viewer.
+fn hole_notice(looked: &crate::hole_skip::Looked) -> Option<Value> {
+    use crate::hole_skip::Looked;
+    match looked {
+        Looked::Nothing | Looked::Landed { .. } => None,
+        Looked::Offered { id } => Some(serde_json::json!({ "kind": "offer", "id": id })),
+        Looked::Withdrawn => Some(serde_json::json!({ "kind": "withdrawn" })),
+        Looked::Skipped { skipped } => Some(serde_json::json!({ "kind": "skipped", "skippedSeconds": skipped })),
+        Looked::GaveUp { .. } => Some(serde_json::json!({ "kind": "failed" })),
+    }
+}
+
 /// One look of the skipper at the player ([`crate::hole_skip::look`]), under
-/// the player's seek lock; the viewer is told once playback runs past a
-/// landing.
+/// the player's seek lock; the viewer is told what changed.
 fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut crate::hole_skip::Skipper) {
     use crate::hole_skip::Looked;
     use std::sync::atomic::Ordering;
@@ -1083,8 +1119,15 @@ fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut
             None => None,
         }
     };
+    let tell = |looked: &Looked| {
+        if let Some(notice) = hole_notice(looked) {
+            emit(app, "rillio-hole-notice", notice);
+        }
+    };
     let Some(ctrl) = ctrl else {
-        skipper.forget("no player");
+        if skipper.forget("no player") {
+            tell(&Looked::Withdrawn);
+        }
         return;
     };
     let mut seeks = ctrl.seeks.lock();
@@ -1094,9 +1137,7 @@ fn look(app: &AppHandle, engine: &rillio_streaming_server::Engine, skipper: &mut
     if matches!(looked, Looked::Landed { .. } | Looked::GaveUp { .. }) {
         ctrl.seeks.see_through(&ctrl.mpv, engine);
     }
-    if let Looked::Skipped { skipped } = looked {
-        emit(app, "rillio-hole-skipped", serde_json::json!({ "skippedSeconds": skipped }));
-    }
+    tell(&looked);
 }
 
 fn emit(app: &AppHandle, event: &str, payload: Value) {
@@ -1884,6 +1925,15 @@ pub fn shell_send(
             emit(&app, "rillio-stream-cb", serde_json::json!({ "available": available }));
             Ok(())
         }
+        // The viewer clicked "Skip ahead" on the hole notice. The only thing it
+        // names is the offer: where the player goes, and whether it moves at
+        // all, is judged by the skipper under the player's seek lock.
+        "rillio-hole-skip" => {
+            use tauri::Manager;
+            let offer = check_hole_skip(&args)?;
+            let clicks = app.try_state::<HoleClicks>().ok_or("rillio-hole-skip: the streaming server is not running")?;
+            clicks.0.try_send(offer).map_err(|e| format!("rillio-hole-skip: {e}"))
+        }
         // Fullscreen: the web player drives it through the shell when active
         // (FullscreenProvider). Toggle the native window and echo the state back
         // as `win-visibility-changed` so the UI updates (and can exit again).
@@ -2045,6 +2095,19 @@ fn check_mpv_setprop(name: &str) -> Result<(), String> {
     }
     tracing::error!("shell: BLOCKED disallowed mpv-set-prop {name:?}");
     Err(format!("mpv-set-prop {name:?} is not allowed"))
+}
+
+/// SECURITY: `rillio-hole-skip` takes exactly one argument, the id of an offer
+/// the shell made (a whole number): never a time or a byte, so web content
+/// cannot say where the player goes. Anything else is refused, loudly.
+fn check_hole_skip(args: &[Value]) -> Result<u64, String> {
+    match args {
+        [id] if id.is_u64() => Ok(id.as_u64().expect("checked")),
+        _ => {
+            tracing::error!("shell: BLOCKED malformed rillio-hole-skip {args:?}");
+            Err(format!("rillio-hole-skip: expected one offer id, got {args:?}"))
+        }
+    }
 }
 
 /// SECURITY (S5): a `loadfile` target must be a plain http(s) stream URL (the
@@ -2284,6 +2347,42 @@ mod tests {
                 "loadfile should reject {bad:?}"
             );
         }
+    }
+
+    /// The hole notice's one command carries an offer's id and nothing else;
+    /// it opens no way to mpv's own commands.
+    #[test]
+    fn a_hole_skip_names_an_offer_and_nothing_else() {
+        use serde_json::json;
+        assert_eq!(check_hole_skip(&[json!(3)]), Ok(3));
+        for bad in [
+            vec![],
+            vec![json!(null)],
+            vec![json!("3")],
+            vec![json!(-1)],
+            vec![json!(3.5)],
+            vec![json!([3])],
+            vec![json!({ "id": 3 })],
+            vec![json!(3), json!(120.0)],
+        ] {
+            assert!(check_hole_skip(&bad).is_err(), "should refuse {bad:?}");
+        }
+        assert!(check_mpv_command(&["rillio-hole-skip", "3"]).is_err());
+        assert!(check_mpv_command(&["seek", "60"]).is_err());
+    }
+
+    /// What the web's hole notice hears (tests/holeSkip.spec.js reads the same
+    /// shapes).
+    #[test]
+    fn the_hole_notice_hears_the_offer_its_end_and_the_outcome() {
+        use crate::hole_skip::Looked;
+        use serde_json::json;
+        assert_eq!(hole_notice(&Looked::Nothing), None);
+        assert_eq!(hole_notice(&Looked::Offered { id: 7 }), Some(json!({ "kind": "offer", "id": 7 })));
+        assert_eq!(hole_notice(&Looked::Withdrawn), Some(json!({ "kind": "withdrawn" })));
+        assert_eq!(hole_notice(&Looked::Landed { target: 40.0, released: 1 }), None, "the outcome is told, not each landing");
+        assert_eq!(hole_notice(&Looked::Skipped { skipped: 4.5 }), Some(json!({ "kind": "skipped", "skippedSeconds": 4.5 })));
+        assert_eq!(hole_notice(&Looked::GaveUp { back_to: 30.0 }), Some(json!({ "kind": "failed" })));
     }
 
     /// volume-max is the shell's to set (at init), never the web's: the web

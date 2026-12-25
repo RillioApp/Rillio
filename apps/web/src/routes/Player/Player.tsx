@@ -76,9 +76,6 @@ const NAV_BAR_LAYER = "player-immersion-fade absolute left-(--safe-area-inset-le
 const CONTROL_BAR_LAYER = "player-immersion-fade absolute bottom-0 left-(--safe-area-inset-left) right-(--safe-area-inset-right) z-0 overflow-visible pb-[calc(0.5rem+var(--safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:bottom-0 before:-z-10 before:h-40 before:bg-gradient-to-t before:from-black/35 before:to-transparent before:content-['']";
 const SIDE_DRAWER_BUTTON_LAYER = 'player-immersion-fade fixed left-auto right-[-4rem] top-1/2 z-0 -translate-y-1/2 [@media(max-width:1000px)]:right-[-2rem]';
 const INDICATOR_LAYER = 'absolute bottom-40 left-0 right-0 z-0';
-// The hole notice sits right above the Indicator's pill (bottom-40 plus its
-// h-16 plus a gap of 4), so both can show at once without overlapping.
-const HOLE_NOTICE_LAYER = 'absolute bottom-60 left-0 right-0 z-0';
 // The house floating-panel material (identical to every app menu/dialog): glass-panel
 // fill + a border-line hairline + shadow-elevated + the glass blur token, plus this
 // layer's fixed bottom-right placement.
@@ -1281,7 +1278,6 @@ const Player = () => {
                 videoState={video.state}
                 disabled={subtitlesMenuOpen}
             />
-            <HoleNotice className={HOLE_NOTICE_LAYER} />
             {/*
               * One region for every prompt in the bottom-right corner (see
               * PromptStack): it places them, orders them by urgency, lifts them
@@ -1317,6 +1313,9 @@ const Player = () => {
                         onNextVideoRequested={onNextVideoRequested}
                     />
                 </PromptSlot>
+                {/* Not gated on the chrome either: playback is stuck, and this is
+                  * the way on. */}
+                <HoleNotice />
                 {/* Only with the chrome: an offer with minutes left on it should
                   * not sit over the film the whole time. */}
                 <PromptSlot id={'preload'} when={nextEpisodePreload.promptVisible && !overlayHidden && error === null}>

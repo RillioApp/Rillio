@@ -121,6 +121,8 @@ fn silent_tracker(rt: &tokio::runtime::Runtime) -> String {
 /// What one look of the skipper did.
 #[derive(Debug, Clone, PartialEq)]
 enum Did {
+    Offer { id: u64 },
+    Withdrawn,
     Seek { target: f64, released: usize },
     Notice { skipped: f64 },
     GaveUp { back_to: f64 },
@@ -134,9 +136,26 @@ fn look(mpv: &Arc<Mpv>, rig: &Rig, seeks: &PlayerSeeks, load: u64, skipper: &mut
     }
     match looked {
         Looked::Nothing => Vec::new(),
+        Looked::Offered { id } => vec![Did::Offer { id }],
+        Looked::Withdrawn => vec![Did::Withdrawn],
         Looked::Landed { target, released } => vec![Did::Seek { target, released }],
         Looked::Skipped { skipped } => vec![Did::Notice { skipped }],
         Looked::GaveUp { back_to } => vec![Did::GaveUp { back_to }],
+    }
+}
+
+/// Look until the skipper makes its offer: its id. Anything it does before
+/// that fails.
+fn offered(mpv: &Arc<Mpv>, rig: &Rig, seeks: &PlayerSeeks, load: u64, skipper: &mut Skipper) -> u64 {
+    let started = Instant::now();
+    loop {
+        match look(mpv, rig, seeks, load, skipper).as_slice() {
+            [] => {}
+            [Did::Offer { id }] => return *id,
+            other => panic!("an offer, before anything else: {other:?}"),
+        }
+        assert!(started.elapsed() < HANG, "an offer within {HANG:?}: {:?}", Moment::from_player(mpv, load, seeks.lock().viewer_seeks()));
+        std::thread::sleep(SKIP_POLL);
     }
 }
 
@@ -346,26 +365,64 @@ fn init_tracing() {
 
 #[test]
 #[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole.mkv and hole.mkv.packets.csv (commands: hole_skip::test_media)"]
-fn a_seek_while_parked_plays_at_once_and_the_hole_is_skipped_only_when_stuck_at_it() {
+fn a_hole_is_offered_never_skipped_unasked_and_the_click_plays_past_it() {
     run_main("hole.mkv");
 }
 
 /// The same on MP4.
 #[test]
 #[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole.mp4 and hole.mp4.packets.csv (commands: hole_skip::test_media)"]
-fn the_hole_in_an_mp4_is_skipped_too() {
+fn the_hole_in_an_mp4_is_offered_and_skipped_on_the_click_too() {
     run_main("hole.mp4");
 }
 
-/// Review round 5: over the HTTP route the player is never moved past a
-/// hole (mpv's demuxer cache is on there, and with it ranges a stall at the
+/// The viewer seeks by hand while the offer stands: it plays at once, the
+/// offer is withdrawn, and a click on it that was already on its way moves
+/// nothing.
+#[test]
+#[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole.mkv (commands: hole_skip::test_media)"]
+fn the_viewers_own_seek_plays_and_ends_the_offer() {
+    init_tracing();
+    const PIECE: usize = 256 * 1024;
+    let data = std::fs::read(test_media::path("hole.mkv")).unwrap();
+    let missing = data.len().div_ceil(PIECE) / 2;
+    let mut rig = Rig::new("own-seek", "hole.mkv", &data, PIECE, missing..missing + 1);
+    let (mpv, seeks) = player(&rig, &crate::stream_cb::format_url(&rig.ih, 0), &[]);
+    let load = 1;
+    let duration = num(&mpv, "duration").unwrap();
+    let time = |piece: usize| (piece * PIECE) as f64 / data.len() as f64 * duration;
+    seek_when_taken(&mpv, &rig, &seeks, time(missing) - 5.0);
+    let stuck = stalled(&mpv);
+    let mut skipper = Skipper::default();
+    skipper.report(rig.wait_hole(missing));
+    let id = offered(&mpv, &rig, &seeks, load, &mut skipper);
+    let target = time(missing + 1) + 5.0;
+    let released = seeks.seek(&mpv, Some(&rig.a), target).unwrap();
+    let sought = Instant::now();
+    skipper.click(id);
+    let did = look(&mpv, &rig, &seeks, load, &mut skipper);
+    assert_eq!(did, vec![Did::Withdrawn], "the first look after the viewer's seek");
+    let took = until("the viewer's seek past the gap plays", HANG, || {
+        let did = look(&mpv, &rig, &seeks, load, &mut skipper);
+        assert!(did.is_empty(), "nothing is offered or moved after it: {did:?}");
+        num(&mpv, "time-pos").is_some_and(|t| t >= target + PLAYING_PROOF)
+    });
+    eprintln!("[own seek] stalled at {stuck:.2}s; the viewer's seek to {target:.1}s released {released}, playing after {took:?}, now at {:?}", num(&mpv, "time-pos"));
+    assert_eq!(released, 1, "the player's one parked read");
+    assert!(sought.elapsed() < PROMPT + Duration::from_secs_f64(PLAYING_PROOF), "the viewer's seek plays at once ({:?})", sought.elapsed());
+    drop(mpv);
+    rig.finish();
+}
+
+/// Review round 5: over the HTTP route no skip is offered (mpv's demuxer
+/// cache is on there, and with it ranges a stall at the
 /// end of is not the parked read's). Playback runs into the gap and stalls;
 /// the engine reports the hole and still calls it one; the skipper, fed the
 /// report and looking at a player stuck at the gap, does nothing. The
 /// viewer's own seek past the gap still plays at once.
 #[test]
 #[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole.mkv (commands: hole_skip::test_media)"]
-fn over_http_a_hole_is_never_skipped_and_the_viewers_seek_still_works() {
+fn over_http_a_hole_is_never_offered_and_the_viewers_seek_still_works() {
     init_tracing();
     const PIECE: usize = 256 * 1024;
     let data = std::fs::read(test_media::path("hole.mkv")).unwrap();
@@ -395,7 +452,7 @@ fn over_http_a_hole_is_never_skipped_and_the_viewers_seek_still_works() {
     }
     let at = num(&mpv, "time-pos");
     eprintln!("[http] stalled at {stuck:.2}s; the skipper did {did:?} in {:?}; playback at {at:?}", watched.elapsed());
-    assert!(did.is_empty(), "over HTTP the skipper never moves the player: {did:?}");
+    assert!(did.is_empty(), "over HTTP the skipper offers nothing and never moves the player: {did:?}");
     assert!(at.is_some_and(|t| (t - stuck).abs() < PLAYING_PROOF), "playback is still where it stalled ({at:?})");
     let target = gap_time(gap.end) + 5.0;
     let released = seeks.seek(&mpv, Some(&rig.a), target).unwrap();
@@ -450,9 +507,14 @@ const HOLE_KEYFRAME_SECS: f64 = 2.0;
 /// `SEARCH_SETTLE` + `DIALS_PATIENCE`); five minutes covers several.
 const STEPPED_WATCH: Duration = Duration::from_secs(300);
 
-/// How long [`over_http_a_hole_is_never_skipped_and_the_viewers_seek_still_works`]
+/// How long [`run_main`] lets the offer stand before the click. The automatic
+/// skip this replaced landed 40 to 60 s after the stall, a poll after the
+/// report; this is a minute after the offer, so later than it ever did.
+const OFFER_STANDS: Duration = Duration::from_secs(60);
+
+/// How long [`over_http_a_hole_is_never_offered_and_the_viewers_seek_still_works`]
 /// watches the skipper after the report: the report comes with the verdict,
-/// so a skipper that would move the player does so within a poll or two
+/// so a skipper that would offer or move does so within a poll or two
 /// (before review round 5 it landed 251 ms after the report); ten seconds is
 /// forty polls.
 const HTTP_WATCH: Duration = Duration::from_secs(10);
@@ -535,10 +597,14 @@ fn run_main(name: &str) {
     assert_eq!((event.gap_start, event.gap_end), (gap.start, gap.end), "the hole is exactly the missing piece");
     assert_eq!(rig.a.open_hole(event.reader, event.at), Some(gap.clone()), "still a hole, and the read still parked there");
 
-    // 2. The viewer has paused at the gap: the skipper holds the report.
+    // 2. Stuck at the gap: the offer. The viewer pauses there: it is
+    // withdrawn, a click on it moves nothing, and none is made while paused.
     let mut skipper = Skipper::default();
     skipper.report(event.clone());
+    let first = offered(&mpv, &rig, &seeks, load, &mut skipper);
     mpv.set_property("pause", "yes").unwrap();
+    skipper.click(first);
+    assert_eq!(look(&mpv, &rig, &seeks, load, &mut skipper), vec![Did::Withdrawn], "paused by the viewer");
     let held_from = Instant::now();
     while held_from.elapsed() < HOLD_PROOF {
         let did = look(&mpv, &rig, &seeks, load, &mut skipper);
@@ -547,11 +613,26 @@ fn run_main(name: &str) {
     }
     mpv.set_property("pause", "no").unwrap();
 
-    // 3. Playing again and stuck at the gap: the landing, a seek while the
+    // 3. Playing again and still stuck: offered again, and for as long as
+    // nobody clicks the player is not moved and the one offer stands.
+    let id = offered(&mpv, &rig, &seeks, load, &mut skipper);
+    assert_ne!(id, first, "an offer of its own");
+    let stands_from = Instant::now();
+    while stands_from.elapsed() < OFFER_STANDS {
+        let did = look(&mpv, &rig, &seeks, load, &mut skipper);
+        assert!(did.is_empty(), "unasked, {:?} into the offer: {did:?}", stands_from.elapsed());
+        std::thread::sleep(SKIP_POLL);
+    }
+    let still_at = num(&mpv, "time-pos");
+    eprintln!("[e2e] {name}: the offer stood {:?}, playback at {still_at:?} (stalled at {stuck:.2}s)", stands_from.elapsed());
+    assert!(still_at.is_some_and(|t| (t - stuck).abs() < PLAYING_PROOF), "playback is where it stalled ({still_at:?})");
+
+    // 4. The click: the landing, a seek while the
     // read is parked (the same call as the viewer's own seek). A landing
     // whose keyframe still lies in the gap (hole.mp4: the 32 s keyframe
     // starts inside it) is stuck there and stepped on from; every landing
     // is such a seek while parked.
+    skipper.click(id);
     let (_, keys) = packets(&format!("{name}.packets.csv"));
     let first_keyframe_after = keys.iter().find(|(_, p)| *p >= gap.end).expect("a keyframe after the gap").0;
     let mut landings: Vec<(f64, usize, Instant)> = Vec::new();
@@ -566,7 +647,7 @@ fn run_main(name: &str) {
             match d {
                 Did::Seek { target, released } => landings.push((target, released, Instant::now())),
                 Did::Notice { skipped } => notice = Some((skipped, num(&mpv, "time-pos"), landings.len())),
-                Did::GaveUp { back_to } => panic!("[e2e] {name}: gave up, back to {back_to:.2}s, after landings {landings:?}"),
+                other => panic!("[e2e] {name}: {other:?} after landings {landings:?}"),
             }
         }
         if let (None, Some(&(target, _, at))) = (resumed, landings.last()) {
@@ -677,6 +758,9 @@ fn run_vbr(tag: &str, pick: impl Fn(&[(f64, u64)]) -> std::ops::Range<usize>, wa
     let event = rig.wait_hole(missing.start);
     let mut skipper = Skipper::default();
     skipper.report(event);
+    // The viewer clicks at once.
+    let id = offered(&mpv, &rig, &seeks, load, &mut skipper);
+    skipper.click(id);
     let mut out = VbrSkip { gap_start, first_keyframe_after, stalled_at, landings: Vec::new(), resumed_after: None, notice: None };
     let mut first_landing = None;
     let started = Instant::now();
@@ -699,7 +783,7 @@ fn run_vbr(tag: &str, pick: impl Fn(&[(f64, u64)]) -> std::ops::Range<usize>, wa
                 Did::Notice { skipped } => {
                     out.notice = Some((skipped, num(&mpv, "time-pos"), first_landing.map_or(Duration::ZERO, |t| t.elapsed())))
                 }
-                Did::GaveUp { back_to } => panic!("[vbr {tag}] gave up, back to {back_to:.2}s, after landings {:?}", out.landings),
+                other => panic!("[vbr {tag}] {other:?} after landings {:?}", out.landings),
             }
         }
         let playing_past = num(&mpv, "time-pos").is_some_and(|t| t > first_keyframe_after + PLAYING_PROOF)

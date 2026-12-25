@@ -491,7 +491,7 @@ impl SourceFactory for EngineSources {
 
                 // The player's reader: parks on a missing piece like a
                 // FileStream, and is released when the player seeks away from
-                // one or the shell skips a hole (rillio_streaming_server::holes).
+                // one or takes the offer to skip it (rillio_streaming_server::holes).
                 let reader = engine
                     .player_reader(&handle, idx, Role::Player)
                     .map_err(|e| format!("{ih}: opening file {idx} failed: {e:#}"))?;

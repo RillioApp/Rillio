@@ -18,10 +18,13 @@ const URGENCY_RANK = Object.freeze({ timeBound: 0, offer: 1, info: 2 });
 
 // The player's own prompts: their urgency and their fixed place inside it,
 // 0 = closest to the controls. Skip intro is the shortest-lived and the
-// smallest, so it sits right on the controls; up next above it.
+// smallest, so it sits right on the controls; up next above it. The hole
+// notice (playback stuck at a part no peer has) goes the moment it no longer
+// holds; it sits above both, so it moves neither.
 const PROMPT_SLOTS = Object.freeze({
     'skip': Object.freeze({ urgency: 'timeBound', place: 0 }),
     'up-next': Object.freeze({ urgency: 'timeBound', place: 1 }),
+    'hole': Object.freeze({ urgency: 'timeBound', place: 2 }),
     'preload': Object.freeze({ urgency: 'offer', place: 0 }),
 });
 

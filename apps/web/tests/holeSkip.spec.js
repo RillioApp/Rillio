@@ -1,9 +1,124 @@
-// The notice the player shows when the shell skips a hole in a torrent
-// (routes/Player/holeSkip.js, shown by HoleNotice): what the viewer reads,
-// and that a malformed signal is refused instead of shown.
+// The player's notice for a part of the torrent no peer has
+// (routes/Player/holeSkip.js, shown by HoleNotice): offered with a button
+// while the shell's offer stands, one command for one click, the outcome in a
+// short line, and a malformed signal that changes nothing. The signals are the
+// shapes shell.rs sends (its test the_hole_notice_hears_the_offer_its_end_and_
+// the_outcome).
 
-const { skippedLabel, skippedSeconds } = require('../src/routes/Player/holeSkip');
+const { HOLE_NOTICE_EVENT, HOLE_OUTCOME_MS, createHoleNotice, skippedLabel } = require('../src/routes/Player/holeSkip');
+const { orderPrompts } = require('../src/routes/Player/PromptStack/promptOrder');
 const en = require('../../../packages/translations/en-US.json');
+
+beforeEach(() => jest.useFakeTimers());
+afterEach(() => jest.useRealTimers());
+
+const setup = () => {
+    const sent = [];
+    const errors = [];
+    const states = [];
+    const notice = createHoleNotice({
+        send: (...args) => sent.push(args),
+        onChange: (state) => states.push(state),
+        onError: (...args) => errors.push(args),
+    });
+    const shown = () => states.length > 0 ? states[states.length - 1] : null;
+    return { notice, sent, errors, states, shown };
+};
+
+const OFFER = { kind: 'offer', id: 7 };
+
+describe('the offer', () => {
+    it('is shown for as long as it stands, and nothing is sent without a click', () => {
+        const { notice, sent, shown } = setup();
+        notice.onSignal(OFFER);
+        expect(shown()).toEqual(OFFER);
+        jest.advanceTimersByTime(60 * 60 * 1000);
+        expect(shown()).toEqual(OFFER);
+        expect(sent).toEqual([]);
+    });
+
+    it('goes when the shell withdraws it, and a click after that sends nothing', () => {
+        const { notice, sent, shown } = setup();
+        notice.onSignal(OFFER);
+        notice.onSignal({ kind: 'withdrawn' });
+        expect(shown()).toBe(null);
+        notice.onClick();
+        expect(sent).toEqual([]);
+    });
+
+    it('sends one command with its id for a click, a double click too, and goes', () => {
+        const { notice, sent, shown } = setup();
+        notice.onSignal(OFFER);
+        notice.onClick();
+        notice.onClick();
+        expect(sent).toEqual([['rillio-hole-skip', 7]]);
+        expect(shown()).toBe(null);
+    });
+
+    it('is the newest one when a click comes after another offer', () => {
+        const { notice, sent } = setup();
+        notice.onSignal(OFFER);
+        notice.onSignal({ kind: 'withdrawn' });
+        notice.onSignal({ kind: 'offer', id: 8 });
+        notice.onClick();
+        expect(sent).toEqual([['rillio-hole-skip', 8]]);
+    });
+});
+
+describe('the outcome', () => {
+    it.each([
+        ['skipped', { kind: 'skipped', skippedSeconds: 4.2 }],
+        ['failed', { kind: 'failed' }],
+    ])('%s is shown for a few seconds and leaves by itself', (_, outcome) => {
+        const { notice, shown } = setup();
+        notice.onSignal(OFFER);
+        notice.onClick();
+        notice.onSignal(outcome);
+        expect(shown()).toEqual(outcome);
+        // Its own click does nothing, and there is no offer to withdraw.
+        notice.onClick();
+        notice.onSignal({ kind: 'withdrawn' });
+        jest.advanceTimersByTime(HOLE_OUTCOME_MS - 1);
+        expect(shown()).toEqual(outcome);
+        jest.advanceTimersByTime(1);
+        expect(shown()).toBe(null);
+    });
+
+    it('never takes the next offer away with it', () => {
+        const { notice, shown } = setup();
+        notice.onSignal({ kind: 'skipped', skippedSeconds: 4 });
+        notice.onSignal({ kind: 'offer', id: 8 });
+        jest.advanceTimersByTime(HOLE_OUTCOME_MS * 2);
+        expect(shown()).toEqual({ kind: 'offer', id: 8 });
+    });
+
+    it('sets nothing once the player is gone', () => {
+        const { notice, states } = setup();
+        notice.onSignal({ kind: 'failed' });
+        notice.dispose();
+        jest.advanceTimersByTime(HOLE_OUTCOME_MS * 2);
+        expect(states).toEqual([{ kind: 'failed' }]);
+    });
+});
+
+describe('a malformed or missing signal', () => {
+    it('changes nothing, throws nothing and is logged', () => {
+        const bad = [
+            undefined, null, 'offer', 7, [], {}, { kind: 'mystery' },
+            { kind: 'offer' }, { kind: 'offer', id: '7' }, { kind: 'offer', id: 1.5 },
+            { kind: 'skipped' }, { kind: 'skipped', skippedSeconds: '4' }, { kind: 'skipped', skippedSeconds: 0 },
+            { kind: 'skipped', skippedSeconds: -3 }, { kind: 'skipped', skippedSeconds: NaN },
+        ];
+        const { notice, errors, shown } = setup();
+        notice.onSignal(OFFER);
+        for (const payload of bad) {
+            notice.onSignal(payload);
+            expect(shown()).toEqual(OFFER);
+        }
+        expect(errors).toHaveLength(bad.length);
+        expect(errors[0][0]).toContain(HOLE_NOTICE_EVENT);
+    });
+});
 
 describe('skippedLabel: the skipped span on the player clock', () => {
     it('reads like the player time: m:ss, h:mm:ss past an hour', () => {
@@ -19,21 +134,18 @@ describe('skippedLabel: the skipped span on the player clock', () => {
     });
 });
 
-describe('skippedSeconds: what the shell signal carries', () => {
-    it('takes a positive number of seconds', () => {
-        expect(skippedSeconds({ skippedSeconds: 4.2 })).toBe(4.2);
+describe('the words and the place', () => {
+    it('are plain', () => {
+        expect(en.PLAYER_HOLE_NO_PEER).toBe('No peer has this part');
+        expect(en.PLAYER_HOLE_SKIP_AHEAD).toBe('Skip ahead');
+        // What a screen reader says starts with what the button shows.
+        expect(en.PLAYER_HOLE_SKIP_AHEAD_LABEL.startsWith(en.PLAYER_HOLE_SKIP_AHEAD)).toBe(true);
+        expect(en.PLAYER_HOLE_SKIPPED.replace('{{duration}}', skippedLabel(4))).toBe('Skipped 0:04');
+        expect(en.PLAYER_HOLE_SKIP_FAILED).toBe('Couldn\'t skip this part');
     });
 
-    it('throws on anything else', () => {
-        for (const bad of [undefined, null, {}, { skippedSeconds: '4' }, { skippedSeconds: 0 }, { skippedSeconds: -3 }, { skippedSeconds: NaN }]) {
-            expect(() => skippedSeconds(bad)).toThrow(/skippedSeconds/);
-        }
-    });
-});
-
-describe('the sentence', () => {
-    it('says what was skipped and why, in plain words', () => {
-        const line = en.PLAYER_HOLE_SKIPPED.replace('{{duration}}', skippedLabel(4));
-        expect(line).toBe('Skipped 0:04, no peer has this part');
+    it('has its place in the player\'s prompt region, and moves no other prompt', () => {
+        const keys = orderPrompts([{ key: 'hole' }, { key: 'preload' }, { key: 'skip' }, { key: 'up-next' }]).map((item) => item.key);
+        expect(keys).toEqual(['preload', 'hole', 'up-next', 'skip']);
     });
 });
