@@ -1422,6 +1422,13 @@ mod tests {
         }
     }
 
+    /// mpv waits for data (`paused-for-cache`). A clock that stands still does
+    /// not say so by itself: on a busy machine it did for a second with 5 s
+    /// of data held (measured 2026-12-25).
+    fn out_of_data(mpv: &Mpv) -> bool {
+        mpv.get_property_string("paused-for-cache").as_deref() == Some("yes")
+    }
+
     fn poll_until(mpv: &Mpv, out: &mut ArmResult, timeout: Duration, mut ok: impl FnMut(&Mpv) -> bool) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -1473,7 +1480,15 @@ mod tests {
         // Refused until playback has started (as in thumbs.rs): retry.
         let start_at = format!("{}", hole_time - 6.0);
         assert!(poll_until(&mpv, &mut out, Duration::from_secs(15), |m| m.command(&["seek", &start_at, "absolute"]).is_ok()), "seek refused");
-        std::thread::sleep(Duration::from_secs(2));
+        // Playing: the clock has run a second from where the seek landed, and
+        // mpv is not short of data right now (it may be, on a busy machine).
+        let mut landed = None;
+        let playing = poll_until(&mpv, &mut out, Duration::from_secs(15), |m| {
+            let seeking = m.get_property_string("seeking").as_deref() != Some("no");
+            let Some(t) = prop_f64(m, "time-pos").filter(|_| !seeking) else { return false };
+            t >= *landed.get_or_insert(t) + 1.0 && !out_of_data(m)
+        });
+        assert!(playing, "playback never ran before the hole");
         out.snapshots.push(("playing", player_snapshot(&mpv)));
         // Play into the hole until the read parks and the clock stops.
         let mut last = (0.0, std::time::Instant::now());
@@ -1482,7 +1497,7 @@ mod tests {
             if (t - last.0).abs() > 0.01 {
                 last = (t, std::time::Instant::now());
             }
-            state.parked_now.load(Ordering::SeqCst) && last.1.elapsed() > Duration::from_secs(1)
+            state.parked_now.load(Ordering::SeqCst) && out_of_data(m) && last.1.elapsed() > Duration::from_secs(1)
         });
         assert!(stalled, "playback never stalled on the parked range");
         out.stalled_at = prop_f64(&mpv, "time-pos").unwrap_or(f64::NAN);
@@ -1798,7 +1813,7 @@ mod tests {
                 // The read parks on readahead, the playhead still behind.
                 ahead = Some(player_snapshot(m));
             }
-            parked && last.1.elapsed() > Duration::from_secs(1)
+            parked && out_of_data(m) && last.1.elapsed() > Duration::from_secs(1)
         });
         assert!(stalled, "playback never stalled on the parked range");
         out.snapshots.push(("parked, playhead behind", ahead.expect("parked")));

@@ -64,7 +64,8 @@ fn until(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) -> Duratio
     started.elapsed()
 }
 
-/// Wait until playback is stuck: the clock still for a second.
+/// Wait until playback is stuck: the clock still for a second, and mpv
+/// waiting for data (on a busy machine the clock alone stands still too).
 fn stalled(mpv: &Mpv) -> f64 {
     let mut last = (f64::NAN, Instant::now());
     until("playback stalls", HANG, || {
@@ -72,7 +73,7 @@ fn stalled(mpv: &Mpv) -> f64 {
         if (t - last.0).abs() > 0.01 || last.0.is_nan() {
             last = (t, Instant::now());
         }
-        last.1.elapsed() > Duration::from_secs(1)
+        last.1.elapsed() > Duration::from_secs(1) && mpv.get_property_string("paused-for-cache").as_deref() == Some("yes")
     });
     last.0
 }
