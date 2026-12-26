@@ -549,20 +549,26 @@ impl SourceFactory for ProbeSources {
 /// The player's reader ([`PlayerReader`]) driven synchronously from mpv's
 /// stream thread. A read of a missing piece parks (cancellable, like
 /// [`TorrentSource`]) until the piece arrives or the reader is released;
-/// a released read answers at once with an error, and so does a reread of
-/// the same offset within `holes::RELEASE_WINDOW` (until the seek).
+/// a released read answers at once with an error, and a reread of the same
+/// offset parks again until it is released too: the shell asks for as long
+/// as mpv's demuxer has not run the seek (`hole_skip::Seeks::ask_again`).
 ///
 /// Why: measured 2026-12-18 (`measure_release_arms_on_mkv_and_mp4`:
 /// production libmpv, CPU decode, generated 60 s H.264/AAC files, one 1 MiB
 /// range parked mid-file, the release right after `time-pos` is set unless
 /// the arm says otherwise; the test asserts what follows):
 ///
-/// - error for the window: a seek past the gap plays at its target in
-///   221-231 ms (MKV, MP4; 558-563 ms with the release 300 ms BEFORE the
-///   seek); a seek into the gap parks again (the hole is still seen); a
-///   seek back inside mpv's 128 KiB stream buffer (0.5 s GOP media) plays
-///   at once and then parks at the gap again. Never an end of file. MKV
-///   reads the released offset three times in all before it runs the seek.
+/// - an error for each read until the seek ran: a seek past the gap plays
+///   at its target at once (MKV, MP4, also with the first release 300 ms
+///   BEFORE the seek); a seek into the gap parks again (the hole is still
+///   seen); a seek back inside mpv's 128 KiB stream buffer (0.5 s GOP
+///   media) plays at once and then parks at the gap again. Never an end of
+///   file. MKV reads the released offset three times in all before it runs
+///   the seek.
+/// - an error for any reread within half a second (shipped until
+///   2026-12-26): the same, but a seek mpv answers from its stream buffer
+///   leaves the time running, and the demuxer that reads on to the gap in it
+///   ends the file.
 /// - one error only: MKV's second read parks with the seek still queued
 ///   behind it, so a seek past the gap, or back inside the buffer, never
 ///   runs (MP4 seeks after one).
@@ -754,7 +760,7 @@ fn spawn_tail_prefetch(
 mod tests {
     use super::*;
     use rillio_streaming_server::engine::Pick;
-    use rillio_streaming_server::holes::RELEASE_WINDOW;
+    use crate::hole_skip::{demuxer_seeks, SeekOps, Seeks};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
@@ -1209,9 +1215,9 @@ mod tests {
         Zeros,
         /// One read fails; the next read parks again.
         Error,
-        /// Reads at the released offset fail until the stream seeks or
-        /// [`RELEASE_WINDOW`] has passed (PlayerReader's release).
-        ErrorWindow,
+        /// As Error, and the reads after it are released too until mpv's
+        /// demuxer ran the seek: the shell's own seek ([`Seeks`]).
+        ErrorUntilSeek,
     }
 
     /// When the release happens relative to the seek.
@@ -1241,21 +1247,60 @@ mod tests {
         zero_bytes: AtomicU64,
         error_reads: AtomicU64,
         seeks: AtomicU64,
-        /// An ErrorWindow release: the offset and when it ends.
-        window: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
     }
 
     impl ParkState {
         /// As `HoleHub::release_player_reads`: only a read parked right now
         /// is released, once. Returns whether one was.
         fn release(&self) -> bool {
+            self.release_if(|| true)
+        }
+
+        /// The same, with its `held`: asked while the read is parked.
+        fn release_if(&self, held: impl FnOnce() -> bool) -> bool {
+            let parked = || self.parked_now.load(Ordering::SeqCst).then(|| self.parks.load(Ordering::SeqCst));
+            let read = {
+                let _released = self.released.lock().unwrap();
+                parked()
+            };
+            if read.is_none() || !held() {
+                return false;
+            }
             let mut released = self.released.lock().unwrap();
-            if !self.parked_now.load(Ordering::SeqCst) {
+            if parked() != read {
                 return false;
             }
             *released = true;
             self.wake.notify_all();
             true
+        }
+    }
+
+    /// What the shell's seek does to the player and the parked read.
+    struct ArmOps<'a> {
+        mpv: &'a Mpv,
+        state: &'a ParkState,
+    }
+
+    impl SeekOps for ArmOps<'_> {
+        fn set_time(&mut self, target: f64) -> Result<(), String> {
+            self.mpv.set_property("time-pos", &format!("{target:.3}"))
+        }
+        fn mark(&mut self) -> Option<u64> {
+            Some(0)
+        }
+        fn ran(&mut self) -> Option<u64> {
+            demuxer_seeks(self.cache_state().as_deref())
+        }
+        fn release(&mut self, _mark: u64, ran: Option<u64>) -> usize {
+            let state = self.state;
+            usize::from(state.release_if(|| self.ran() == ran))
+        }
+        fn seeking(&mut self) -> Option<bool> {
+            self.mpv.get_property_string("seeking").map(|v| v == "yes")
+        }
+        fn cache_state(&mut self) -> Option<String> {
+            self.mpv.get_property_string("demuxer-cache-state")
         }
     }
 
@@ -1279,16 +1324,6 @@ mod tests {
         }
         fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
             if self.hole.contains(&self.pos) {
-                {
-                    let mut window = self.state.window.lock().unwrap();
-                    match *window {
-                        Some((at, until)) if at == self.pos && std::time::Instant::now() < until => {
-                            self.state.error_reads.fetch_add(1, Ordering::SeqCst);
-                            return Err("released: the piece is missing".into());
-                        }
-                        _ => *window = None,
-                    }
-                }
                 let mut released = self.state.released.lock().unwrap();
                 self.state.parks.fetch_add(1, Ordering::SeqCst);
                 self.state.parked_now.store(true, Ordering::SeqCst);
@@ -1312,12 +1347,7 @@ mod tests {
                         self.state.zero_bytes.fetch_add(n as u64, Ordering::SeqCst);
                         Ok(n)
                     }
-                    Answer::Error => {
-                        self.state.error_reads.fetch_add(1, Ordering::SeqCst);
-                        Err("released: the piece is missing".into())
-                    }
-                    Answer::ErrorWindow => {
-                        *self.state.window.lock().unwrap() = Some((self.pos, std::time::Instant::now() + RELEASE_WINDOW));
+                    Answer::Error | Answer::ErrorUntilSeek => {
                         self.state.error_reads.fetch_add(1, Ordering::SeqCst);
                         Err("released: the piece is missing".into())
                     }
@@ -1331,7 +1361,6 @@ mod tests {
         }
         fn seek(&mut self, pos: u64) -> Result<u64, String> {
             self.state.seeks.fetch_add(1, Ordering::SeqCst);
-            *self.state.window.lock().unwrap() = None;
             self.pos = self.file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
             Ok(self.pos)
         }
@@ -1524,7 +1553,18 @@ mod tests {
 
         let seeks_before = state.seeks.load(Ordering::SeqCst);
         let started = std::time::Instant::now();
+        let mut seeks = Seeks::default();
+        // When the shell looks at its seek next (hole_skip::PlayerSeeks).
+        let mut look_at = None;
         match order {
+            _ if answer == Answer::ErrorUntilSeek => {
+                if order == Order::BeforeSeek {
+                    out.released = state.release();
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                out.released |= seeks.seek_with(out.target, &mut ArmOps { mpv: &mpv, state: &state }).unwrap() > 0;
+                look_at = Some(std::time::Instant::now() + crate::hole_skip::ASK_ON);
+            }
             Order::Never => mpv.set_property("time-pos", &target).unwrap(),
             Order::RightAfterSeek | Order::IntoTheHole | Order::WithinBuffer => {
                 mpv.set_property("time-pos", &target).unwrap();
@@ -1541,7 +1581,15 @@ mod tests {
         // clock past the target by PLAYING_PROOF.
         const PLAYING_PROOF: f64 = 0.25;
         let mut at_target = playing_at(out.stalled_at, out.target, PLAYING_PROOF);
-        if poll_until(&mpv, &mut out, Duration::from_secs(8), |m| at_target(prop_f64(m, "time-pos"))) {
+        let landed_in_time = poll_until(&mpv, &mut out, Duration::from_secs(8), |m| {
+            let now = std::time::Instant::now();
+            if look_at.is_some_and(|t| t <= now) {
+                // The arm's one seek.
+                look_at = seeks.ask_again(1, now, &mut ArmOps { mpv: m, state: &state }).map(|wait| now + wait);
+            }
+            at_target(prop_f64(m, "time-pos"))
+        });
+        if landed_in_time {
             out.seek_latency = Some(started.elapsed());
             let landed = prop_f64(&mpv, "time-pos").unwrap();
             out.plays_on = poll_until(&mpv, &mut out, Duration::from_secs(5), |m| prop_f64(m, "time-pos").is_some_and(|t| t > landed + 1.0));
@@ -1590,10 +1638,10 @@ mod tests {
             ("hole", Answer::Zeros, Order::IntoTheHole),
             ("hole", Answer::Error, Order::IntoTheHole),
             ("hole-g12", Answer::Error, Order::WithinBuffer),
-            ("hole", Answer::ErrorWindow, Order::RightAfterSeek),
-            ("hole", Answer::ErrorWindow, Order::BeforeSeek),
-            ("hole", Answer::ErrorWindow, Order::IntoTheHole),
-            ("hole-g12", Answer::ErrorWindow, Order::WithinBuffer),
+            ("hole", Answer::ErrorUntilSeek, Order::RightAfterSeek),
+            ("hole", Answer::ErrorUntilSeek, Order::BeforeSeek),
+            ("hole", Answer::ErrorUntilSeek, Order::IntoTheHole),
+            ("hole-g12", Answer::ErrorUntilSeek, Order::WithinBuffer),
             ("hole-g12", Answer::Zeros, Order::WithinBuffer),
         ];
         for container in ["mkv", "mp4"] {
@@ -1616,15 +1664,15 @@ mod tests {
                 match (answer, order) {
                     (_, Order::Never) => assert_eq!(r.seek_latency, None, "{arm}: without a release a seek never runs"),
                     // PlayerSource's answer.
-                    (Answer::ErrorWindow, Order::RightAfterSeek | Order::BeforeSeek | Order::WithinBuffer) => {
+                    (Answer::ErrorUntilSeek, Order::RightAfterSeek | Order::BeforeSeek | Order::WithinBuffer) => {
                         assert!(r.seek_latency.is_some_and(|l| l < SEEK_PROMPT), "{arm}: the seek plays at once ({:?})", r.seek_latency);
                         assert_eq!(r.stream_seeks, 1, "{arm}: by a stream seek");
                     }
-                    (Answer::ErrorWindow, Order::IntoTheHole) => {
+                    (Answer::ErrorUntilSeek, Order::IntoTheHole) => {
                         assert_eq!(r.seek_latency, None, "{arm}: nothing plays inside the gap");
                         assert!(r.parks >= 2, "{arm}: the read parks again, so the hole is still seen");
                     }
-                    // Why a window and not one answer: MKV's resync reads the
+                    // Why it is asked for again: MKV's resync reads the
                     // released offset again before it runs the seek.
                     (Answer::Error, Order::RightAfterSeek) if container == "mkv" => {
                         assert_eq!(r.seek_latency, None, "{arm}: one failed read does not let MKV's seek through");

@@ -29,7 +29,7 @@ use librqbit_sha1_wrapper::{ISha1, Sha1};
 use rillio_streaming_server::engine::{write_torrent_settings, EngineEnv, Handle, Pick};
 use librqbit::PieceStop;
 use rillio_streaming_server::holes::{
-    PlayerReader, ReadOutcome, Role, DIALS_PATIENCE, JUMP_GRACE, MIN_SEARCH_INTERVAL, RELEASE_WINDOW, SEARCH_SETTLE, WATCH_TICK,
+    PlayerReader, ReadOutcome, Role, DIALS_PATIENCE, JUMP_GRACE, MIN_SEARCH_INTERVAL, SEARCH_SETTLE, WATCH_TICK,
 };
 use rillio_streaming_server::types::TorrentSettings;
 use rillio_streaming_server::{router, Config, Engine};
@@ -218,7 +218,7 @@ const LEAD: u64 = 1000;
 /// Ask for the release of the player's read as the shell does while its seek
 /// has not run: again and again, until one is given.
 async fn release_when_due(a: &Engine, ih: &str) {
-    while a.release_player_reads(ih, a.player_read_mark()) == 0 {
+    while a.release_player_reads(ih, a.player_read_mark(), || true) == 0 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -306,7 +306,7 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     tokio::time::sleep(WATCH_TICK).await;
     while announces.try_recv().is_ok() {}
     assert!(extra_announces.try_recv().is_err(), "the search's tracker is not announced to before a search");
-    assert_eq!(a.release_player_reads(&ih, a.player_read_mark()), 0, "no read is parked: nothing is released");
+    assert_eq!(a.release_player_reads(&ih, a.player_read_mark(), || true), 0, "no read is parked: nothing is released");
     let round_before = handle.peer_search_round();
 
     // (b) AFTER: the player's read parks; the engine searches, then reports
@@ -327,7 +327,7 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
         let open = a.open_hole(event.reader, event.at);
         assert_eq!(open, Some(event.gap_start..event.gap_end), "the read is still parked on the reported hole");
         let released_at = Instant::now();
-        let released = a.release_player_reads(&ih, a.player_read_mark());
+        let released = a.release_player_reads(&ih, a.player_read_mark(), || true);
         (announced, event, released_at, released)
     });
     let returned = Instant::now();
@@ -356,9 +356,9 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE), "a released read of the missing piece answers at once, to the piece's end");
     assert!(release_latency < PROMPT, "a release frees the parked read promptly ({release_latency:?})");
     // A demuxer that reads the same offset again before it runs the seek
-    // (MKV's resync does) is answered too, within the window.
-    let again = tokio::time::timeout(PROMPT, player.read(&mut buf)).await.expect("a reread at the released offset answers at once");
-    assert_eq!(again.unwrap(), ReadOutcome::Released(PIECE));
+    // (MKV's resync does) is answered when asked again.
+    let (again, ()) = tokio::join!(tokio::time::timeout(PROMPT, player.read(&mut buf)), release_when_due(&a, &ih));
+    assert_eq!(again.expect("a reread asked for again answers at once").unwrap(), ReadOutcome::Released(PIECE));
     assert!(a.open_hole(event.reader, event.at).is_none(), "a read that returned is no longer parked on the hole");
 
     // The demuxer, back from its read, runs the queued seek: past the gap.
@@ -375,33 +375,20 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     assert!(!have(&handle, MISSING), "the missing piece is never marked as had");
     assert_eq!(handle.stats().progress_bytes, ((PIECES - 1) * PIECE) as u64, "progress excludes the missing piece");
 
-    // A seek ends a release: the missing piece is waited for again, even
-    // inside the window (where a reread without a seek is answered, above).
-    read_up_to(&mut player, (MISSING * PIECE) as u64).await;
-    let (outcome, released_at) = tokio::join!(player.read(&mut buf), async {
-        wait_for("the read parks", || a.release_player_reads(&ih, a.player_read_mark()) == 1).await;
-        Instant::now()
-    });
-    assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE));
-    player.seek((MISSING * PIECE) as u64).await.unwrap();
-    let seeked_after = released_at.elapsed();
-    assert!(seeked_after < RELEASE_WINDOW, "the seek comes inside the release window ({seeked_after:?}), so the window cannot be what ends it");
-    assert!(
-        tokio::time::timeout(PARK_PROOF, player.read(&mut buf)).await.is_err(),
-        "after its seek a released reader parks on a missing piece again"
-    );
-    // A release with no seek after it (mpv answered the seek from its
-    // buffer) ends with its window: the offset is waited for again.
+    // A release answers one read. With no seek of the stream after it (mpv
+    // answered the seek from its buffer) the same offset is waited for again
+    // at once, and an ask for a seek that ran releases nothing.
     read_up_to(&mut player, (MISSING * PIECE) as u64).await;
     let (outcome, ()) = tokio::join!(player.read(&mut buf), async {
-        wait_for("the read parks", || a.release_player_reads(&ih, a.player_read_mark()) == 1).await;
+        wait_for("the read parks", || a.release_player_reads(&ih, a.player_read_mark(), || true) == 1).await;
     });
     assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE));
-    tokio::time::sleep(RELEASE_WINDOW).await;
-    assert!(
-        tokio::time::timeout(PARK_PROOF, player.read(&mut buf)).await.is_err(),
-        "past the release window, the same offset parks again"
-    );
+    let (read, released) = tokio::join!(tokio::time::timeout(PARK_PROOF, player.read(&mut buf)), async {
+        tokio::time::sleep(PARK_PROOF / 2).await;
+        a.release_player_reads(&ih, a.player_read_mark(), || false)
+    });
+    assert!(read.is_err(), "the read after a released one parks again: {read:?}");
+    assert_eq!(released, 0, "the seek ran: nothing is released for it");
 
     // A read the reader jumped to (a seek and no data since, as MKV's read
     // of its index on a first seek) is not released at once: released, the
@@ -412,7 +399,7 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     let jumped_at = Instant::now();
     let (outcome, asked) = tokio::join!(player.read(&mut buf), async {
         tokio::time::sleep(WATCH_TICK).await;
-        assert_eq!(a.release_player_reads(&ih, a.player_read_mark()), 0, "a read the reader jumped to is not released at once");
+        assert_eq!(a.release_player_reads(&ih, a.player_read_mark(), || true), 0, "a read the reader jumped to is not released at once");
         let asked = Instant::now();
         release_when_due(&a, &ih).await;
         asked
@@ -432,7 +419,7 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     assert_eq!(player.read(&mut first).await.unwrap(), ReadOutcome::Data(LEAD as usize), "the bytes before the missing piece");
     let (outcome, released_at_once) = tokio::join!(player.read(&mut buf), async {
         tokio::time::sleep(WATCH_TICK).await;
-        let at_once = a.release_player_reads(&ih, a.player_read_mark());
+        let at_once = a.release_player_reads(&ih, a.player_read_mark(), || true);
         release_when_due(&a, &ih).await;
         at_once
     });
@@ -467,7 +454,7 @@ async fn a_hole_is_searched_reported_skipped_and_still_downloads_when_a_peer_bri
     // plays on from it before it meets a hole.
     tokio::time::sleep(JUMP_GRACE).await;
     let released_at = Instant::now();
-    a.release_player_reads(&ih, a.player_read_mark());
+    a.release_player_reads(&ih, a.player_read_mark(), || true);
     let chunk = tokio::time::timeout(PROMPT, players.chunk()).await.expect("released promptly").unwrap().unwrap();
     eprintln!("[http] player response released after {:?}: {} bytes", released_at.elapsed(), chunk.len());
     assert!(!chunk.is_empty() && chunk.len() <= PIECE && chunk.iter().all(|&b| b == 0), "the stand-in is zeros, at most to the piece's end");
@@ -724,7 +711,7 @@ async fn a_park_is_stuck_only_on_its_own_hole_verdict() {
         wait_for("B is gone", || handle.piece_picture(MISSING as u32..MISSING as u32 + 1).is_ok_and(|p| p.live_peers == 0)).await;
         tokio::time::sleep(WATCH_TICK * 3).await;
         let peerless = stuck();
-        a.release_player_reads(&ih, a.player_read_mark());
+        a.release_player_reads(&ih, a.player_read_mark(), || true);
         (before, event, on_verdict, peerless)
     });
     let ((before_after, before), event, on_verdict, peerless) = checks;
@@ -798,7 +785,7 @@ async fn an_earlier_parks_search_never_settles_a_new_park() {
             first_round.is_some()
         })
         .await;
-        wait_for("the first park is released", || a.release_player_reads(&ih, a.player_read_mark()) == 1).await;
+        wait_for("the first park is released", || a.release_player_reads(&ih, a.player_read_mark(), || true) == 1).await;
         first_round.unwrap()
     });
     assert_eq!(outcome.unwrap(), ReadOutcome::Released(PIECE));
@@ -847,7 +834,7 @@ async fn asked_for(a: &Engine, ih: &str, mark: u64, long: Duration) -> usize {
     let started = Instant::now();
     let mut released = 0;
     while started.elapsed() < long {
-        released += a.release_player_reads(ih, mark);
+        released += a.release_player_reads(ih, mark, || true);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     released
@@ -888,7 +875,7 @@ async fn a_release_never_answers_a_read_begun_after_its_seek() {
     player.seek(gap + 1).await.unwrap();
     let (read, refused) = tokio::join!(tokio::time::timeout(past_the_grace, player.read(&mut buf)), async {
         tokio::time::sleep(WATCH_TICK).await;
-        a.release_player_reads(&ih, a.player_read_mark())
+        a.release_player_reads(&ih, a.player_read_mark(), || true)
     });
     assert_eq!(refused, 0, "asked within JUMP_GRACE");
     assert!(read.is_err(), "a refused ask answered the read later: {read:?}");
@@ -917,7 +904,7 @@ async fn a_reader_an_earlier_seek_asked_for_is_released_though_it_opened_after_t
     let mut reader = a.player_reader_at(&handle, 0, Role::Player, gap, earlier).await.unwrap();
     let (read, ()) = tokio::join!(tokio::time::timeout(past_the_grace, reader.read(&mut buf)), async {
         let deadline = Instant::now() + past_the_grace;
-        while a.release_player_reads(&ih, mark) == 0 && Instant::now() < deadline {
+        while a.release_player_reads(&ih, mark, || true) == 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });

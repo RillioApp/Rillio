@@ -3825,10 +3825,13 @@ impl Engine {
     /// which began after it, and not a read within
     /// [`crate::holes::JUMP_GRACE`] of the reader's last jump. The reader's
     /// next read waits again: ask again for as long as the seek has not run
-    /// (a demuxer may need more than one read to get back to it). Returns how
-    /// many parked reads were released.
-    pub fn release_player_reads(&self, info_hash: &str, mark: u64) -> usize {
-        self.holes.release_player_reads(&info_hash.to_ascii_lowercase(), mark)
+    /// (a demuxer may need more than one read to get back to it). `held` says
+    /// whether it still has not: it is asked while the reads to release are
+    /// parked, and only those are released, so a player that runs seeks on
+    /// the thread that reads never gets a release for a seek that ran.
+    /// Returns how many parked reads were released.
+    pub fn release_player_reads(&self, info_hash: &str, mark: u64, held: impl FnOnce() -> bool) -> usize {
+        self.holes.release_player_reads(&info_hash.to_ascii_lowercase(), mark, held)
     }
 
     /// Holes the player's reads are parked on, as they are found.

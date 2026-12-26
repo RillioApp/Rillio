@@ -489,7 +489,7 @@ fn over_http_the_viewers_seek_gets_a_resyncing_demuxer_through_the_gap() {
     let time = |piece: usize| (piece * PIECE) as f64 / rig.file_len as f64 * duration;
     seek_when_taken(&mpv, &rig, &seeks, time(missing) - 5.0);
     // Zeros with no seek to run: the demuxer resyncs and parks in the gap.
-    until("zeros into the demuxer", HANG, || rig.a.release_player_reads(&rig.ih, rig.a.player_read_mark()) == 1);
+    until("zeros into the demuxer", HANG, || rig.a.release_player_reads(&rig.ih, rig.a.player_read_mark(), || true) == 1);
     let stuck = stalled(&mpv);
     let target = time(missing + 1) + 5.0;
     let released = seeks.seek(&mpv, Some(&rig.a), target).unwrap();
@@ -500,7 +500,7 @@ fn over_http_the_viewers_seek_gets_a_resyncing_demuxer_through_the_gap() {
     rig.finish();
 }
 
-/// "Soon" for a seek held by a resync: RELEASE_WINDOW before it is asked for
+/// "Soon" for a seek held by a resync: SEEK_TOLD before it is asked for
 /// again, a few asks ASK_ON apart for the 256 KiB gap, and the seek itself.
 const RESYNC_PROMPT: Duration = Duration::from_secs(3);
 
@@ -693,20 +693,17 @@ fn run_main(name: &str) {
     rig.finish();
 }
 
-/// KNOWN LIMIT, asserted as it is today (found 2026-12-25): a seek past a gap
-/// whose keyframe lies just before that gap, within what mpv's stream buffer
-/// still holds, ends the file: the viewer's own seek and a click's landing
-/// alike. It takes a keyframe less than that buffer (128 KiB) before the gap,
-/// and the next one past the seek's target. The end is measured here; why is
-/// inferred: mpv reaches the keyframe with no seek of the stream, so nothing
-/// ends the release the seek was given. Reading on from the keyframe, the
-/// demuxer meets the released offset again within RELEASE_WINDOW, gets the
-/// read error with no seek queued behind it this time, and takes it for the
-/// end of the file. When this fails, the limit is gone: assert instead that
-/// the seek waits at the gap, and that the landing is given up on.
+/// Fixed 2026-12-26: a seek past a gap whose keyframe lies just before that
+/// gap, within what mpv's stream buffer (128 KiB) still holds, and the next
+/// keyframe past the seek's target. The demuxer runs it with no seek of the
+/// stream, reads on from the keyframe and meets the gap again: that read is
+/// the seek's own and waits for its piece. It used to be released (mpv says
+/// `seeking` all the while), and mpv took the read error, with no seek queued
+/// behind it, for the end of the file. Now the viewer's own seek waits at the
+/// gap, a click's landing is given up on, and the next seek plays.
 #[test]
 #[ignore = "end to end: needs RILLIO_LIBMPV and RILLIO_HOLE_MEDIA with hole-g240.mkv and hole-g240.mkv.packets.csv (commands: hole_skip::test_media)"]
-fn known_limit_a_seek_past_the_gap_from_a_keyframe_in_mpvs_buffer_ends_the_file() {
+fn a_seek_past_the_gap_from_a_keyframe_in_mpvs_buffer_waits_at_the_gap() {
     init_tracing();
     const PIECE: usize = 32 * 1024;
     let data = std::fs::read(test_media::path("hole-g240.mkv")).unwrap();
@@ -723,8 +720,11 @@ fn known_limit_a_seek_past_the_gap_from_a_keyframe_in_mpvs_buffer_ends_the_file(
         assert!(stuck < key.0, "stuck before the keyframe is shown: {stuck:.2}s");
         // What came before the seek under test.
         while !matches!(mpv.wait_event(0.0), MpvEvent::Empty) {}
+        let demuxer_ran = || demuxer_seeks(mpv.get_property_string("demuxer-cache-state").as_deref());
+        let ran = demuxer_ran().expect("mpv counts its demuxer's seeks");
+        rig.a.mark_player_seeks(&rig.ih, 0);
+        let mut skipper = Skipper::default();
         let target = if click {
-            let mut skipper = Skipper::default();
             skipper.report(rig.wait_hole(missing));
             let id = offered(&mpv, &rig, &seeks, load, &mut skipper);
             skipper.click(id);
@@ -738,33 +738,56 @@ fn known_limit_a_seek_past_the_gap_from_a_keyframe_in_mpvs_buffer_ends_the_file(
             target
         };
         let sought = Instant::now();
-        let ended = loop {
-            if let MpvEvent::EndFile { reason, .. } = mpv.wait_event(0.1) {
-                break Some(reason);
-            }
-            if sought.elapsed() > PARK_WATCH {
-                break None;
+        let mut ended = None;
+        let mut watch = |what: &str, watched: Duration| {
+            let from = Instant::now();
+            while from.elapsed() < watched {
+                if let MpvEvent::EndFile { reason, .. } = mpv.wait_event(0.01) {
+                    ended = Some(reason);
+                }
+                assert_eq!(ended, None, "click {click}: the file ended {:?} after the seek ({what})", sought.elapsed());
             }
         };
+        watch("the seek", PARK_WATCH);
+        let (now_ran, sought_to, seeking) = (demuxer_ran(), rig.a.lowest_player_seek(&rig.ih, 0), mpv.get_property_string("seeking"));
         eprintln!(
-            "[buffer] click {click}: keyframe {:.2}s, {} bytes before the gap; stalled at {stuck:.2}s, seek to {target:.2}s; the file ended (mpv's reason) {ended:?} after {:?}",
+            "[buffer] click {click}: keyframe {:.2}s, {} bytes before the gap; stalled at {stuck:.2}s, seek to {target:.2}s; the file goes on after {:?}; demuxer seeks {ran} -> {now_ran:?}, stream seek to {sought_to:?}, seeking {seeking:?}",
             key.0,
             missing * PIECE - key.1 as usize,
             sought.elapsed()
         );
-        assert_eq!(ended, Some(MPV_END_FILE_EOF), "click {click}: the known limit");
+        assert_eq!((now_ran, sought_to), (Some(ran + 1), None), "the demuxer ran the seek, from mpv's buffer (the case under test)");
+        assert_eq!(seeking.as_deref(), Some("yes"), "the seek waits for the gap's data");
+        if click {
+            let gave_up = loop {
+                match look(&mpv, &rig, &seeks, load, &mut skipper).as_slice() {
+                    [] => {}
+                    [Did::GaveUp { back_to }] => break *back_to,
+                    other => panic!("the landing is given up on: {other:?}"),
+                }
+                watch("until the landing is given up on", SKIP_POLL);
+                assert!(sought.elapsed() < HANG, "the landing is given up on within {HANG:?}");
+            };
+            eprintln!("[buffer] the landing was given up on after {:?}, back to {gave_up:.2}s", sought.elapsed());
+            watch("the seek back", HOLD_PROOF);
+        }
+        // The player is not dead: the viewer's next seek plays.
+        let back = key.0 - 6.0;
+        let released = seeks.seek(&mpv, Some(&rig.a), back).unwrap();
+        let took = until("the next seek plays", HANG, || num(&mpv, "time-pos").is_some_and(|t| t >= back + PLAYING_PROOF && t < stuck - 1.0));
+        eprintln!("[buffer] click {click}: the next seek, back to {back:.1}s, released {released}, playing after {took:?}");
+        if !click {
+            assert_eq!(released, 1, "the seek was waiting in one read, parked at the gap");
+        }
         drop(mpv);
         rig.finish();
     }
 }
 
-/// mpv_end_file_reason: the end of the file was reached.
-const MPV_END_FILE_EOF: std::ffi::c_int = 0;
-
-/// How long the seek of the known limit is watched for the file's end: twice
-/// over anything the asks for it do (RELEASE_WINDOW, then every ASK_ON).
-const PARK_WATCH: Duration = Duration::from_secs(10);
-
+/// How long the seek above is watched for the file's end: well over the
+/// 0.5 s in which the bug showed after the release, which itself may come
+/// JUMP_GRACE (5 s) after the reader's last jump.
+const PARK_WATCH: Duration = Duration::from_secs(9);
 /// The video packets of a test file and its keyframes (seconds, byte), from
 /// its ffprobe packet list `csv` (see `hole_skip::test_media`).
 fn packets(csv: &str) -> (Vec<(f64, u64)>, Vec<(f64, u64)>) {

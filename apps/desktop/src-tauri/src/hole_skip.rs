@@ -13,9 +13,13 @@
 //!    seek is ever released, and it is asked for again until the seek ran
 //!    ([`Seeks::ask_again`]). A seek mpv answers from its own cache (the HTTP
 //!    route only, see 2) releases nothing.
-//!    Known limit: a seek past the gap whose keyframe mpv still holds in its
-//!    stream buffer, just before the gap, makes mpv end the file
-//!    (`e2e::known_limit_a_seek_past_the_gap_from_a_keyframe_in_mpvs_buffer_ends_the_file`).
+//!    Over `rillio://` "ran" is mpv's own count of the seeks its demuxer
+//!    thread ran ([`demuxer_seeks`]), looked at while the read is parked: a
+//!    seek past the gap whose keyframe mpv still holds in its stream buffer,
+//!    just before the gap, runs with no seek of the stream, and the demuxer
+//!    reads on to the gap. That read waits like any other
+//!    (`e2e::a_seek_past_the_gap_from_a_keyframe_in_mpvs_buffer_waits_at_the_gap`;
+//!    released, it was the end of the file to mpv).
 //! 2. OFFER TO SKIP THE HOLE, NEVER SKIP IT UNASKED (Michael 2026-12-26:
 //!    "lets make it a gap skip button, never automatic"). The engine reports
 //!    a hole under the player's read ([`HoleEvent`]); the read may be parked
@@ -63,9 +67,8 @@
 //!    search is refused (every private one) never gets the engine's verdict,
 //!    so nothing is ever offered there (`rillio_streaming_server::holes`).
 //!
-//! What a released read hands mpv (a read error over `rillio://`, for any
-//! reread of the released offset within the release window; one read's worth
-//! of zeros over HTTP), and why the release follows the seek: see
+//! What a released read hands mpv (a read error over `rillio://`; one read's
+//! worth of zeros over HTTP), and why the release follows the seek: see
 //! `stream_cb::PlayerSource`, `rillio_streaming_server::stream` and the
 //! measurements behind them.
 
@@ -73,7 +76,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use rillio_streaming_server::holes::{HoleEvent, ParkedHole, JUMP_GRACE, RELEASE_WINDOW};
+use rillio_streaming_server::holes::{HoleEvent, ParkedHole, JUMP_GRACE};
 use rillio_streaming_server::Engine;
 use serde_json::Value;
 
@@ -144,8 +147,21 @@ pub(crate) const SKIP_POLL: Duration = Duration::from_millis(250);
 /// released a read. Over HTTP a release hands mpv one body chunk of zeros (64
 /// KiB), and a demuxer that resyncs needs them up to the gap's end before it
 /// looks at the queued seek: at this pace the rest of a 4 MiB piece takes
-/// about 1.3 s. An ask that released nothing waits [`SKIP_POLL`].
-const ASK_ON: Duration = Duration::from_millis(20);
+/// about 1.3 s. Over `rillio://` a release fails one read, and MKV reads the
+/// offset three times before it runs the seek (stream_cb
+/// `measure_release_arms_on_mkv_and_mp4`): two more asks. An ask that
+/// released nothing waits [`SKIP_POLL`], or this long too within
+/// [`REREAD_SOON`] over `rillio://`.
+pub(crate) const ASK_ON: Duration = Duration::from_millis(20);
+
+/// How long after a release (or the seek) a read of the demuxer's is expected
+/// to park at the gap: it rereads at once, so half a second is a wide margin.
+const REREAD_SOON: Duration = Duration::from_millis(500);
+
+/// How long after a seek is queued mpv may not report it (`seeking`) yet: its
+/// core takes the seek up on its next round, milliseconds later on an idle
+/// machine, so half a second is a wide margin.
+const SEEK_TOLD: Duration = Duration::from_millis(500);
 
 /// How long a seek may go on with nothing released for it before it counts as
 /// held for good. A read that holds a seek is released at the latest
@@ -212,15 +228,35 @@ pub(crate) fn cached(cache_state: Option<&str>, target: f64) -> bool {
     cache_ranges(cache_state).0.iter().any(|&(start, end)| start <= target && target <= end)
 }
 
+/// How many seeks mpv's demuxer thread ran, from `demuxer-cache-state` (demux.c
+/// counts one as it starts to run it). mpv's `seeking` does not tell: it
+/// stays on until playback restarts at the target, long after the demuxer
+/// ran the seek (measured 2026-12-26: on until the file ended). `None` with no
+/// demuxer (no file loaded).
+pub(crate) fn demuxer_seeks(cache_state: Option<&str>) -> Option<u64> {
+    let state = serde_json::from_str::<Value>(cache_state?).ok()?;
+    let count = state.get("debug-low-level-seeks").and_then(Value::as_u64);
+    if count.is_none() {
+        tracing::error!("holes: this libmpv's demuxer-cache-state has no debug-low-level-seeks: whether a seek ran cannot be told, and one past a gap may end the file");
+    }
+    count
+}
+
 /// What a seek does to the player and the engine ([`Seeks::seek_with`]).
 pub(crate) trait SeekOps {
     fn set_time(&mut self, target: f64) -> Result<(), String>;
     /// Where the playing torrent's reads stand (`Engine::player_read_mark`);
     /// `None` when what plays is no torrent of the engine's.
     fn mark(&mut self) -> Option<u64>;
-    /// Release the playing torrent's parked reads that began before `mark`;
-    /// how many.
-    fn release(&mut self, mark: u64) -> usize;
+    /// How many seeks the demuxer ran ([`demuxer_seeks`]), when the thread
+    /// that runs them is the one in the parked read: over `rillio://`.
+    /// `None` over HTTP, where the parked read is the server's: mpv may run
+    /// a seek and then read on through the old response to get there, so
+    /// that read may hold the seek still.
+    fn ran(&mut self) -> Option<u64>;
+    /// Release the playing torrent's parked reads that began before `mark`,
+    /// if [`Self::ran`] still answers `ran` while they are parked; how many.
+    fn release(&mut self, mark: u64, ran: Option<u64>) -> usize;
     /// mpv's `seeking` and `demuxer-cache-state`.
     fn seeking(&mut self) -> Option<bool>;
     fn cache_state(&mut self) -> Option<String>;
@@ -235,6 +271,9 @@ struct Queued {
     /// Where the torrent's reads stood before it was queued: only a read
     /// begun before that holds it (`Engine::release_player_reads`).
     mark: u64,
+    /// The seeks the demuxer had run before it was queued ([`SeekOps::ran`]).
+    ran: Option<u64>,
+    at: Instant,
     /// Since when nothing was released for it: when it was queued, or the
     /// last release.
     quiet_since: Instant,
@@ -313,17 +352,19 @@ impl Seeks {
         self.queued = None;
         let from_cache = cached(ops.cache_state().as_deref(), target);
         let mark = ops.mark();
+        let ran = ops.ran();
         ops.set_time(target)?;
         if from_cache {
             tracing::debug!("holes: seek to {target:.3}s answered from mpv's cache: nothing released");
             return Ok(0);
         }
         let Some(mark) = mark else { return Ok(0) };
-        self.queued = Some(Queued { seek: self.count, target, mark, quiet_since: Instant::now(), tell_held: true });
+        let at = Instant::now();
+        self.queued = Some(Queued { seek: self.count, target, mark, ran, at, quiet_since: at, tell_held: true });
         // AFTER the seek is queued: released before it, the stand-in is read
         // and the read parks again before the seek is there to run
         // (measured, stream_cb::PlayerSource).
-        let released = ops.release(mark);
+        let released = ops.release(mark, ran);
         tracing::debug!("holes: seek to {target:.3}s released {released} parked player reads");
         Ok(released)
     }
@@ -335,13 +376,20 @@ impl Seeks {
     /// as long as mpv is still in that seek. How long to wait before the next
     /// ask; `None` once the seek ran (or is answered from the cache, or
     /// another took its place), and nothing is ever released for it again.
-    fn ask_again(&mut self, seek: u64, now: Instant, ops: &mut impl SeekOps) -> Option<Duration> {
+    pub(crate) fn ask_again(&mut self, seek: u64, now: Instant, ops: &mut impl SeekOps) -> Option<Duration> {
         let queued = self.queued.as_mut().filter(|q| q.seek == seek)?;
-        if ops.seeking() != Some(true) || cached(ops.cache_state().as_deref(), queued.target) {
+        let ran = queued.ran.is_some() && ops.ran() != queued.ran;
+        let seeking = ops.seeking() == Some(true);
+        if !ran && !seeking && now.saturating_duration_since(queued.at) < SEEK_TOLD {
+            // Queued, and mpv does not say so yet: a read failed now would
+            // have no seek behind it.
+            return Some(ASK_ON);
+        }
+        if ran || !seeking || cached(ops.cache_state().as_deref(), queued.target) {
             self.queued = None;
             return None;
         }
-        let released = ops.release(queued.mark);
+        let released = ops.release(queued.mark, queued.ran);
         if released == 0 {
             if queued.held(now) {
                 tracing::error!(
@@ -349,7 +397,11 @@ impl Seeks {
                     queued.target
                 );
             }
-            return Some(SKIP_POLL);
+            // Over the byte plane the demuxer's next read of a released
+            // offset is on its way (measured 2026-12-26: not parked yet
+            // 20 ms later on a busy machine, twice in one seek).
+            let soon = queued.ran.is_some() && now.saturating_duration_since(queued.quiet_since) < REREAD_SOON;
+            return Some(if soon { ASK_ON } else { SKIP_POLL });
         }
         queued.quiet_since = now;
         tracing::debug!("holes: the seek to {:.3}s had not run yet: released {released} more parked player reads", queued.target);
@@ -377,15 +429,16 @@ impl PlayerSeeks {
     }
 
     /// Ask again for the seek queued last, if one is, until it ran. On a
-    /// thread of its own: it waits, and most seeks are over at its first
-    /// look. That look comes [`RELEASE_WINDOW`] after the seek: until then
-    /// the first release still answers rereads, and mpv has long said that
-    /// it is seeking (it may not in the first moment after a seek is queued).
+    /// thread of its own: it waits, and most seeks are over within a look or
+    /// two. Over `rillio://` the first look comes [`ASK_ON`] after the seek
+    /// (MKV needs more than the first release); over HTTP, where a release
+    /// feeds the demuxer zeros it may read past a seek it already ran,
+    /// [`SEEK_TOLD`] after it.
     pub(crate) fn see_through(&self, mpv: &Arc<Mpv>, engine: &Engine) {
-        let Some(seek) = self.lock().queued.as_ref().map(|q| q.seek) else { return };
+        let Some((seek, first)) = self.lock().queued.as_ref().map(|q| (q.seek, if q.ran.is_some() { ASK_ON } else { SEEK_TOLD })) else { return };
         let (seeks, mpv, engine): (Weak<Mutex<Seeks>>, Weak<Mpv>, Engine) = (Arc::downgrade(&self.0), Arc::downgrade(mpv), engine.clone());
         let spawned = std::thread::Builder::new().name("seek-through".into()).spawn(move || {
-            let mut wait = RELEASE_WINDOW;
+            let mut wait = first;
             loop {
                 std::thread::sleep(wait);
                 let (Some(seeks), Some(mpv)) = (seeks.upgrade(), mpv.upgrade()) else { return };
@@ -405,12 +458,15 @@ impl PlayerSeeks {
 struct PlayerOps<'a> {
     mpv: &'a Mpv,
     swarm: Option<(String, &'a Engine)>,
+    /// It plays over `rillio://`.
+    byte_plane: bool,
 }
 
 impl<'a> PlayerOps<'a> {
     fn new(mpv: &'a Mpv, engine: Option<&'a Engine>) -> Self {
-        let torrent = mpv.get_property_string("path").as_deref().and_then(stream_info_hash);
-        Self { mpv, swarm: torrent.zip(engine) }
+        let path = mpv.get_property_string("path");
+        let torrent = path.as_deref().and_then(stream_info_hash);
+        Self { mpv, swarm: torrent.zip(engine), byte_plane: path.is_some_and(|p| p.starts_with("rillio://")) }
     }
 }
 
@@ -423,8 +479,13 @@ impl SeekOps for PlayerOps<'_> {
         self.swarm.as_ref().map(|(_, engine)| engine.player_read_mark())
     }
 
-    fn release(&mut self, mark: u64) -> usize {
-        self.swarm.as_ref().map_or(0, |(ih, engine)| engine.release_player_reads(ih, mark))
+    fn ran(&mut self) -> Option<u64> {
+        self.byte_plane.then(|| demuxer_seeks(self.cache_state().as_deref())).flatten()
+    }
+
+    fn release(&mut self, mark: u64, ran: Option<u64>) -> usize {
+        let Some((ih, engine)) = self.swarm.clone() else { return 0 };
+        engine.release_player_reads(&ih, mark, || self.ran() == ran)
     }
 
     fn seeking(&mut self) -> Option<bool> {
@@ -1600,6 +1661,8 @@ mod tests {
         jumps: u64,
         /// The jump the parked read began at.
         read: u64,
+        /// The demuxer's seek count, over the byte plane.
+        ran: Option<u64>,
         seeking: bool,
         cache: &'static str,
         /// mpv refuses this many seeks.
@@ -1627,8 +1690,12 @@ mod tests {
             Some(self.jumps)
         }
 
-        fn release(&mut self, mark: u64) -> usize {
-            if self.read > mark {
+        fn ran(&mut self) -> Option<u64> {
+            self.ran
+        }
+
+        fn release(&mut self, mark: u64, ran: Option<u64>) -> usize {
+            if self.read > mark || self.ran != ran {
                 return 0;
             }
             self.ops.push(Op::Release);
@@ -1684,7 +1751,7 @@ mod tests {
         ops.ops.clear();
         // The seek ran; the same old read parks again later.
         ops.seeking = false;
-        assert_eq!(seeks.ask_again(1, t0(), &mut ops), None);
+        assert_eq!(seeks.ask_again(1, Instant::now() + SEEK_TOLD, &mut ops), None);
         ops.seeking = true;
         assert_eq!(seeks.ask_again(1, t0(), &mut ops), None, "over for good");
         assert_eq!(ops.ops, vec![], "nothing released once the seek ran");
@@ -1695,6 +1762,37 @@ mod tests {
         assert_eq!(seeks.ask_again(3, t0(), &mut ops), Some(ASK_ON));
         seeks.new_load();
         assert_eq!(seeks.ask_again(3, t0(), &mut ops), None, "another file");
+    }
+
+    #[test]
+    fn nothing_is_released_once_the_demuxer_ran_the_seek_though_mpv_is_still_in_it() {
+        // Measured 2026-12-26: a seek to a keyframe in mpv's stream buffer
+        // moves no read (no jump), and mpv says `seeking` until playback
+        // restarts at the target. The read then parked at the gap is the
+        // seek's own.
+        let mut seeks = Seeks::default();
+        let mut ops = FakeOps { ran: Some(1), ..FakeOps::default() };
+        assert_eq!(seeks.seek_with(31.4, &mut ops), Ok(1));
+        ops.ops.clear();
+        let queued = seeks.queued.as_ref().unwrap().at;
+        assert_eq!(seeks.ask_again(1, queued + ASK_ON, &mut ops), Some(ASK_ON), "mpv does not say yet that it seeks");
+        assert_eq!(ops.ops, vec![], "and nothing is released until it does");
+        ops.seeking = true;
+        assert_eq!(seeks.ask_again(1, queued + ASK_ON * 2, &mut ops), Some(ASK_ON), "MKV's rereads");
+        assert_eq!(std::mem::take(&mut ops.ops), vec![Op::Release]);
+        ops.read = 1; // stands in for a reread not parked yet
+        assert_eq!(seeks.ask_again(1, queued + ASK_ON * 3, &mut ops), Some(ASK_ON), "it parks any moment");
+        assert_eq!(seeks.ask_again(1, queued + ASK_ON * 2 + REREAD_SOON, &mut ops), Some(SKIP_POLL), "it did not");
+        ops.read = 0;
+        ops.ran = Some(2);
+        assert_eq!(seeks.ask_again(1, queued + ASK_ON * 3, &mut ops), None, "it ran");
+        assert_eq!(ops.ops, vec![]);
+    }
+
+    #[test]
+    fn the_demuxers_seeks_are_read_from_its_cache_state() {
+        assert_eq!(demuxer_seeks(Some(r#"{"seekable-ranges":[],"debug-low-level-seeks":2}"#)), Some(2));
+        assert_eq!(demuxer_seeks(None), None, "no file loaded");
     }
 
     #[test]

@@ -37,11 +37,17 @@
 //!    mark (still on its way through the socket, or the second one of a seek
 //!    that makes several) looks like the seek's own and is not released; the
 //!    seek then waits for that read's piece, and the shell logs it.
-//!    An ask answers only the read parked at that moment
-//!    ([`ReadOutcome::Released`]), and any read again at that same offset for
-//!    [`RELEASE_WINDOW`], so the demuxer thread comes back and runs the seek;
-//!    once the reader seeks or moves, or the window is over, a read waits for
-//!    its piece again. Nothing is remembered: a read that is not parked, or
+//!    An ask answers only the one read parked at that moment
+//!    ([`ReadOutcome::Released`]), so the demuxer thread comes back and runs
+//!    the seek; the next read, at the same offset too, waits for its piece
+//!    again. The ask names what still holds the seek, and that is looked at
+//!    while the read is parked: a read released is one that was parked
+//!    before that look and still is, and the thread in it ran nothing
+//!    meanwhile. (Until 2026-12-26 a release answered rereads of the offset
+//!    for half a second. A seek the player answered from its own buffer read
+//!    on to the gap inside that time, got the read error with no seek queued
+//!    behind it, and took it for the end of the file.)
+//!    Nothing is remembered: a read that is not parked, or
 //!    that parked within [`JUMP_GRACE`] of the reader's last jump (such as
 //!    MKV's index read on a first seek, which may span pieces: released, it
 //!    would cost the player its index), is not released, and the embedder
@@ -141,21 +147,6 @@ pub const DIALS_PATIENCE: Duration = Duration::from_secs(30);
 /// twice SEARCH_SETTLE keeps that wait short while a stuck playhead costs at
 /// most three lookups a minute.
 pub const MIN_SEARCH_INTERVAL: Duration = Duration::from_secs(20);
-
-/// How long a release holds for reads at the offset it was granted at. A
-/// demuxer may read the released offset more than once before it gets back
-/// to the queued seek: measured 2026-12-18 (desktop stream_cb
-/// `measure_release_arms_on_mkv_and_mp4`), MKV reads it three times in all
-/// before it runs the seek, and a release that answered only one read left
-/// the second parked with the seek still queued behind it (MP4 seeked after
-/// one). With this window a seek past the gap played in 221-231 ms, also
-/// with the release 300 ms before the seek, and one back inside mpv's
-/// stream buffer played and then parked at the gap again (no end of file
-/// anywhere). The demuxer rereads at once, so half a second is a wide margin;
-/// it is short so that a seek mpv answers without a stream seek (inside its
-/// stream buffer) cannot carry the release far: past it, or once the reader
-/// seeks or moves, a read waits for its piece again.
-pub const RELEASE_WINDOW: Duration = Duration::from_millis(500);
 
 /// How long after a reader's jump (its open, or a seek that moved it) a seek
 /// is refused the release of the reader's parked read. A read soon after a
@@ -325,13 +316,14 @@ impl Geometry {
 struct ParkFlags {
     /// Where the read is parked right now.
     at: Option<u64>,
+    /// How many reads of this reader parked so far: which one is parked now.
+    parks: u64,
     /// No release before this: [`JUMP_GRACE`] after the reader's last jump
     /// (its open, or a seek that moved it), whether or not data flowed since.
     hold_until: Option<Instant>,
-    /// A release: reads at this offset are answered without their piece
-    /// until the deadline ([`RELEASE_WINDOW`]), or until the reader seeks or
-    /// moves. Granted only to a read parked at that offset.
-    released: Option<(u64, Instant)>,
+    /// The read parked now is released: answered without its piece. It ends
+    /// with that read.
+    released: bool,
     /// The gap, as file offsets, while the latest verdict on this park is a
     /// hole.
     hole: Option<Range<u64>>,
@@ -350,27 +342,31 @@ pub struct ParkedHole {
 }
 
 impl ParkFlags {
-    /// A seek wants the parked read released: granted when there is one and
-    /// the reader's last jump is [`JUMP_GRACE`] old. Whether it was.
-    fn ask_release(&mut self, now: Instant) -> bool {
-        let Some(at) = self.at else { return false };
-        let granted = self.hold_until.is_none_or(|t| now >= t);
-        if granted {
-            self.released = Some((at, now + RELEASE_WINDOW));
-        }
-        granted
+    /// A read parks at `at`, not to be released before `hold_until`.
+    fn park(&mut self, at: u64, hold_until: Instant) {
+        self.at = Some(at);
+        self.parks += 1;
+        self.hold_until = Some(hold_until);
     }
 
-    /// Whether a read at `pos` is released now; drops a release that no
-    /// longer applies.
-    fn take_release(&mut self, pos: u64) -> bool {
-        match self.released {
-            Some((at, until)) if at == pos && Instant::now() < until => true,
-            _ => {
-                self.released = None;
-                false
-            }
-        }
+    /// The parked read's number, when a seek may have it released: there is
+    /// one, and the reader's last jump is [`JUMP_GRACE`] old.
+    fn releasable(&self, now: Instant) -> Option<u64> {
+        self.at?;
+        self.hold_until.is_none_or(|t| now >= t).then_some(self.parks)
+    }
+
+    /// Release the read numbered `park`, if it is still the one parked.
+    /// Whether it was.
+    fn release(&mut self, park: u64) -> bool {
+        let still = self.at.is_some() && self.parks == park;
+        self.released |= still;
+        still
+    }
+
+    /// The parked read returned, or was dropped, and a release with it.
+    fn unpark(&mut self) {
+        *self = Self { parks: self.parks, ..Self::default() };
     }
 }
 
@@ -401,16 +397,12 @@ impl Slot {
 }
 
 /// Clears a reader's park when its read returns or is dropped mid-park (a
-/// cancelled read, a closed HTTP response). A release outlives it (it ends
-/// on its own terms, see [`ParkFlags::released`]).
+/// cancelled read, a closed HTTP response).
 struct Unparked(Arc<Slot>);
 
 impl Drop for Unparked {
     fn drop(&mut self) {
-        let mut park = self.0.park();
-        park.at = None;
-        park.hold_until = None;
-        park.hole = None;
+        self.0.park().unpark();
     }
 }
 
@@ -472,20 +464,35 @@ impl HoleHub {
     }
 
     /// Release the parked read of every player reader of `info_hash` whose
-    /// reads began before `mark` and whose last jump is [`JUMP_GRACE`] old;
-    /// returns how many were.
-    pub(crate) fn release_player_reads(&self, info_hash: &str, mark: u64) -> usize {
-        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+    /// reads began before `mark` and whose last jump is [`JUMP_GRACE`] old,
+    /// if `held` says that the seek is still held; returns how many were.
+    /// `held` is asked with those reads parked, and with no lock taken: one
+    /// that returned meanwhile (its piece came), and whatever its reader
+    /// parks on next, is not released.
+    pub(crate) fn release_player_reads(&self, info_hash: &str, mark: u64, held: impl FnOnce() -> bool) -> usize {
         let now = Instant::now();
+        let parked: Vec<(Arc<Slot>, u64)> = {
+            let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+            readers
+                .values()
+                .filter(|s| s.role == Role::Player && s.info_hash == info_hash)
+                .filter_map(|slot| {
+                    // Under the park's lock, as the reader's seek numbers its
+                    // jump: the read parked now began at this jump.
+                    let park = slot.park();
+                    let earlier = slot.jump.load(Ordering::SeqCst) <= mark;
+                    let read = park.releasable(now).filter(|_| earlier)?;
+                    Some((Arc::clone(slot), read))
+                })
+                .collect()
+        };
+        if parked.is_empty() || !held() {
+            return 0;
+        }
         let mut released = 0;
-        for slot in readers.values().filter(|s| s.role == Role::Player && s.info_hash == info_hash) {
-            // Under the park's lock, as the reader's seek numbers its jump:
-            // no jump comes between this look and the release.
+        for (slot, read) in parked {
             let mut park = slot.park();
-            if slot.jump.load(Ordering::SeqCst) > mark {
-                continue;
-            }
-            if park.ask_release(now) {
+            if park.release(read) {
                 released += 1;
                 slot.wake.notify_one();
                 tracing::debug!("holes {info_hash}: released the player's read parked at byte {}", park.at.expect("a released read is parked"));
@@ -762,10 +769,8 @@ impl PlayerReader {
             let mut lowest = self.slot.lowest_seek();
             *lowest = Some(lowest.map_or(at, |low| low.min(at)));
         }
-        // The seek a release was for ran: it ends here, and what is read
-        // from now on began after it.
-        let mut flags = self.slot.park();
-        flags.released = None;
+        // What is read from now on began after this seek.
+        let flags = self.slot.park();
         self.slot.jump.store(jump, Ordering::SeqCst);
         drop(flags);
         Ok(at)
@@ -811,22 +816,18 @@ impl PlayerReader {
         if let Some(read) = self.stream.read(buf).now_or_never() {
             return Ok(self.got(read?));
         }
+        self.slot.park().park(self.pos, self.jumped_at + JUMP_GRACE);
         let _unparked = Unparked(Arc::clone(&self.slot));
         loop {
             let piece = self.geometry.piece_at(self.pos);
-            {
-                let mut flags = self.slot.park();
-                flags.at = Some(self.pos);
-                flags.hold_until = Some(self.jumped_at + JUMP_GRACE);
-                if flags.take_release(self.pos) {
-                    drop(flags);
-                    if let Some(park) = &mut self.park {
-                        // Waited for again: a later verdict reports again.
-                        park.reported = false;
-                    }
-                    let to_piece_end = self.geometry.piece_end(piece) - self.pos;
-                    return Ok(ReadOutcome::Released((to_piece_end as usize).min(buf.len())));
+            let released = self.slot.park().released;
+            if released {
+                if let Some(park) = &mut self.park {
+                    // Waited for again: a later verdict reports again.
+                    park.reported = false;
                 }
+                let to_piece_end = self.geometry.piece_end(piece) - self.pos;
+                return Ok(ReadOutcome::Released((to_piece_end as usize).min(buf.len())));
             }
             if self.park.as_ref().map(|p| p.piece) != Some(piece) {
                 self.park = Some(Park::new(piece, Instant::now()));
@@ -1004,6 +1005,28 @@ mod tests {
     /// `round_since` answers for a park whose clock started at `since`.
     fn one_round(asked: Instant) -> impl Fn(Instant) -> Option<Instant> {
         move |since| (asked >= since).then_some(asked)
+    }
+
+    #[test]
+    fn a_release_answers_the_one_read_it_was_asked_for() {
+        let now = Instant::now();
+        let mut flags = ParkFlags::default();
+        assert_eq!(flags.releasable(now), None, "no read is parked");
+        flags.park(400, now + JUMP_GRACE);
+        assert_eq!(flags.releasable(now), None, "right after a jump");
+        let read = flags.releasable(now + JUMP_GRACE).expect("parked long after the jump");
+        // It returned while the asker looked, and the next one parked at the
+        // same offset: that one was not asked for.
+        flags.unpark();
+        assert!(!flags.release(read), "no read is parked");
+        flags.park(400, now);
+        assert!(!flags.release(read), "another read");
+        assert!(!flags.released);
+        let read = flags.releasable(now).unwrap();
+        assert!(flags.release(read) && flags.released);
+        flags.unpark();
+        flags.park(400, now);
+        assert!(!flags.released, "a release ends with its read: the same offset waits again");
     }
 
     #[test]
