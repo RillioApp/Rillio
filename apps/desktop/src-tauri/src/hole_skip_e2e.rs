@@ -270,10 +270,16 @@ impl Rig {
         player_url(&format!("http://127.0.0.1:{port}/{}/0", self.ih))
     }
 
-    /// The next hole report, showing what the engine sees while it waits.
+    /// The next hole report, showing what the engine sees while it waits. The
+    /// read may not be the first one parked at the gap: over HTTP the player's
+    /// first connection may get there just before the seek opens another
+    /// (measured 2026-12-26: 1 ms before, in about half the runs), and the
+    /// one search that ran is older than the new read's park.
     fn wait_hole(&mut self, missing: usize) -> HoleEvent {
         let started = Instant::now();
+        let mut stood_in = started;
         loop {
+            self.stand_in_for_the_dht(&mut stood_in);
             if let Ok(event) = self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), self.holes.recv()).await }) {
                 let event = event.unwrap();
                 eprintln!("[rig] hole reported {:?} after waiting: bytes {}..{}", started.elapsed(), event.gap_start, event.gap_end);
@@ -291,8 +297,8 @@ impl Rig {
     }
 
     /// The rig's stand-in for the DHT, every [`DHT_STAND_IN`] since `last`:
-    /// a stuck landing's park is judged only after a search round of its own
-    /// that ran (review round 4, B3). In the app every round runs a DHT
+    /// a later park (a stuck landing's, say) is judged only after a search
+    /// round of its own that ran (review round 4, B3). In the app every round runs a DHT
     /// lookup; a local-only engine has none, and its one search tracker was
     /// announced to in the first round, so later rounds would have nothing
     /// new to search with and no later park would ever get a verdict. A
