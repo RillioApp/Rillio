@@ -133,7 +133,7 @@ const AudioBadge = ({ audio }: { audio: any }) => {
     const confirmed = shown.source !== 'name';
     return (
         <Tooltip label={tip}>
-            <span className={cn('inline-flex items-center gap-0.5 rounded-full tracking-tight', confirmed && 'bg-white/5 px-1.5 text-fg-muted')}>
+            <span className="inline-flex flex-none items-center gap-1 whitespace-nowrap tracking-tight">
                 {confirmed ? <Check className="size-3 text-accent" /> : null}
                 {shown.langs.slice(0, 4).map((code) => flagFor(code) || code.toUpperCase()).join(' ')}
             </span>
